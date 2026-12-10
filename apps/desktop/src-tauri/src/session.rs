@@ -1751,7 +1751,7 @@ impl SessionManager {
             true => None,
             false => get_session_index_item(session_id).await?.filter(|i| i.harness != harness),
         };
-        let (harness, model, effort, permission_mode, fast) = match moved {
+        let (harness, model, effort, mut permission_mode, fast) = match moved {
             Some(i) => (i.harness, i.model, i.effort, i.permission_mode, i.fast),
             None => (harness, model, effort, permission_mode, fast),
         };
@@ -1806,10 +1806,34 @@ impl SessionManager {
             bail!("This task hasn't started: it waits for the user to sign its agent in on its Cloud machine, or add an API key.");
         }
         let _lifecycle = crate::session_processes::lock(session_id).await;
+        let mut fallback_clear = false;
         if !is_new_session {
             let item = get_session_index_item(session_id).await?.context("Session not found")?;
             if item.archived {
                 bail!("This session is settled. Unsettle it to send a message.");
+            }
+            // A fallback stance recorded on an unverified OpenCode host
+            // (#420) restores the request once the host honors delivered
+            // config again — but only while the pick still matches what was
+            // recorded: a newer explicit pick supersedes the fallback.
+            // Clearing waits until the spawn lands, so a rejected send
+            // cannot erase the requested stance.
+            if harness == Harness::OpenCode {
+                if let Some(requested) = item.fallback_from {
+                    if permission_mode != item.permission_mode {
+                        fallback_clear = true;
+                    } else {
+                        let version = crate::binpath::opencode_version_tuple().await;
+                        // v1 honors delivered config; on v2 only the 2.4.x
+                        // line is verified to. Unread (0,0,0) never restores.
+                        let honoring = version.0 == 1
+                            || ((2, 4, 0) <= version && version < (2, 5, 0));
+                        if honoring {
+                            permission_mode = requested;
+                            fallback_clear = true;
+                        }
+                    }
+                }
             }
         }
         if is_new_session {
@@ -2039,6 +2063,34 @@ impl SessionManager {
                 app,
             )
             .await?;
+            // As on the respawn path: a harness-may-run-a-different-stance
+            // fallback (OpenCode 2 Manual→Auto, #420) must reach the index
+            // the snapshot is built from, or the row keeps naming Manual.
+            if session.permission_mode != permission_mode {
+                let written = async {
+                    // Marker first: a failure between the writes then leaves
+                    // the old mode beside its own fallback, never Bypass
+                    // with no way back.
+                    crate::store::set_fallback_from(session_id, Some(permission_mode)).await?;
+                    record_picks(
+                        session_id,
+                        session.model.clone(),
+                        effort,
+                        session.permission_mode,
+                        fast,
+                        app,
+                    )
+                    .await?;
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(error) = written {
+                    // Unregistered child: nothing can reach it again, so the
+                    // whole tree goes rather than leaking the process.
+                    let _ = session.kill_tree().await;
+                    return Err(error);
+                }
+            }
             // After the title and the index's first-prompt reading, which
             // describe the reader's words, not how the tree pushes.
             let sent = match &push_line {
@@ -2566,6 +2618,36 @@ impl SessionManager {
             app,
         )
         .await?;
+
+        // A harness may run a stance other than the one asked for (OpenCode
+        // 2 builds that ignore delivered config fall back to Auto, #420):
+        // record what it actually runs on, or the pick that sent it respawns
+        // the child on every send and the composer keeps naming the old one.
+        if session.permission_mode != permission_mode {
+            let written = async {
+                crate::store::set_fallback_from(session_id, Some(permission_mode)).await?;
+                record_picks(
+                    session_id,
+                    session.model.clone(),
+                    effort,
+                    session.permission_mode,
+                    fast,
+                    app,
+                )
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = written {
+                let _ = session.kill_tree().await;
+                return Err(error);
+            }
+        } else if fallback_clear {
+            if let Err(error) = crate::store::set_fallback_from(session_id, None).await {
+                let _ = session.kill_tree().await;
+                return Err(error);
+            }
+        }
 
         // After the spawn, so a child that fails to start leaves the instruction
         // standing and the next send forks again. Cleared before the prompt goes

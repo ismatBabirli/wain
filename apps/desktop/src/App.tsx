@@ -234,7 +234,7 @@ import { stanceFor } from "@/lib/permission";
 import { askCloudSettings, loadBoat, onCloudSettingsAsked } from "@/lib/cloudBoat";
 import { CLOUD_ORG_KEY } from "@/lib/cloudBilling";
 import TranscriptSkeleton from "@/components/chat/TranscriptSkeleton";
-import { checkoutsOf, cloneStandIns, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
+import { checkoutsOf, cloneStandIns, expandedProjects, groupProjects, keyOfPath, lastUsedCheckout, nextCheckout } from "@/lib/projectGroups";
 import { pickable, remoteServers, serverConnected, serverName, shownOffline, startServers, useLocalServer, useServers } from "@/lib/servers";
 import { notePrMerged, prMergedNoted } from "@/lib/signInNudge";
 import { canTagFrom } from "@/lib/sessionTag";
@@ -368,6 +368,7 @@ function App() {
     selectedSession,
     sessions,
     sessionIndexItems,
+    askDismissed,
     statusBySession,
     unreadWorking,
     askingSessions,
@@ -403,6 +404,7 @@ function App() {
     backgroundTasks,
     liveTaskIds,
     contextUsage,
+    turnStatsView,
     error,
     setError,
     handleModelChange,
@@ -412,6 +414,9 @@ function App() {
     handleRemoveProject,
     setProjectSpace,
     moveProject,
+    renameProjectGroup,
+    setProjectCollapsedGroup,
+    moveProjectGroup,
     retagSpace,
     canAnnounce,
     handleSelectBranch,
@@ -1982,7 +1987,9 @@ function App() {
       const branch = sessionBranch(row.item);
       const repo = offlineRepo(row.item);
       const own = prMarks.prFor(row.item.projectPath, branch);
-      return repo ? (prMarks.prFor(slugKey(repo), branch) ?? own) : own;
+      const mark = repo ? (prMarks.prFor(slugKey(repo), branch) ?? own) : own;
+      // A PR this task put away shows on none of its bot-side surfaces (#451).
+      return mark && !row.item.dismissedPrs?.some((d) => d.url === mark.url) ? mark : undefined;
     },
     [prMarks.prFor, offlineRepo],
   );
@@ -3001,8 +3008,13 @@ function App() {
   // checks spinner while they run, and its number. Read off the sidebar's mark,
   // which its own poll keeps current, so this costs no `gh` call; the panel's
   // read polls only while its tab is open. Several live PRs keep the count.
+  // A PR this session put away keeps its repo-wide mark, so the fallback
+  // below would draw its pill forever over the panel's empty, filtered
+  // answer (#430). The dismissal check usePrReady makes, against the mark.
   const prFace =
-    markHere && !prBadgeCount(pullRequests.prs)
+    markHere &&
+    !selectedSession?.dismissedPrs?.some((d) => d.url === markHere.url) &&
+    !prBadgeCount(pullRequests.prs)
       ? {
           icon:
             markHere.state === "OPEN" && markHere.checksState === "RUNNING" ? (
@@ -3021,18 +3033,24 @@ function App() {
   // Same order the sidebar draws, so the walk matches the list even when the
   // sidebar is collapsed and there is nothing on screen to follow — project
   // list included, since that is what orders the groups it steps through.
+  // The walk relaxes collapsed groups exactly where the sidebar draws them
+  // open: under a search or a project filter (#453).
+  const walkProjects = useMemo(
+    () => expandedProjects(projects, Boolean(search.trim() || projectFilter)),
+    [projects, search, projectFilter],
+  );
   const sidebarOrder = useMemo(
     () =>
       sortSessions(
         searchedSessions,
-        projects,
+        walkProjects,
         // The same reading the sidebar groups by, and withheld on the same list
         // — the walk has to step the runs the eye is looking at.
         archivedShown ? undefined : { statusBySession, asking: sidebarAsking, prFor: prMarks.prFor },
         archivedShown,
         archivedShown ? [] : spaceGroups,
       ),
-    [searchedSessions, projects, archivedShown, statusBySession, sidebarAsking, prMarks.prFor, spaceGroups],
+    [searchedSessions, walkProjects, archivedShown, statusBySession, sidebarAsking, prMarks.prFor, spaceGroups],
   );
   // Sidebar shortcuts walk the same scoped bot rows and tasks.
   const ordered = useMemo(() => {
@@ -3064,10 +3082,10 @@ function App() {
   // The drafts view's rows, in the order it draws them.
   const draftRows = useMemo(
     () =>
-      placeDrafts([], sidebarDrafts, projects).flatMap((run) =>
-        run.kind === "drafts" ? run.drafts : [],
+      placeDrafts([], sidebarDrafts, walkProjects).flatMap((run) =>
+        run.kind === "drafts" && !run.collapsed ? run.drafts : [],
       ),
-    [sidebarDrafts, projects],
+    [sidebarDrafts, walkProjects],
   );
   const stepThrough = (units: SessionIndexItem[][], delta: number) => {
     const id = stepTarget(units, delta, selectedSessionId);
@@ -3233,12 +3251,12 @@ function App() {
     () =>
       sessionUnits(
         searchedSessions,
-        projects,
+        walkProjects,
         archivedShown ? undefined : { statusBySession, asking: sidebarAsking, prFor: prMarks.prFor },
         archivedShown,
         archivedShown ? [] : spaceGroups,
       ),
-    [searchedSessions, projects, archivedShown, statusBySession, sidebarAsking, prMarks.prFor, spaceGroups],
+    [searchedSessions, walkProjects, archivedShown, statusBySession, sidebarAsking, prMarks.prFor, spaceGroups],
   );
   const stepGroup = (delta: number) => stepThrough(units, delta);
 
@@ -4599,6 +4617,7 @@ function App() {
       });
     },
     titleOf: (id) => sessionIndexItems.find((i) => i.sessionId === id)?.title,
+    putAway: askDismissed,
     tasksOf: (id) => tasksBySession[id] ?? [],
     mergeBlock: (card) => {
       const task = sessionIndexItems.find((i) => i.sessionId === card.taskId);
@@ -4915,6 +4934,9 @@ function App() {
               handleNewSession();
             })
           }
+          onRenameProject={renameProjectGroup}
+          onSetProjectCollapsed={setProjectCollapsedGroup}
+          onMoveProjectGroup={moveProjectGroup}
           onOpenIssues={() => setPage("issues")}
           issuesOpen={issuesOpen}
           onOpenPulls={() => setPage("pulls")}
@@ -5772,6 +5794,7 @@ function App() {
               onOpenWorktreeBranches={refreshBranches}
               onAttach={() => void pickAttachments(attachmentKey(composerKey, composerCwd))}
               contextUsage={contextUsage}
+              turnStats={turnStatsView}
               tasks={selectedBot ? { counts: taskCount, onOpen: () => showPanel("tasks") } : undefined}
               isNewSession={!selectedSessionId}
               agentSwitch={!!selectedBot}

@@ -2919,17 +2919,56 @@ pub async fn auto_merge_card(
     let Some(chat) = sessions.last() else {
         return Ok(None);
     };
+    // One visible card per PR, whoever's task posted it. This task's own
+    // visible card answers the chat (the caller may stop trying); another
+    // task's visible card answers nothing yet — the caller would cache it as
+    // this task's own and never retry when that card is put away (#451).
+    // A card its own task put away is hidden and counts for neither.
+    let mut otherVisible = false;
     for session in &sessions {
-        let events = store::list_session_events(&session.session_id).await?;
-        if events.iter().any(|e| matches!(&e.payload, crate::events::AgentEventPayload::MergeCard { url: u, .. } if *u == url)) {
-            return Ok(Some(chat.session_id.clone()));
+        let mut owners = Vec::new();
+        store::visit_log_events(&session.session_id, br#""merge_card""#, |event| {
+            if let crate::events::AgentEventPayload::MergeCard { url: posted, task_id: owner, .. } = event.payload {
+                if posted == url {
+                    owners.push(owner);
+                }
+            }
+            true
+        })
+        .await?;
+        for owner in owners {
+            let hidden = match CardTask::find(&owner).await? {
+                Some(owner) => owner.row.dismissed_prs.iter().any(|d| d.url == url),
+                None => false,
+            };
+            if hidden { continue; }
+            if owner == task_id {
+                return Ok(Some(chat.session_id.clone()));
+            }
+            otherVisible = true;
         }
+    }
+    if otherVisible {
+        return Ok(None);
     }
     let Some(task) = CardTask::find(&task_id).await? else {
         return Ok(None);
     };
     // A task gone mid-turn since the app's look is asked again later.
     if task.row.archived || task.working().await? {
+        return Ok(None);
+    }
+    // The app filtered at scheduling; recheck here, since dismissal may have
+    // landed between its look and this post. No chat is answered: the caller
+    // caches a chat answer as posted for this task, which would block the
+    // card after a restore. None retries later, and the app's own filter
+    // stops it calling again meanwhile (#451).
+    // Checked on a fresh find, not `task` above: `working()` awaited its own
+    // lookup and threw that row away, and a dismissal may have landed during it.
+    let Some(task) = CardTask::find(&task_id).await? else {
+        return Ok(None);
+    };
+    if task.row.dismissed_prs.iter().any(|d| d.url == url) {
         return Ok(None);
     }
     manager().post_event(&chat.session_id, chat.harness, task.card(branch, number, url), &sink).await?;

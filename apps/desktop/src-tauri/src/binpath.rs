@@ -276,6 +276,9 @@ static OPENCODE_PATH: Slot = Slot::new();
 /// The major version of the `opencode` [`opencode`] chose, `0` where unread.
 static OPENCODE_MAJOR: AtomicU64 = AtomicU64::new(0);
 
+/// The chosen copy's full version, packed major*10^6 + minor*10^3 + patch.
+static OPENCODE_VERSION: AtomicU64 = AtomicU64::new(0);
+
 /// Where `opencode` is, or the bare name as a last resort — [`claude`]'s shape.
 /// Its installers put it in `~/.opencode/bin`, one of the known dirs.
 pub async fn opencode() -> PathBuf {
@@ -287,6 +290,13 @@ pub async fn opencode() -> PathBuf {
 pub async fn opencode_v2() -> bool {
     opencode().await;
     OPENCODE_MAJOR.load(Ordering::Acquire) >= 2
+}
+
+/// The full version of the `opencode` above, `(0, 0, 0)` where unread.
+pub async fn opencode_version_tuple() -> (u64, u64, u64) {
+    opencode().await;
+    let packed = OPENCODE_VERSION.load(Ordering::Acquire);
+    (packed / 1_000_000, (packed / 1_000) % 1_000, packed % 1_000)
 }
 
 /// The newest `opencode` here, not the first.
@@ -321,6 +331,7 @@ async fn resolve_opencode() -> PathBuf {
         return PathBuf::from("opencode");
     };
     OPENCODE_MAJOR.store(version.0, Ordering::Release);
+    OPENCODE_VERSION.store(version.0 * 1_000_000 + version.1 * 1_000 + version.2, Ordering::Release);
     bin
 }
 

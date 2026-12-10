@@ -121,6 +121,8 @@ const QUALIFIED = new Set([
   "clone_github_repo",
   "remove_project",
   "set_project_space",
+  "rename_project",
+  "set_project_collapsed",
   "move_project",
   "retag_space",
   "list_session_index_items",

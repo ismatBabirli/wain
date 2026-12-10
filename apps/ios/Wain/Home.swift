@@ -181,9 +181,12 @@ private struct WaitingRow: View {
             Text(title).font(Theme.Font.pill).foregroundStyle(Theme.text).lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let item {
-                Text([store.bot(row.key) == nil ? item.project : nil, parseDate(item.modified).map { shortAge($0) }]
-                    .compactMap { $0 }.joined(separator: " · "))
-                    .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).lineLimit(1)
+                // Bot chats keep their age here; tasks show their project (#428).
+                let meta = store.bot(row.key) != nil ? parseDate(item.modified).map { shortAge($0) } : item.project
+                if let meta {
+                    Text(meta)
+                        .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary).lineLimit(1)
+                }
             }
         }
         .contentShape(.rect)
@@ -257,7 +260,8 @@ private struct HomeLine: View {
                         .foregroundStyle(Theme.text).lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                if let at = item.flatMap({ parseDate($0.modified) }) {
+                // Bot rows keep their last-activity time; task rows do not (#428).
+                if store.bot(key) != nil, let at = item.flatMap({ parseDate($0.modified) }) {
                     Text(shortAge(at)).font(Theme.Font.footnote.font.monospacedDigit()).foregroundStyle(Theme.tertiary)
                 }
             }

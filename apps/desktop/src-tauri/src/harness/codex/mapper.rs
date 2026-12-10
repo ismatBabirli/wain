@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use super::parser::{
     CodexEvent, DeltaNotification, ErrorNotification, FileChangeEntry, ItemNotification,
-    ItemStatus, PlanNotification, ThreadItem, TokenUsageNotification, TurnError, TurnNotification,
+    ItemStatus, PlanNotification, ThreadItem, TokenCounts, TokenUsageNotification, TurnError,
+    TurnNotification,
     TurnStatus as CodexTurnStatus, WebSearchResult,
 };
 
@@ -37,6 +38,26 @@ pub struct Mapper {
     /// `TurnCompleted` — the composer's ring reads it back out of the log, and
     /// `thread/tokenUsage/updated` is not persisted.
     occupancy: Option<ContextWindow>,
+    /// This turn's sums over every model call (#424), accumulated from each
+    /// `tokenUsage.last`. `total` accumulates over the thread across turns,
+    /// so stashing it whole recounts every earlier turn from the second on.
+    turn_counts: Option<TokenCounts>,
+    /// Newest thread-cumulative `tokenUsage.total` seen. Codex republishes
+    /// the snapshot on rate-limit updates without advancing it, so an
+    /// unchanged total must not add its `last` counts a second time.
+    prev_total: Option<TokenCounts>,
+    /// When each open item started here, so its whole span — approval waits
+    /// and MCP calls included — stays out of generation time.
+    item_starts: std::collections::HashMap<String, std::time::Instant>,
+    /// Completed tool-wait spans this turn, unioned and subtracted from the
+    /// wall time at close for the API-time figure (#424). Unioned because
+    /// items can overlap, and summing would subtract the overlap twice.
+    tool_spans: Vec<(std::time::Instant, std::time::Instant)>,
+    /// Open retry backoff window and completed ones this turn. Backoff is
+    /// waiting with no request running, so it leaves API time beside tool
+    /// spans instead of charging to generation.
+    retry_from: Option<std::time::Instant>,
+    retry_spans: Vec<(std::time::Instant, std::time::Instant)>,
     /// Item ids currently open as a streamed block, so a delta for an item we
     /// never saw start cannot mint a block the transcript has no header for.
     open_blocks: std::collections::HashSet<String>,
@@ -74,13 +95,49 @@ pub struct Mapper {
     silent_calls: std::collections::HashSet<String>,
 }
 
+/// Total length of `spans` merged where they overlap: parallel items run
+/// concurrently, and summing their spans would subtract the overlap twice.
+fn union_ms(spans: &[(std::time::Instant, std::time::Instant)]) -> u64 {
+    let mut sorted: Vec<_> = spans.iter().copied().collect();
+    sorted.sort_by_key(|(start, _)| *start);
+    let mut total = 0u64;
+    let mut open: Option<(std::time::Instant, std::time::Instant)> = None;
+    for (start, end) in sorted {
+        match open {
+            Some((s, e)) if start <= e => open = Some((s, e.max(end))),
+            Some((s, e)) => {
+                total += e.duration_since(s).as_millis() as u64;
+                open = Some((start, end));
+            }
+            None => open = Some((start, end)),
+        }
+    }
+    if let Some((s, e)) = open {
+        total += e.duration_since(s).as_millis() as u64;
+    }
+    total
+}
+
 impl Mapper {
+    /// Closes an open retry backoff window now, if one is running.
+    fn close_retry(&mut self) {
+        if let Some(at) = self.retry_from.take() {
+            self.retry_spans.push((at, std::time::Instant::now()));
+        }
+    }
+
     pub fn new(session_id: String, seq: Arc<AtomicU64>) -> Self {
         Self {
             session_id,
             seq,
             turn_id: None,
             occupancy: None,
+            turn_counts: None,
+            prev_total: None,
+            item_starts: std::collections::HashMap::new(),
+            tool_spans: Vec::new(),
+            retry_from: None,
+            retry_spans: Vec::new(),
             open_blocks: std::collections::HashSet::new(),
             plan_updates: 0,
             subagent_threads: std::collections::HashMap::new(),
@@ -128,6 +185,11 @@ impl Mapper {
 
     fn turn_started(&mut self, turn: TurnNotification) -> Vec<AgentEvent> {
         self.turn_id = Some(turn.turn.id.clone());
+        self.turn_counts = None;
+        self.tool_spans.clear();
+        self.retry_from = None;
+        self.retry_spans.clear();
+        self.item_starts.clear();
 
         vec![
             self.event(AgentEventPayload::TurnStarted(SessionInfo::default())),
@@ -140,10 +202,36 @@ impl Mapper {
     }
 
     fn turn_completed(&mut self, turn: TurnNotification) -> Vec<AgentEvent> {
-        let usage = self.occupancy.take().map(|window| Usage {
-            context_window: Some(window),
-            ..Default::default()
-        });
+        // Counts summed from every call's `last` this turn (#424), window from
+        // the newest `last`. Either alone still makes a usage worth persisting.
+        let counts = self.turn_counts.take();
+        let mut usage = match (counts, self.occupancy.take()) {
+            (Some(c), window) => Some(Usage {
+                input_tokens: Some(c.input_tokens),
+                output_tokens: Some(c.output_tokens),
+                cached_input_tokens: Some(c.cached_input_tokens),
+                reasoning_tokens: Some(c.reasoning_output_tokens),
+                total_tokens: Some(c.total_tokens),
+                context_window: window,
+                ..Default::default()
+            }),
+            (None, Some(window)) => Some(Usage {
+                context_window: Some(window),
+                ..Default::default()
+            }),
+            (None, None) => None,
+        };
+        self.close_retry();
+        let mut spans = std::mem::take(&mut self.tool_spans);
+        spans.append(&mut self.retry_spans);
+        let api_duration_ms = turn
+            .turn
+            .duration_ms
+            .map(|wall| wall.saturating_sub(union_ms(&spans)))
+            .filter(|ms| *ms > 0);
+        if let Some(u) = &mut usage {
+            u.api_duration_ms = api_duration_ms;
+        }
 
         let (status, stop_reason, final_text, auth_failed) = match turn.turn.status {
             // The user's own Stop. Reported as a success carrying a reason
@@ -184,10 +272,25 @@ impl Mapper {
         });
 
         self.turn_id = None;
+        self.item_starts.clear();
         vec![event]
     }
 
     fn item_started(&mut self, started: ItemNotification) -> Vec<AgentEvent> {
+        if self.current.is_none() && started.item.is_tool_wait() {
+            if let Some(id) = started.item.id() {
+                self.item_starts
+                    .insert(id.to_string(), std::time::Instant::now());
+            }
+        }
+        if self.current.is_none()
+            && matches!(
+                &started.item,
+                ThreadItem::AgentMessage { .. } | ThreadItem::Reasoning { .. }
+            )
+        {
+            self.close_retry();
+        }
         match started.item {
             ThreadItem::AgentMessage { id, .. } => {
                 self.open_blocks.insert(id.clone());
@@ -451,6 +554,30 @@ impl Mapper {
     }
 
     fn item_completed(&mut self, done: ItemNotification) -> Vec<AgentEvent> {
+        if self.current.is_none() && done.item.is_tool_wait() {
+            // Measured here, not only read off the item: wire durations cover
+            // execution alone, so approval waits and MCP calls without one
+            // would charge their whole wait to generation.
+            let wire_ms = match &done.item {
+                ThreadItem::CommandExecution { duration_ms, .. }
+                | ThreadItem::DynamicToolCall { duration_ms, .. }
+                | ThreadItem::Sleep { duration_ms, .. } => *duration_ms,
+                _ => None,
+            };
+            match done.item.id().and_then(|id| self.item_starts.remove(id)) {
+                Some(at) => self.tool_spans.push((at, std::time::Instant::now())),
+                None => {
+                    if let Some(ms) = wire_ms {
+                        let end = std::time::Instant::now();
+                        if let Some(start) =
+                            end.checked_sub(std::time::Duration::from_millis(ms))
+                        {
+                            self.tool_spans.push((start, end));
+                        }
+                    }
+                }
+            }
+        }
         match done.item {
             ThreadItem::Other => Vec::new(),
 
@@ -889,6 +1016,9 @@ impl Mapper {
     }
 
     fn delta(&mut self, delta: DeltaNotification) -> Vec<AgentEvent> {
+        if self.current.is_none() {
+            self.close_retry();
+        }
         // A delta for an item that never opened would mint a block with no
         // header. Dropped rather than guessed at: deltas are a preview, and the
         // committed item still draws the whole text.
@@ -903,10 +1033,43 @@ impl Mapper {
     }
 
     fn token_usage(&mut self, usage: TokenUsageNotification) -> Vec<AgentEvent> {
+        if self.current.is_none() {
+            self.close_retry();
+        }
         let counts = usage.token_usage.last;
+        let mut advance = true;
+        if self.current.is_none() {
+            // Rate-limit updates republish the snapshot with `total`
+            // unadvanced; adding its `last` again would count that call
+            // twice. An unchanged total is that republish.
+            advance = match usage.token_usage.total {
+                Some(total) => {
+                    let unchanged = self.prev_total.is_some_and(|p| {
+                        p.total_tokens == total.total_tokens
+                            && p.input_tokens == total.input_tokens
+                            && p.output_tokens == total.output_tokens
+                            && p.cached_input_tokens == total.cached_input_tokens
+                            && p.reasoning_output_tokens == total.reasoning_output_tokens
+                    });
+                    self.prev_total = Some(total);
+                    !unchanged
+                }
+                None => true,
+            };
+            if advance {
+                if let Some(c) = counts {
+                    let acc = self.turn_counts.get_or_insert_with(TokenCounts::default);
+                    acc.total_tokens += c.total_tokens;
+                    acc.input_tokens += c.input_tokens;
+                    acc.cached_input_tokens += c.cached_input_tokens;
+                    acc.output_tokens += c.output_tokens;
+                    acc.reasoning_output_tokens += c.reasoning_output_tokens;
+                }
+            }
+        }
         let window = match (counts, usage.token_usage.model_context_window) {
-            // `last`, never `total`: `total` sums every model call in the turn,
-            // so on a three-call turn it reads three times the real occupancy.
+            // `last`, never `total`: `total` accumulates over the thread, so
+            // past the first turn it reads every earlier turn as occupancy.
             (Some(counts), Some(max)) if max > 0 => Some(ContextWindow {
                 used_tokens: counts.total_tokens,
                 max_tokens: max,
@@ -918,12 +1081,16 @@ impl Mapper {
             self.occupancy = window.clone();
         }
 
+        // An unchanged republish still carries the occupancy snapshot for
+        // the context meter, but its counts are an earlier call's — held
+        // back so they cannot read as this turn's live figures.
+        let shown = if advance { counts } else { None };
         vec![self.event(AgentEventPayload::UsageUpdate(Usage {
-            input_tokens: counts.map(|c| c.input_tokens),
-            output_tokens: counts.map(|c| c.output_tokens),
-            cached_input_tokens: counts.map(|c| c.cached_input_tokens),
-            reasoning_tokens: counts.map(|c| c.reasoning_output_tokens),
-            total_tokens: counts.map(|c| c.total_tokens),
+            input_tokens: shown.map(|c| c.input_tokens),
+            output_tokens: shown.map(|c| c.output_tokens),
+            cached_input_tokens: shown.map(|c| c.cached_input_tokens),
+            reasoning_tokens: shown.map(|c| c.reasoning_output_tokens),
+            total_tokens: shown.map(|c| c.total_tokens),
             context_window: window,
             ..Default::default()
         }))]
@@ -931,6 +1098,9 @@ impl Mapper {
 
     fn error(&mut self, err: ErrorNotification) -> Vec<AgentEvent> {
         if err.will_retry {
+            if self.current.is_none() {
+                self.retry_from.get_or_insert_with(std::time::Instant::now);
+            }
             return vec![self.event(AgentEventPayload::ApiRetry {
                 // Codex reports neither an attempt number nor a ceiling, where
                 // Claude carries both. Zero is the existing "unknown" for the

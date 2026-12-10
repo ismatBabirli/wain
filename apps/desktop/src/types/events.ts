@@ -10,37 +10,37 @@ export type Access = "full" | "read";
 /**
  * One credential a harness holds, which for two of them is one of several.
  */
-export type Account = { 
+export type Account = {
 /**
  * The provider this row is about, in the CLI's own spelling — what
  * `fx login <it>` takes and what `pi auth check --provider <it>` answers
  * for. `None` for the two harnesses that hold one credential and need no
  * name for it.
  */
-provider: string | null, 
+provider: string | null,
 /**
  * What to call it on screen. Separate from `provider` because the wire
  * spelling is not a label: `vercel-ai-gateway` is a slug, not a heading.
  */
-label: string, state: AccountState, 
+label: string, state: AccountState,
 /**
  * Who this is — an email and plan for Claude, the CLI's own sentence for
  * Codex — or why it isn't anybody.
  */
-detail: string | null, 
+detail: string | null,
 /**
  * **How** it is signed in, where the CLI says: "ChatGPT subscription",
  * "API key", "OAuth". Drawn separately from `detail` because it is the
  * thing the ⋯ menu offers to change, so a reader comparing the row to the
  * menu should not have to find it inside a sentence.
  */
-authType: string | null, 
+authType: string | null,
 /**
  * Whether this one can be signed out without a terminal. Per *account*
  * rather than per harness, since fx signs out one provider at a time where
  * Claude and Codex sign out the only credential they hold.
  */
-canSignOut: boolean, 
+canSignOut: boolean,
 /**
  * Whether there is more than one way to hold this credential.
  *
@@ -51,7 +51,7 @@ canSignOut: boolean,
  * reader with an expired token actually wants and the only thing one
  * method allows.
  */
-canChangeMethod: boolean, 
+canChangeMethod: boolean,
 /**
  * Whether the credential is held by something Wain cannot drive — a pi
  * extension's provider, which signs in its own way. Such a row offers no
@@ -71,24 +71,24 @@ export type AccountState = "logged_in" | "logged_out" | "unknown";
 /**
  * One harness's whole answer: can it run here, who is it, and what may be added.
  */
-export type AgentAccounts = { harness: Harness, label: string, 
+export type AgentAccounts = { harness: Harness, label: string,
 /**
  * Whether there is a CLI to ask at all. `false` leaves `accounts` empty —
  * the tab draws the install cure there instead, which is the same
  * distinction [`crate::AgentAvailability`] makes for the composer.
  */
-installed: boolean, accounts: Array<Account>, 
+installed: boolean, accounts: Array<Account>,
 /**
  * Providers the Add-account flow offers. Empty for a harness holding one
  * credential, and for pi it is a shortlist the reader may type past — see
  * [`PI_PROVIDERS`].
  */
-providers: Array<ProviderChoice>, 
+providers: Array<ProviderChoice>,
 /**
  * Whether a provider outside `providers` may be typed. pi alone, since pi
  * is the only one whose list this build cannot know the whole of.
  */
-providerFreeform: boolean, loginHint: string | null, 
+providerFreeform: boolean, loginHint: string | null,
 /**
  * Why the probe said nothing, where it failed outright. Drawn under the
  * rows rather than swallowed, or a harness with no accounts and no
@@ -101,25 +101,25 @@ error: string | null, };
  */
 export type AgentActivity = { state: AgentState, command: string | null, };
 
-export type AgentAvailability = { harness: Harness, available: boolean, label: string, 
+export type AgentAvailability = { harness: Harness, available: boolean, label: string,
 /**
  * The sentence the composer's notice draws. Built here for the reason the
  * cure travels with the answer: a row saying "unavailable" and nothing
  * else is the errno reworded.
  */
-reason: string, 
+reason: string,
 /**
  * What fixes it, where installing is what fixes it. `None` where the CLI
  * is not the problem, so the notice draws no buttons rather than buttons
  * that change nothing.
  */
-installCommand: string | null, docsUrl: string | null, 
+installCommand: string | null, docsUrl: string | null,
 /**
  * Read by a different notice from the two fields above it: those cure a
  * CLI that is missing, this cures one that is logged out. Both are facts
  * about the harness rather than about the machine, so they ride one read.
  */
-loginCommand: string, 
+loginCommand: string,
 /**
  * What is left to do once `login_command` has run, for a harness whose
  * command is not the whole cure. `None` for the two whose command is.
@@ -135,14 +135,14 @@ export type AgentCheck = { harness: Harness, update: AgentUpdate | null, };
  * One normalized event: an envelope (who, when, what order, which conversation)
  * wrapping a [`payload`](Self::payload) (what happened).
  */
-export type AgentEvent = { id: string, sessionId: string, harness: Harness, 
+export type AgentEvent = { id: string, sessionId: string, harness: Harness,
 /**
  * Position in the session's event log, and the cursor for reconnecting a UI
  * to a running session. One counter per session, shared by mapped stdout
  * lines and events the app synthesizes itself, seeded from the persisted log
  * on resume. Never sort by `ts` — most Claude Code events omit it.
  */
-seq: number, ts: string, turnId: string | null, 
+seq: number, ts: string, turnId: string | null,
 /**
  * `None` = main conversation, `Some` = the subagent that produced this.
  */
@@ -165,7 +165,7 @@ export type AgentEventPayload = { "type": "turn_started" } & SessionInfo | { "ty
  * session's cwd. `None` for a non-repo and for turns logged before
  * the field existed, which the panel reads as "diff against now".
  */
-head: string | null, 
+head: string | null,
 /**
  * The turn died for want of a login, so there is a cure to offer
  * rather than only a sentence to read. Each harness decides for
@@ -177,7 +177,7 @@ head: string | null,
  * as false, which is what a replayed log should say: no child
  * survives a restart, so nothing on disk is still blocked on this.
  */
-authFailed: boolean, } | { "type": "user_message", text: string, images: Array<ImageRef>, 
+authFailed: boolean, } | { "type": "user_message", text: string, images: Array<ImageRef>,
 /**
  * The issues this prompt was tagged with, resolved against the tracker
  * as it was sent.
@@ -188,7 +188,7 @@ authFailed: boolean, } | { "type": "user_message", text: string, images: Array<I
  * silently the first time the wording moved. The bubble rebuilds the
  * exact string from *these* and drops it only if the text ends with it.
  */
-issues: Array<IssueRef>, 
+issues: Array<IssueRef>,
 /**
  * The working tree as it stood when this prompt was sent, as a git
  * tree id — the "before" side the changes panel diffs against.
@@ -203,7 +203,7 @@ issues: Array<IssueRef>,
  * logged before this field existed. Both mean the same thing to the
  * panel: nothing to show.
  */
-baseline: string | null, 
+baseline: string | null,
 /**
  * Typed while a turn was already running, so the CLI folds it into that
  * turn rather than starting a new one.
@@ -213,7 +213,7 @@ baseline: string | null,
  * turn stopped — and it does not cut a new turn, because the CLI answers
  * it inside the running one and emits a single `result` for both.
  */
-queued: boolean, 
+queued: boolean,
 /**
  * The Wain session that relayed this prompt, when one did.
  *
@@ -222,7 +222,7 @@ queued: boolean,
  * sender, and anything drawn from prose the model can write itself is
  * a thing the model can forge.
  */
-from: MessageSender | null, 
+from: MessageSender | null,
 /**
  * The working directory this prompt was written in, when it is not the
  * one the session runs in now.
@@ -243,99 +243,99 @@ from: MessageSender | null,
  * Deliberately not overwritten on a fork of a fork: the first ancestor
  * to record one is the tree the message was actually written in.
  */
-cwd: string | null, 
+cwd: string | null,
 /**
  * Wain's own prompt opening a new bot's chat, so the bot speaks first.
  * The transcript draws no bubble for it; the log keeps it, being what
  * the agent was actually given.
  */
-kickoff?: boolean, } | { "type": "assistant_text", 
+kickoff?: boolean, } | { "type": "assistant_text",
 /**
  * `Some` only when this content was also streamed, naming the preview
  * it supersedes. `None` — the common case, covering Claude Code
  * subagents and all of Codex — means nothing was streamed and the
  * event simply appends in `seq` order.
  */
-block: BlockRef | null, text: string, } | { "type": "reasoning", block: BlockRef | null, text: string, encrypted: boolean, } | { "type": "delta" } & DeltaEvent | { "type": "tool_call_started", callId: string, 
+block: BlockRef | null, text: string, } | { "type": "reasoning", block: BlockRef | null, text: string, encrypted: boolean, } | { "type": "delta" } & DeltaEvent | { "type": "tool_call_started", callId: string,
 /**
  * The harness's own tool name, verbatim (`"Bash"`, `"apply_patch"`).
  */
-name: string, toolType: ToolType, 
+name: string, toolType: ToolType,
 /**
  * Always an object. JSON-encoded argument strings are parsed here;
  * unparseable input becomes `{"_unparsed": "…"}` rather than dropped.
  */
-input: JsonValue, 
+input: JsonValue,
 /**
  * Input that isn't JSON at all — Codex's `custom_tool_call.input` is raw
  * JS source.
  */
-rawInput: string | null, title: string | null, } | { "type": "tool_call_completed", callId: string, result: ToolResult, } | { "type": "file_edits", callId: string | null, edits: Array<FileEdit>, } | { "type": "subagent_started", agentId: string, label: string, description: string | null, prompt: string | null, } | { "type": "subagent_progress", agentId: string, 
+rawInput: string | null, title: string | null, } | { "type": "tool_call_completed", callId: string, result: ToolResult, } | { "type": "file_edits", callId: string | null, edits: Array<FileEdit>, } | { "type": "subagent_started", agentId: string, label: string, description: string | null, prompt: string | null, } | { "type": "subagent_progress", agentId: string,
 /**
  * What the subagent is doing right now — Claude Code rewrites this per
  * progress event, so it drives a live status line without expanding
  * the subagent's own events.
  */
-description: string | null, lastTool: string | null, usage: Usage | null, } | { "type": "subagent_completed", agentId: string, status: string, summary: string | null, usage: Usage | null, } | { "type": "background_tasks_changed", tasks: Array<BackgroundTask>, } | { "type": "usage_update" } & Usage | { "type": "rate_limited", 
+description: string | null, lastTool: string | null, usage: Usage | null, } | { "type": "subagent_completed", agentId: string, status: string, summary: string | null, usage: Usage | null, } | { "type": "background_tasks_changed", tasks: Array<BackgroundTask>, } | { "type": "usage_update" } & Usage | { "type": "rate_limited",
 /**
  * `allowed` is the steady state and never reaches here.
  */
-status: string | null, 
+status: string | null,
 /**
  * When the window rolls over, RFC3339 — converted from the unix
  * seconds the wire sends.
  */
-resetsAt: string | null, 
+resetsAt: string | null,
 /**
  * Which window. `five_hour` observed, and at least one longer window
  * is believed to exist; not branched on anywhere.
  */
-limitType: string | null, 
+limitType: string | null,
 /**
  * Whether overage is available, which is what separates "blocked
  * until it resets" from "still working, now billed as usage".
  */
-overageStatus: string | null, 
+overageStatus: string | null,
 /**
  * Requests are already being billed as usage rather than covered.
  */
-usingOverage: boolean, 
+usingOverage: boolean,
 /**
  * Why overage isn't available — `org_level_disabled` observed.
  */
-overageDisabledReason: string | null, } | { "type": "permission_requested", 
+overageDisabledReason: string | null, } | { "type": "permission_requested",
 /**
  * Correlates the reply. Also what
  * [`PermissionDecided`](Self::PermissionDecided) joins on, which is how
  * the transcript knows an answered request from a live one.
  */
-requestId: string, 
+requestId: string,
 /**
  * The call being held. The matching
  * [`ToolCallStarted`](Self::ToolCallStarted) is already in the
  * transcript, so a renderer can show the request against the call
  * rather than repeating its arguments.
  */
-toolUseId: string, toolName: string, 
+toolUseId: string, toolName: string,
 /**
  * Preferred over `tool_name` for display when present.
  */
-displayName: string | null, title: string | null, description: string | null, input: JsonValue, 
+displayName: string | null, title: string | null, description: string | null, input: JsonValue,
 /**
  * The path that caused a working-directory escalation.
  */
-blockedPath: string | null, 
+blockedPath: string | null,
 /**
  * Why this escalated, in prose. May carry ANSI escapes — sanitize
  * before rendering.
  */
-decisionReason: string | null, 
+decisionReason: string | null,
 /**
  * Machine-readable counterpart to `decision_reason`: `safetyCheck`,
  * `rule`, `mode`, `workingDir` and others. Lets a consumer treat a
  * safety escalation differently without parsing prose.
  */
-decisionReasonType: string | null, 
+decisionReasonType: string | null,
 /**
  * Set when a subagent made the call rather than the main thread.
  *
@@ -346,210 +346,210 @@ decisionReasonType: string | null,
  * with that row filed away in a panel, so the card has to carry the
  * arguments itself or it asks about something invisible.
  */
-agentId: string | null, options: Array<PermissionOption>, } | { "type": "questions_asked", requestId: string, 
+agentId: string | null, options: Array<PermissionOption>, } | { "type": "questions_asked", requestId: string,
 /**
  * The `AskUserQuestion` call being held. Its own row is already in the
  * transcript and will show the answers once it completes.
  */
-toolUseId: string, 
+toolUseId: string,
 /**
  * One to four, per the tool's own schema.
  */
-questions: Array<Question>, } | { "type": "permission_decided", requestId: string, toolUseId: string, behavior: PermissionBehavior, 
+questions: Array<Question>, } | { "type": "permission_decided", requestId: string, toolUseId: string, behavior: PermissionBehavior,
 /**
  * The chosen option's label, so the transcript reads back as what the
  * user actually picked rather than a bare allow/deny.
  */
-label: string, 
+label: string,
 /**
  * True when the app answered on its own — an unsupported request
  * subtype, or a shutdown clearing what it could not ask about.
  */
-automatic: boolean, } | { "type": "permission_denied", toolName: string, toolUseId: string, message: string, } | { "type": "fast_mode_notice", text: string, } | { "type": "notice", text: string, 
+automatic: boolean, } | { "type": "permission_denied", toolName: string, toolUseId: string, message: string, } | { "type": "fast_mode_notice", text: string, } | { "type": "notice", text: string,
 /**
  * The model the harness moved the session to for good, where this
  * notice says it did. The session layer records it, so the composer
  * stops naming the model the CLI left.
  */
-model: ModelId | null, 
+model: ModelId | null,
 /**
  * The routine this notice skipped (#258), drawn above it as its prompt.
  */
-routine?: RoutineNote, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "agent_signed_in", harness: Harness, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause, 
+routine?: RoutineNote, } | { "type": "cloud_github_lost", repo: string, reason: string, message: string, } | { "type": "agent_signed_in", harness: Harness, } | { "type": "restart_cut", outcome: CutOutcome, cause: CutCause,
 /**
  * What the stopped background subagents were doing, as their spawn
  * described it. Shells are left out: a restart takes them by design.
  */
-subagents: Array<string>, 
+subagents: Array<string>,
 /**
  * The host name of the machine that restarted, where it has one.
  */
-machine?: string, 
+machine?: string,
 /**
  * When the turn was cut, RFC3339: a cut too old to resume says how old.
  */
-at?: string, } | { "type": "agent_switched", from: Harness, to: Harness, 
+at?: string, } | { "type": "agent_switched", from: Harness, to: Harness,
 /**
  * `to` picks its own earlier conversation in this session back up,
  * so it is handed only what happened since it left.
  */
-resumed: boolean, } | { "type": "task_started", taskId: string, title: string, } | { "type": "merge_card", taskId: string, title: string, 
+resumed: boolean, } | { "type": "task_started", taskId: string, title: string, } | { "type": "merge_card", taskId: string, title: string,
 /**
  * The repo root, what the sidebar's PR marks are keyed by. The task's
  * machine's path where `machine` is set.
  */
-projectPath: string, branch: string, number: number, url: string, 
+projectPath: string, branch: string, number: number, url: string,
 /**
  * The machine holding the task, where it is not the chat's. Such a card
  * reads and merges by `repo` through `gh` here, since its checkout
  * is there, and may be gone with a sandbox.
  */
-machine?: string, 
+machine?: string,
 /**
  * `owner/name`, set with `machine`.
  */
-repo?: string, } | { "type": "issue_card", title?: string, 
+repo?: string, } | { "type": "issue_card", title?: string,
 /**
  * `owner/name`.
  */
-repo: string, issues: Array<IssueCardRow>, } | { "type": "issue_approved", cardId: string, number: number, } | { "type": "secret_requested", requestId: string, name: string, label?: string, reason: string, url?: string, 
+repo: string, issues: Array<IssueCardRow>, } | { "type": "issue_approved", cardId: string, number: number, } | { "type": "secret_requested", requestId: string, name: string, label?: string, reason: string, url?: string,
 /**
  * A secret by this name is already saved on the machine, so the
  * card offers it in one click beside pasting a new one.
  */
-saved?: boolean, 
+saved?: boolean,
 /**
  * Every secret saved on the machine that answers, so the card can
  * offer another than the one named.
  */
-savedNames?: Array<string>, 
+savedNames?: Array<string>,
 /**
  * The saved one the card offers first: `name` itself, the one picked
  * for it before, or the nearest by its words (GITHUB_TOKEN for
  * GH_TOKEN). Absent where none comes close.
  */
-closest?: string, 
+closest?: string,
 /**
  * The task's own record of asking its bot, whose chat on another
  * machine draws the card and whose machine keeps the secrets. Draws
  * a line here, never a card.
  */
-bot?: boolean, 
+bot?: boolean,
 /**
  * Set on the bot's side: the card answers this task on another
  * machine, which gets the value as a one-time file there.
  */
-task?: SecretTask, 
+task?: SecretTask,
 /**
  * Shared by the names one `wain secret request` asked together, which
  * draw as one card with a field each. Each is still its own ask, so a
  * client that knows no groups draws one card per name and answers it.
  */
-group?: string, } | { "type": "secret_answered", requestId: string, name: string, outcome: SecretOutcome, 
+group?: string, } | { "type": "secret_answered", requestId: string, name: string, outcome: SecretOutcome,
 /**
  * Kept on this machine under `name` rather than deleted after a day.
  */
-kept?: boolean, 
+kept?: boolean,
 /**
  * Later requests for `name` skip the card and get the saved file.
  */
-always?: boolean, 
+always?: boolean,
 /**
  * No card was shown: a secret agents may use without asking answered
  * on its own.
  */
-auto?: boolean, 
+auto?: boolean,
 /**
  * The task on another machine it went to.
  */
-task?: SecretTask, 
+task?: SecretTask,
 /**
  * The saved secret handed over, where it is saved under another name.
  */
-from?: string, } | { "type": "browser_login_requested", requestId: string, 
+from?: string, } | { "type": "browser_login_requested", requestId: string,
 /**
  * The card's heading, as the agent wrote it: "Log in to linear.app".
  */
-what: string, reason?: string, 
+what: string, reason?: string,
 /**
  * The host the login is for, which Log in looks for among the tabs.
  */
-site: string, 
+site: string,
 /**
  * The page Log in opens where no tab shows `site`.
  */
-url: string, 
+url: string,
 /**
  * The task's own record of asking its bot on another machine, whose
  * chat draws the card. Draws nothing here.
  */
-bot?: boolean, 
+bot?: boolean,
 /**
  * The browser to log in with is the Wain app's own on the asker's
  * machine, not a server's (#210): only that app can open it, and its
  * Done is `finish_browser_login`.
  */
-app?: boolean, 
+app?: boolean,
 /**
  * Set on the bot's side: the card is this task's on another machine,
  * whose browser Log in drives.
  */
-task?: SecretTask, } | { "type": "browser_login_answered", requestId: string, site: string, outcome: LoginOutcome, task?: SecretTask, } | { "type": "agent_sign_in_requested", requestId: string, harness: Harness, task: SecretTask, } | { "type": "agent_sign_in_answered", requestId: string, harness: Harness, outcome: SignInOutcome, task: SecretTask, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "notify_set", 
+task?: SecretTask, } | { "type": "browser_login_answered", requestId: string, site: string, outcome: LoginOutcome, task?: SecretTask, } | { "type": "agent_sign_in_requested", requestId: string, harness: Harness, task: SecretTask, } | { "type": "agent_sign_in_answered", requestId: string, harness: Harness, outcome: SignInOutcome, task: SecretTask, } | { "type": "learned", commit: string, files: Array<LearnedFile>, } | { "type": "learned_undone", commit: string, path: string, } | { "type": "notify_set",
 /**
  * A session id, or `bot:<id>`.
  */
-chat: string, 
+chat: string,
 /**
  * The chat's name as the bot was given it.
  */
-name: string, 
+name: string,
 /**
  * `None` is back on the Settings switches.
  */
-mode: ChatMode | null, until?: string, 
+mode: ChatMode | null, until?: string,
 /**
  * What it replaced, for Undo.
  */
-previous?: ChatSetting, } | { "type": "reaction", 
+previous?: ChatSetting, } | { "type": "reaction",
 /**
  * The event reacted to, always in this same session: a `user_message`,
  * or with `by_user` an `assistant_text`.
  */
-messageId: string, emoji: string, 
+messageId: string, emoji: string,
 /**
  * The user reacted, not the agent. A build from before this reads the
  * line as a bot's reaction on a message it never finds, and draws none.
  */
-byUser?: boolean, } | { "type": "terminal_command", commandId: string, terminalId: string, 
+byUser?: boolean, } | { "type": "terminal_command", commandId: string, terminalId: string,
 /**
  * The terminal's name when it ran: the row outlives a rename.
  */
-terminal: string, command: string, } | { "type": "terminal_command_ended", commandId: string, terminalId: string, 
+terminal: string, command: string, } | { "type": "terminal_command_ended", commandId: string, terminalId: string,
 /**
  * Where the shell said: a shell without integration reports none.
  */
-exitCode: number | null, 
+exitCode: number | null,
 /**
  * Stopped from Wain or with Ctrl-C.
  */
-stopped?: boolean, stoppedBy?: string, } | { "type": "repo_changed", pullRequest: boolean, } | { "type": "model_request_started" } | { "type": "context_compaction_started" } | { "type": "api_retry", attempt: number, maxRetries: number, 
+stopped?: boolean, stoppedBy?: string, } | { "type": "repo_changed", pullRequest: boolean, } | { "type": "model_request_started" } | { "type": "context_compaction_started" } | { "type": "api_retry", attempt: number, maxRetries: number,
 /**
  * HTTP status, where the harness knew one. 529 (overloaded) and 500
  * are the only two observed.
  */
-status: number | null, 
+status: number | null,
 /**
  * The harness's own word for the cause: `overloaded`, `server_error`,
  * or `unknown`. The last is the majority case and says nothing, so it
  * is dropped on the way in rather than shown.
  */
-reason: string | null, 
+reason: string | null,
 /**
  * The harness's own status line, drawn in place of the attempt count
  * where present. fx alone sends one ("Gateway error · next try in 3s ·
  * attempt 3") and restates it every second, so its countdown moves.
  */
-message: string | null, } | { "type": "context_compacted", 
+message: string | null, } | { "type": "context_compacted",
 /**
  * `manual` or `auto`.
  */
@@ -563,15 +563,15 @@ export type AgentUpdate = { harness: Harness, label: string, current: string, la
  * An alert this server raises, emitted as `alert`. Clients raise it on the
  * one channel that fits where the reader is; the phones are pushed from here.
  */
-export type Alert = { sessionId: string, kind: AlertKind, 
+export type Alert = { sessionId: string, kind: AlertKind,
 /**
  * The short line a card draws: "Done", "Needs permission".
  */
-label: string, 
+label: string,
 /**
  * What else it says, where there is more: a reply's first line.
  */
-body?: string, 
+body?: string,
 /**
  * The chat a click opens where it is not the session: a bot's task opens
  * the bot's chat, where its card waits.
@@ -587,21 +587,21 @@ export type AlertKind = "asks" | "messages" | "ready" | "failures";
 /**
  * What is on disk.
  */
-export type AppSettings = { 
+export type AppSettings = {
 /**
  * Settings → Privacy's "Share usage data". On unless turned off.
  */
-analyticsEnabled: boolean, 
+analyticsEnabled: boolean,
 /**
  * Settings → Privacy's "Send crash reports". On unless turned off.
  */
-crashReportsEnabled: boolean, 
+crashReportsEnabled: boolean,
 /**
  * A random id for this install, or `None` where nothing has ever been
  * reported from it. Minted lazily by [`ensure_install_id`] on the first
  * event.
  */
-installId: string | null, 
+installId: string | null,
 /**
  * Who the stored issue-tracker key belongs to.
  *
@@ -611,12 +611,12 @@ installId: string | null,
  * therefore not the connection: an account here with no key behind it
  * reads as disconnected. See [`crate::issues::get_integrations`].
  */
-linearAccount: TrackerAccount | null, 
+linearAccount: TrackerAccount | null,
 /**
  * That key's workspace address and team keys, read when the key is saved
  * and on the Issues page's Refresh. Cleared with the key.
  */
-linearWorkspace: LinearWorkspace | null, 
+linearWorkspace: LinearWorkspace | null,
 /**
  * Which speech-to-text model and microphone to use.
  *
@@ -626,28 +626,28 @@ linearWorkspace: LinearWorkspace | null,
  * ask the frontend for is a value that can be missing when a keypress
  * needs it.
  */
-transcription: TranscriptionSettings, 
+transcription: TranscriptionSettings,
 /**
  * Whether this Mac serves itself through a quick tunnel. Here because
  * Rust starts it at launch, before any webview exists to ask.
  */
-remoteAccess: boolean, 
+remoteAccess: boolean,
 /**
  * Whether Remote access goes over the reader's tailnet rather than
  * Wain's relay. One or the other, never both.
  */
-remoteTailscale: boolean, 
+remoteTailscale: boolean,
 /**
  * Whether a client holding this server's token reaches the machines it
  * lists through it (#847). Off by default: it hands that token every
  * machine's reach, SSH logins included.
  */
-shareMachines: boolean, 
+shareMachines: boolean,
 /**
  * Wain Cloud's switch (#857). Here because Rust lists the machines at
  * launch; the key itself sits in `credentials.json`.
  */
-wainCloud: boolean, 
+wainCloud: boolean,
 /**
  * Settings → Storage: whether automatic cleanup runs, and how many days
  * an unused worktree keeps. Here because the server acts on it with no
@@ -666,11 +666,11 @@ export type ApprovalPolicy = "plan" | "manual" | "auto" | "dontAsk" | "bypassPer
  * One connected assistant, as Settings → Servers and `wain server assistant
  * ls` list it.
  */
-export type AssistantSummary = { id: string, 
+export type AssistantSummary = { id: string,
 /**
  * What the client called itself when it registered: "Claude", "Grok".
  */
-name: string, access: Access, created: string, 
+name: string, access: Access, created: string,
 /**
  * Moves on each token refresh, so it is right to the hour.
  */
@@ -679,23 +679,23 @@ lastUsed: string, };
 /**
  * One thing the user attached, as the composer needs to draw it.
  */
-export type Attachment = { 
+export type Attachment = {
 /**
  * Where it was picked from. This is the identity the composer dedupes on
  * and the path the backend re-reads at send time — nothing but paths
  * crosses back down, so a 4MB preview is never uploaded twice.
  */
-path: string, name: string, 
+path: string, name: string,
 /**
  * Only meaningful for an image; `None` says nothing about the file beyond
  * "not something we send as pixels".
  */
-mimeType: string | null, size: number, 
+mimeType: string | null, size: number,
 /**
  * Whether this will travel as an image block. Decided by extension *and*
  * size together, so the composer's thumbnail and the wire agree.
  */
-isImage: boolean, 
+isImage: boolean,
 /**
  * A `data:` URL for the composer's thumbnail, `None` for a file. Sent up
  * once and held in frontend memory only — the persisted event points at a
@@ -712,17 +712,17 @@ preview: string | null, };
  * once here so the tab asks one question rather than five differently-shaped
  * ones.
  */
-export type AuthOption = { 
+export type AuthOption = {
 /**
  * Closed per harness — `add_agent_account` matches on it and refuses anything
  * else, which is what keeps a frontend string out of a command line.
  */
-id: string, label: string, 
+id: string, label: string,
 /**
  * Whether taking it means pasting a key here. `false` means the reader
  * runs [`command`](Self::command) themselves.
  */
-needsKey: boolean, 
+needsKey: boolean,
 /**
  * The command to run, spelled the way the reader would type it, for every
  * option Wain cannot carry out.
@@ -735,7 +735,7 @@ needsKey: boolean,
  * string is still drawn, since a reader is owed sight of what a button is
  * about to run in their shell.
  */
-command: string | null, 
+command: string | null,
 /**
  * What the reader should know before picking it — where it bills, or what
  * they will have to do once they are in the terminal.
@@ -747,7 +747,7 @@ hint: string | null, };
  * the parser keeps its own struct and the mapper converts — sharing this one
  * would break on `task_id` vs `taskId`.
  */
-export type BackgroundTask = { taskId: string, 
+export type BackgroundTask = { taskId: string,
 /**
  * Free-form kind string — `local_agent` observed, set undocumented.
  */
@@ -777,15 +777,15 @@ export type BoatPhase = "running" | "stopped" | "resuming";
  * What boat says about a server. Absent from a machine that is no sandbox, and
  * from one with no `boat` CLI or login here, which draws no boat UI at all.
  */
-export type BoatStatus = { phase: BoatPhase, 
+export type BoatStatus = { phase: BoatPhase,
 /**
  * When it auto-stops. `None` with auto-stop off.
  */
-stopsAt: string | null, 
+stopsAt: string | null,
 /**
  * It stops within [`WARN`]: raise the card, offer more time.
  */
-warning: boolean, 
+warning: boolean,
 /**
  * Why the last resume didn't take, in boat's or Wain's words.
  */
@@ -800,55 +800,55 @@ note: string | null, };
  * is known to be a bot's — no field on the index says so, so an older build
  * reading the index loses nothing. `bots.json` holds only the list.
  */
-export type Bot = { id: string, name: string, 
+export type Bot = { id: string, name: string,
 /**
  * The bot's folder: its session's cwd. Absolute, on the server holding it.
  */
-path: string, created: string, 
+path: string, created: string,
 /**
  * The face picked when it was made. `None` for a bot made before there
  * was a pick, which then draws the face its id seeds.
  */
-avatar?: BotAvatar | null, 
+avatar?: BotAvatar | null,
 /**
  * Marks a bot whose chat opens on a welcome, drawn by the app and written
  * to the log when a session starts. Wain Bot's alone; a bot made with New
  * bot greets with a real turn. The words drawn are `greeting`'s.
  */
-welcome?: string | null, 
+welcome?: string | null,
 /**
  * The messages its chat opens on, worked out by `list_bots` on every read
  * and never saved: the welcome in today's words, then the question for
  * the user's name while no bot knows it. Empty with no welcome.
  */
-greeting?: Array<string>, 
+greeting?: Array<string>,
 /**
  * Where the reader dragged it in their bot list. The list spans servers,
  * so every client sorts all its servers' bots by this; kept on the bot's
  * own server so a phone reads the order the desktop wrote (#63). `None`
  * sorts after every placed bot, in the order it was listed.
  */
-order?: number | null, 
+order?: number | null,
 /**
  * Legacy group retained for older clients and CLI requests.
  */
-group?: string | null, 
+group?: string | null,
 /**
  * Exact space name, shared with project tags. Legacy groups never seed it.
  */
-space?: string | null, 
+space?: string | null,
 /**
  * The template it was made from (#192), as `wain bot new --template`
  * names it. Its files were copied in once; this only says where from.
  */
-template?: string | null, 
+template?: string | null,
 /**
  * The template's first message, copied in when the app made the bot, so
  * its chat opens on it as Wain Bot's opens on its welcome. `{user}` and
  * `{name}` are filled on every read. `None` from the CLI: its maker
  * briefs it.
  */
-opening?: string | null, 
+opening?: string | null,
 /**
  * Whether the bot may merge pull requests itself, worked out by
  * `list_bots` from its agent's own settings and never saved. Absent where
@@ -868,7 +868,7 @@ export type BotAvatar = { shape: string, hue: number, };
  * bot's reaction to it, or its last reply — and the replies since the reader
  * last wrote. Worded here so every client draws it as it is.
  */
-export type BotPreview = { text: string | null, replies: number, 
+export type BotPreview = { text: string | null, replies: number,
 /**
  * `text` is already one plain line, to draw as it is. A server from
  * before this sends the raw reply, which the client still cleans.
@@ -878,19 +878,19 @@ plain?: boolean, };
 /**
  * One bot's card, as `bot_stalls` answers and `bot_stalls_changed` carries it.
  */
-export type BotStalls = { botId: string, 
+export type BotStalls = { botId: string,
 /**
  * The bot's current chat session.
  */
-chatId: string, 
+chatId: string,
 /**
  * Oldest stall first. Not yet filtered by any device's dismissals.
  */
-rows: Array<StallRow>, 
+rows: Array<StallRow>,
 /**
  * The bot's tasks, set-aside ones left out: the Tasks tab's count.
  */
-tasks: number, fixes: Array<FixAsk>, 
+tasks: number, fixes: Array<FixAsk>,
 /**
  * Every task of the bot's this server judged. One it could not — on a
  * machine too old to send its facts — is left to the client to judge.
@@ -900,23 +900,23 @@ judged: Array<string>, };
 /**
  * What the composer's branch picker needs to render and guard itself.
  */
-export type BranchList = { 
+export type BranchList = {
 /**
  * `None` on a detached HEAD, and for a directory that isn't a repo.
  */
-current: string | null, branches: Array<string>, 
+current: string | null, branches: Array<string>,
 /**
  * Branches a remote has and this checkout holds no local copy of, by
  * their own name (`feature/x`, not `origin/feature/x`). Only the worktree
  * picker offers them: a tree can start on one, a checkout cannot.
  */
-remoteBranches: Array<string>, 
+remoteBranches: Array<string>,
 /**
  * What a `-w` worktree forks from, resolved the way the CLI resolves it.
  * Shown in place of the branch picker in worktree mode, where the picked
  * branch has no effect. `None` when the repo has no remote.
  */
-defaultBase: string | null, 
+defaultBase: string | null,
 /**
  * Uncommitted changes, counted for the switch dialog's "you have N
  * changes". Zero switches without asking.
@@ -926,7 +926,7 @@ dirty: number, };
 /**
  * Everything that changed between two snapshots.
  */
-export type ChangeSet = { base: string, 
+export type ChangeSet = { base: string,
 /**
  * The snapshot taken to answer *this* request. Handed back so a follow-up
  * read of one file's contents resolves against the same tree the list was
@@ -941,16 +941,16 @@ export type ChangeStatus = "added" | "modified" | "deleted" | "renamed";
  * How one path differs between two snapshots. `added`/`removed` are git's own
  * numstat figures, so the row and the diff it opens cannot disagree.
  */
-export type ChangedFile = { 
+export type ChangedFile = {
 /**
  * The path as of the *new* side — where a renamed file ended up.
  */
-path: string, 
+path: string,
 /**
  * Only a rename sets this: the name the file had in the baseline, which is
  * also the name its old side has to be read under.
  */
-oldPath: string | null, status: ChangeStatus, added: number, removed: number, 
+oldPath: string | null, status: ChangeStatus, added: number, removed: number,
 /**
  * Git reports `-` for both counts here rather than a number. Listed like
  * any other change, but with no diff to open.
@@ -966,15 +966,15 @@ export type ChatMode = "everything" | "muted" | "mutedCompletely";
  * One chat with a setting of its own. `chat` is a session id, or `bot:<id>`
  * for a bot, whose chat spans several sessions.
  */
-export type ChatSetting = { chat: string, mode: ChatMode, 
+export type ChatSetting = { chat: string, mode: ChatMode,
 /**
  * When it was set.
  */
-since: string, 
+since: string,
 /**
  * When it ends by itself, for a setting the reader gave a duration.
  */
-until: string | null, 
+until: string | null,
 /**
  * The bot the reader asked, for the mark's tooltip.
  */
@@ -995,19 +995,19 @@ export type ChromiumStatus = { "state": "absent" } | { "state": "downloading", r
  * One row of the preview: what it is, where, how big, and why it can or
  * cannot go.
  */
-export type CleanupItem = { 
+export type CleanupItem = {
 /**
  * Stable across scans, and the only thing a client may send back.
  */
-id: string, kind: CleanupKind, 
+id: string, kind: CleanupKind,
 /**
  * The attached project the worktree belongs to.
  */
-project: string, 
+project: string,
 /**
  * The worktree's own name, or the cache directory's.
  */
-name: string, path: string, sizeBytes: number, 
+name: string, path: string, sizeBytes: number,
 /**
  * Worktree bytes including the caches listed separately.
  */
@@ -1015,16 +1015,16 @@ inclusiveSizeBytes?: number, sizeUnavailable: boolean, identityToken: string | n
 /**
  * RFC3339, from the worktree's mtime. Absent where it could not be read.
  */
-lastUsed: string | null, 
+lastUsed: string | null,
 /**
  * Every safety check passed, so it may be removed now.
  */
-removable: boolean, 
+removable: boolean,
 /**
  * Removable and past the retention period, which is what automatic
  * cleanup takes. A manually picked row need not be expired.
  */
-expired: boolean, 
+expired: boolean,
 /**
  * Why it can go, or exactly which check is keeping it.
  */
@@ -1038,7 +1038,7 @@ export type CleanupKind = "worktree" | "buildCache";
 /**
  * Everything one scan found on this machine.
  */
-export type CleanupPreview = { 
+export type CleanupPreview = {
 /**
  * The machine the files are on, so a phone knows what it is managing.
  */
@@ -1050,11 +1050,11 @@ generation: string, settings: CleanupSettings, items: Array<CleanupItem>,
 /**
  * Sum of every row cleanup would really take now.
  */
-reclaimableBytes: number, 
+reclaimableBytes: number,
 /**
  * Sum of every row, kept or not.
  */
-totalBytes: number, 
+totalBytes: number,
 /**
  * Why nothing is offered, where the scan could not judge the machine
  * (an unreadable session index). `None` on an ordinary scan.
@@ -1080,11 +1080,11 @@ export type CleanupScanStatus = { settings: CleanupSettings, scanning: boolean, 
  * The cleanup policy, stored in `settings.json` because the server acts on it
  * without a webview.
  */
-export type CleanupSettings = { 
+export type CleanupSettings = {
 /**
  * Opt-in, and off unless turned on.
  */
-auto: boolean, 
+auto: boolean,
 /**
  * Days since last use. Always at least one once saved.
  */
@@ -1117,7 +1117,7 @@ export type CloudBotLine = { kind: string, text: string, };
  * in to Wain (#256). The machines themselves ride `servers_changed`, each a
  * server marked `cloud`.
  */
-export type CloudInfo = { on: boolean, 
+export type CloudInfo = { on: boolean,
 /**
  * Why the last listing failed.
  */
@@ -1128,50 +1128,50 @@ error: string | null, };
  * token. `phase` is the site's (`awake`, `paused`, `saved`, `deleted`);
  * waking and restoring are the client's own, while its wake is out.
  */
-export type CloudMachine = { 
+export type CloudMachine = {
 /**
  * The control plane's id, which `Saved::cloud` holds.
  */
-id: string, repo: string, 
+id: string, repo: string,
 /**
  * `2cpu-4gb`, `4cpu-8gb` or `8cpu-16gb`.
  */
-size: string, 
+size: string,
 /**
  * The provider's state while awake (`starting`, `running`), else `stopped`.
  */
-state: string, phase: string, 
+state: string, phase: string,
 /**
  * `idle`, `silent` or `no_credit`, while paused.
  */
-pausedFor: string | null, 
+pausedFor: string | null,
 /**
  * `cloud`, or `boat` on the reader's own Boat account (#260).
  */
-host: string, 
+host: string,
 /**
  * Time awake and cost so far, as of the listing. On a Boat, which
  * bills it, no cost and only this stretch awake, both null otherwise.
  */
-seconds: number, cents: number, 
+seconds: number, cents: number,
 /**
  * The open run's rate, null while not awake.
  */
-perHourCents: number | null, org: CloudOrg, 
+perHourCents: number | null, org: CloudOrg,
 /**
  * Set once the org is inside the last 7 days before its saved tasks go.
  */
-deletesAt: string | null, deletedAt: string | null, 
+deletesAt: string | null, deletedAt: string | null,
 /**
  * `lapsed` where Wain deleted it because the org paid nothing for 30 days.
  */
-deletedFor: string | null, 
+deletedFor: string | null,
 /**
  * Set on a bot's own machine (#258), which the server that made the bot
  * keeps as a machine of its own (`Saved::cloud_machine`): never a task's
  * connection, nor one a settle deletes.
  */
-bot: CloudBot | null, 
+bot: CloudBot | null,
 /**
  * Set on a Boat machine while Wain can't use that Boat: removed, or its
  * key or sign-in refused.
@@ -1200,20 +1200,20 @@ export type CommentKind = "comment" | "approved" | "changes_requested" | "review
 /**
  * One commit, as the history list draws it.
  */
-export type Commit = { sha: string, 
+export type Commit = { sha: string,
 /**
  * First parent — the side this commit's own diff is taken against. `None`
  * on the root commit, where the caller substitutes git's empty tree. A
  * merge keeps only its first parent, so it reads as what the merge brought
  * onto this branch rather than as everything both sides ever did.
  */
-parent: string | null, subject: string, body: string, author: string, 
+parent: string | null, subject: string, body: string, author: string,
 /**
  * What the history list draws a face from. Git has no account behind a
  * commit — only whatever the author configured — so this is the only
  * identity here, and the frontend resolves it to a picture or to a letter.
  */
-authorEmail: string, 
+authorEmail: string,
 /**
  * RFC 3339, matching every other timestamp that reaches the frontend.
  */
@@ -1224,11 +1224,11 @@ export type ContextWindow = { usedTokens: number, maxTokens: number, };
 /**
  * See [`SessionIndexItem::cut`].
  */
-export type Cut = { cause: CutCause, 
+export type Cut = { cause: CutCause,
 /**
  * The background subagents the restart stopped, by description.
  */
-subagents?: Array<string>, 
+subagents?: Array<string>,
 /**
  * RFC3339, when the turn was cut, as near as the next start can tell.
  */
@@ -1267,13 +1267,13 @@ export type DeltaEvent = { "delta": "block_start", block: BlockRef, blockType: B
 /**
  * One row in the Files view's tree.
  */
-export type DirEntry = { name: string, 
+export type DirEntry = { name: string,
 /**
  * Relative to the session's directory, `/`-joined. The key the tree caches
  * its listings under and the one it expands on, so it is the whole of what
  * a row has to carry back.
  */
-path: string, isDir: boolean, 
+path: string, isDir: boolean,
 /**
  * Dimmed rather than hidden, the way VS Code draws one.
  */
@@ -1295,11 +1295,11 @@ export type DismissedPr = { url: string, number: number, title: string, };
  * started it — closing settings mid-download must not cancel it, and reopening
  * must find it still running.
  */
-export type DownloadProgress = { modelId: string, received: number, total: number, 
+export type DownloadProgress = { modelId: string, received: number, total: number,
 /**
  * Set once, on the last event, when the model failed to land.
  */
-error: string | null, 
+error: string | null,
 /**
  * The reader called it off. Terminal, like `error`, and **not** derivable
  * from the counts: a cancel is over without being complete, so the closing
@@ -1328,7 +1328,7 @@ export type ErrorSource = "harness" | "parser" | "process";
 /**
  * An installed app a path can be handed to.
  */
-export type ExternalApp = { 
+export type ExternalApp = {
 /**
  * The bundle's absolute path, and the app's address everywhere else here.
  *
@@ -1337,14 +1337,14 @@ export type ExternalApp = {
  * install of an editor, or a stale index, silently opens the wrong one.
  * The scan found this bundle by path; the path is what it knows.
  */
-path: string, name: string, kind: ExternalAppKind, 
+path: string, name: string, kind: ExternalAppKind,
 /**
  * The app's own icon as a `data:` PNG, or `None` where none could be read.
  * Absent is ordinary — a bundle can keep its icon in an asset catalog with
  * no `.icns` beside it — so the button falls back to a glyph rather than
  * treating this as a failure.
  */
-icon: string | null, 
+icon: string | null,
 /**
  * Takes a directory as well as a file. False for the editors that open
  * files alone — GNOME Text Editor and gedit answer a folder with "Could
@@ -1366,7 +1366,7 @@ export type Failure = { message: string, fix: Fix | null, };
  * No `unknown` catch-all, unlike the persisted types: this never reaches disk,
  * so an older build can never be asked to read a shape it has not heard of.
  */
-export type FileBody = { "kind": "text", text: string, } | { "kind": "image", 
+export type FileBody = { "kind": "text", text: string, } | { "kind": "image",
 /**
  * A `data:` URL rather than a path: the asset protocol is scoped to
  * the attachments directory and must stay scoped, so a file anywhere
@@ -1383,12 +1383,12 @@ export type FileEdit = { path: string, change: FileChange, unifiedDiff: string |
  * also what gets typed into the prompt — the CLI resolves `@path` against the
  * same cwd the child was spawned in, so no rewriting is needed on either side.
  */
-export type FileMatch = { path: string, 
+export type FileMatch = { path: string,
 /**
  * The last segment, split out so the row can weight the name over the
  * directory rather than making the reader find it inside the path.
  */
-name: string, 
+name: string,
 /**
  * Everything before `name`, without a trailing slash. Empty at the root.
  */
@@ -1397,16 +1397,16 @@ dir: string, };
 /**
  * Both sides of one file's change, as the text a diff viewer compares.
  */
-export type FileVersions = { 
+export type FileVersions = {
 /**
  * `None` for a file the baseline didn't have — the viewer draws an
  * addition rather than a diff against the empty string.
  */
-oldText: string | null, 
+oldText: string | null,
 /**
  * `None` for a file the turn deleted.
  */
-newText: string | null, 
+newText: string | null,
 /**
  * Set when a side exists but is being withheld, so the panel can name the
  * reason instead of drawing an empty diff and looking broken.
@@ -1434,7 +1434,7 @@ export type FolderEntry = { name: string, path: string, };
  * What `browse_folders` answers: where the picker stands, the parent it may go
  * up to, and the folders inside.
  */
-export type FolderListing = { path: string, 
+export type FolderListing = { path: string,
 /**
  * `None` at a filesystem root, and where the parent cannot be read, so an
  * Up row never leads the reader into a refusal.
@@ -1444,11 +1444,11 @@ parent: string | null, folders: Array<FolderEntry>, };
 /**
  * A repository the signed-in `gh` user can reach.
  */
-export type GithubRepo = { 
+export type GithubRepo = {
 /**
  * `owner/name`.
  */
-slug: string, description: string | null, 
+slug: string, description: string | null,
 /**
  * Where it already lives on this machine: an attached project, or a
  * directory in `~/wain` whose GitHub remote names it. Picking one of these
@@ -1487,7 +1487,7 @@ export type ImageRef = { path: string | null, url: string | null, mimeType: stri
 /**
  * An input the reader can pick in settings.
  */
-export type InputDevice = { 
+export type InputDevice = {
 /**
  * Also the identity: devices are stored and matched by name.
  *
@@ -1517,7 +1517,7 @@ export type InstallError = { "stage": "install", message: string, } | { "stage":
 /**
  * What the settings dialog draws. `None` is a tracker nobody has connected.
  */
-export type IntegrationsView = { linear: TrackerAccount | null, github: TrackerAccount | null, 
+export type IntegrationsView = { linear: TrackerAccount | null, github: TrackerAccount | null,
 /**
  * The connected Linear workspace's address and team keys, which is what
  * links a bare `PLO-637` in a chat. `None` with no key, before the first
@@ -1532,25 +1532,25 @@ linearWorkspace: LinearWorkspace | null, };
  * read does not ask for descriptions or comments, and a struct that carries
  * them anyway hands the panel an issue whose body is silently missing.
  */
-export type Issue = { tracker: IssueTracker, id: string, identifier: string, title: string, url: string, state: IssueState, priority: IssuePriority, assignee: IssuePerson | null, 
+export type Issue = { tracker: IssueTracker, id: string, identifier: string, title: string, url: string, state: IssueState, priority: IssuePriority, assignee: IssuePerson | null,
 /**
  * Who filed it. A different question from who is *doing* it, and the one
  * that more often has an answer: an issue is always opened by somebody and
  * is frequently assigned to nobody — which on GitHub is the ordinary case
  * rather than a gap.
  */
-author: IssuePerson | null, labels: Array<IssueLabel>, 
+author: IssuePerson | null, labels: Array<IssueLabel>,
 /**
  * Team key (`DRA`) — what the identifier is built from, so a row filtered
  * across teams still says which one it belongs to.
  */
-team: string | null, project: string | null, updatedAt: string, 
+team: string | null, project: string | null, updatedAt: string,
 /**
  * When it was filed. Beside `updated_at` rather than replacing it: the
  * list row says when the work appeared, the opened issue's own header says
  * when it last moved, and those are two questions.
  */
-createdAt: string, 
+createdAt: string,
 /**
  * Pull requests linked to it, by number.
  *
@@ -1560,7 +1560,7 @@ createdAt: string,
  * since that is what the chip says — a row that has to be opened to learn
  * whether anybody has started is the row asking to be clicked through.
  */
-pullRequests: Array<number>, 
+pullRequests: Array<number>,
 /**
  * GitHub's issue type (Bug, Feature, Task…). A name and a colour, so it
  * reuses [`IssueLabel`]. Always `None` on Linear, which has no such field.
@@ -1579,11 +1579,11 @@ issueType: IssueLabel | null, };
  * Bytes rather than a signed URL because Linear issues none, and `data:`
  * rather than a local file because these are read once and thrown away.
  */
-export type IssueAsset = { 
+export type IssueAsset = {
 /**
  * `image/png`, `text/plain`… as the server reported it.
  */
-mime: string, 
+mime: string,
 /**
  * `data:<mime>;base64,…`, ready to put in a `src` or an `href`.
  */
@@ -1594,7 +1594,7 @@ dataUrl: string, bytes: number, };
  * closed as a bool, never the issues page's state enum, so the logged line
  * cannot fail a reader whose enum lacks a kind.
  */
-export type IssueCardRow = { number: number, title: string, url: string, closed: boolean, labels: Array<IssueLabel>, 
+export type IssueCardRow = { number: number, title: string, url: string, closed: boolean, labels: Array<IssueLabel>,
 /**
  * The description's opening, flattened to one paragraph.
  */
@@ -1605,12 +1605,12 @@ export type IssueComment = { author: IssuePerson, body: string, createdAt: strin
 /**
  * One issue, opened. The panel's read.
  */
-export type IssueDetail = { 
+export type IssueDetail = {
 /**
  * Markdown, as the tracker holds it. `None` for an issue nobody wrote one
  * for, which the panel says plainly rather than drawing an empty box.
  */
-description: string | null, comments: Array<IssueComment>, 
+description: string | null, comments: Array<IssueComment>,
 /**
  * Every status this issue's own team offers, in workflow order — what the
  * header's status menu draws.
@@ -1620,25 +1620,25 @@ description: string | null, comments: Array<IssueComment>,
  * open is a menu that opens empty. Per *team*, so an issue moved between
  * teams offers the states of wherever it now lives.
  */
-states: Array<IssueState>, tracker: IssueTracker, id: string, identifier: string, title: string, url: string, state: IssueState, priority: IssuePriority, assignee: IssuePerson | null, 
+states: Array<IssueState>, tracker: IssueTracker, id: string, identifier: string, title: string, url: string, state: IssueState, priority: IssuePriority, assignee: IssuePerson | null,
 /**
  * Who filed it. A different question from who is *doing* it, and the one
  * that more often has an answer: an issue is always opened by somebody and
  * is frequently assigned to nobody — which on GitHub is the ordinary case
  * rather than a gap.
  */
-author: IssuePerson | null, labels: Array<IssueLabel>, 
+author: IssuePerson | null, labels: Array<IssueLabel>,
 /**
  * Team key (`DRA`) — what the identifier is built from, so a row filtered
  * across teams still says which one it belongs to.
  */
-team: string | null, project: string | null, updatedAt: string, 
+team: string | null, project: string | null, updatedAt: string,
 /**
  * When it was filed. Beside `updated_at` rather than replacing it: the
  * list row says when the work appeared, the opened issue's own header says
  * when it last moved, and those are two questions.
  */
-createdAt: string, 
+createdAt: string,
 /**
  * Pull requests linked to it, by number.
  *
@@ -1648,7 +1648,7 @@ createdAt: string,
  * since that is what the chip says — a row that has to be opened to learn
  * whether anybody has started is the row asking to be clicked through.
  */
-pullRequests: Array<number>, 
+pullRequests: Array<number>,
 /**
  * GitHub's issue type (Bug, Feature, Task…). A name and a colour, so it
  * reuses [`IssueLabel`]. Always `None` on Linear, which has no such field.
@@ -1658,7 +1658,7 @@ issueType: IssueLabel | null, };
 /**
  * The filter row's options, read once per connection rather than per keystroke.
  */
-export type IssueFilters = { teams: Array<IssueGroup>, projects: Array<IssueGroup>, 
+export type IssueFilters = { teams: Array<IssueGroup>, projects: Array<IssueGroup>,
 /**
  * The labels the filter row offers, with the colours they are drawn in.
  *
@@ -1668,13 +1668,13 @@ export type IssueFilters = { teams: Array<IssueGroup>, projects: Array<IssueGrou
  * match nothing in the one on screen. Empty for Linear, where the section
  * is simply not drawn.
  */
-labels: Array<IssueLabel>, 
+labels: Array<IssueLabel>,
 /**
  * The issue types the repository's org defines, read beside the labels
  * and for the same reason. Empty for Linear, a personal repository, or an
  * org with none, and the menu is not drawn then.
  */
-issueTypes: Array<IssueLabel>, 
+issueTypes: Array<IssueLabel>,
 /**
  * Every team's workflow states, keyed by team **key** (`DRA`) — what a
  * row carries, where `teams` above is keyed by UUID.
@@ -1689,7 +1689,7 @@ export type IssueGroup = { id: string, name: string, };
 
 export type IssueLabel = { name: string, color: string, };
 
-export type IssuePerson = { name: string, 
+export type IssuePerson = { name: string,
 /**
  * `None` for an account with no picture, which the panel draws as an
  * initial rather than as a gap — same bargain the PR panel makes.
@@ -1707,36 +1707,36 @@ export type IssuePriority = "urgent" | "high" | "medium" | "low" | "none";
 /**
  * What the issues page can narrow to, and what the picker asks with.
  */
-export type IssueQuery = { 
+export type IssueQuery = {
 /**
  * Which tracker is being asked. `#[serde(default)]` on the struct makes an
  * absent one Linear, which is what every caller meant before there were
  * two.
  */
-tracker: IssueTracker, 
+tracker: IssueTracker,
 /**
  * Free text. Linear matches it against title, description and a whole
  * identifier, and GitHub reads it as its own search syntax; an empty query
  * is the resting state and lists rather than searches.
  */
-text: string | null, scope: IssueScope, 
+text: string | null, scope: IssueScope,
 /**
  * Linear team id — and under GitHub the **repository slug**, since a
  * repository is what an issue there belongs to and what the page reads one
  * at a time. One field rather than two, because it is one question: which
  * bucket of the tracker to read.
  */
-teamId: string | null, projectId: string | null, 
+teamId: string | null, projectId: string | null,
 /**
  * One label's name, or `None` for no label filter. The name rather than an
  * id, since that is what `gh issue list --label` takes and what a label is
  * addressed by on GitHub.
  */
-label: string | null, 
+label: string | null,
 /**
  * One issue type's name, or `None` for any. GitHub alone.
  */
-issueType: string | null, 
+issueType: string | null,
 /**
  * Which half of the workspace to read: the unfinished issues, or the done
  * and cancelled ones.
@@ -1760,12 +1760,12 @@ settled: boolean, };
  * that is the right way round, since the alternative is a row that cannot be
  * drawn while the workspace is unreachable.
  */
-export type IssueRef = { tracker: IssueTracker, 
+export type IssueRef = { tracker: IssueTracker,
 /**
  * The tracker's own stable id, which survives a move between teams where
  * `identifier` does not.
  */
-id: string, 
+id: string,
 /**
  * What a person calls it: `DRA-53`.
  */
@@ -1780,12 +1780,12 @@ identifier: string, title: string, url: string, };
  */
 export type IssueScope = "assigned" | "created" | "all";
 
-export type IssueState = { 
+export type IssueState = {
 /**
  * The tracker's own id. What a status write names — a state is addressed
  * by id and never by name, since two teams can both call one "In Review".
  */
-id: string, name: string, kind: IssueStateKind, 
+id: string, name: string, kind: IssueStateKind,
 /**
  * The tracker's own colour, so a status reads the same here as it does in
  * the app the reader also has open.
@@ -1837,19 +1837,19 @@ export type LearnedDiff = { path: string, before: string, after: string, };
  * `kind` and `change` are plain strings, never enums, so a kind a later build
  * adds cannot fail an older reader's whole line.
  */
-export type LearnedFile = { 
+export type LearnedFile = {
 /**
  * Relative to the bot's folder.
  */
-path: string, 
+path: string,
 /**
  * `instructions`, `skill` or `memory`.
  */
-kind: string, 
+kind: string,
 /**
  * `added`, `changed` or `removed`.
  */
-change: string, 
+change: string,
 /**
  * One line saying what was learned: the rule added, or the skill's or
  * memory's own `description`.
@@ -1862,20 +1862,20 @@ summary: string, };
  */
 export type Library = { docs: Array<LibraryDoc>, items: Array<LibraryItem>, pinned: Array<string>, };
 
-export type LibraryDoc = { 
+export type LibraryDoc = {
 /**
  * Absolute, on the server holding the bot.
  */
-path: string, 
+path: string,
 /**
  * Under `docs/`, `/`-separated: `marketing/weekly-review.md`.
  */
-rel: string, 
+rel: string,
 /**
  * A markdown doc's first `# ` heading: the bot names files by date or
  * slug, and the heading is what it called the doc.
  */
-title?: string, 
+title?: string,
 /**
  * RFC3339.
  */
@@ -1885,11 +1885,11 @@ modified: string, };
  * A link or a file outside `docs/`, filed by the bot. `kind` is `link` or
  * `file`, a string so a kind a later build adds cannot fail this one's read.
  */
-export type LibraryItem = { id: string, kind: string, 
+export type LibraryItem = { id: string, kind: string,
 /**
  * The URL, or the file's absolute path on the server holding the bot.
  */
-target: string, title?: string, 
+target: string, title?: string,
 /**
  * RFC3339.
  */
@@ -1904,17 +1904,17 @@ export type LinearWorkspace = { urlKey: string, teamKeys: Array<string>, };
 /**
  * Where this server stands, as the app and `wain login` read it.
  */
-export type LinkState = { linked: Linked | null, pending: PendingLink | null, 
+export type LinkState = { linked: Linked | null, pending: PendingLink | null,
 /**
  * Why the last link ended without linking: cancelled, expired, failed.
  */
 error: string | null, };
 
-export type Linked = { 
+export type Linked = {
 /**
  * What the org calls this server.
  */
-serverName: string, org: LinkedOrg, 
+serverName: string, org: LinkedOrg,
 /**
  * The site that holds the link, `https://www.wainhq.com` outside testing.
  */
@@ -1936,15 +1936,15 @@ export type LoginOutcome = "done" | "declined" | "withdrawn" | "replaced" | "oth
  * begins: the line holding the cursor once the output before it is written
  * is the line marked. `seq` orders marks, for a client to apply each once.
  */
-export type Mark = { seq: number, at: number, kind: MarkKind, 
+export type Mark = { seq: number, at: number, kind: MarkKind,
 /**
  * Stopped: the agent, or the user and their name where known.
  */
-who?: Who | null, by?: string | null, 
+who?: Who | null, by?: string | null,
 /**
  * Exited: the command that exited.
  */
-command?: string | null, 
+command?: string | null,
 /**
  * Exited: its code, where the shell said.
  */
@@ -1960,7 +1960,7 @@ export type MarkKind = "agent" | "stopped" | "exited";
  * Shared with the harness parsers rather than duplicated — the wire shape
  * matches, so they deserialize straight into this.
  */
-export type McpServer = { name: string, 
+export type McpServer = { name: string,
 /**
  * Free-form: `connected`, `pending`, `needs-auth` observed, set undocumented.
  */
@@ -1983,41 +1983,41 @@ export type MergeMethod = "merge" | "squash" | "rebase";
  * replayed from the log, so attribution that lived only in memory would be
  * gone on the next open.
  */
-export type MessageSender = { sessionId: string, title: string, 
+export type MessageSender = { sessionId: string, title: string,
 /**
  * The machine the sender runs on, where that is not this one. Stamped by
  * the forwarding app, so it names the machine it came from.
  */
-machine: string | null, 
+machine: string | null,
 /**
  * The bot whose chat sent it, where one did. `title` is then the bot's
  * name, and the chat draws the bot's own face.
  */
-botId?: string, 
+botId?: string,
 /**
  * A bot's routine woke it (#972): `session_id` is then the routine's id
  * and `title` its name. Hidden in the bot's chat, like a task's report,
  * unless `prompt` says what the routine asks.
  */
-routine?: boolean, 
+routine?: boolean,
 /**
  * With `routine`, the routine's own prompt (#258), which the bot's chat
  * draws under the routine's name in place of the report.
  */
-prompt?: string, 
+prompt?: string,
 /**
  * The bot-to-bot exchange a bot's message belongs to, and how many
  * messages deep it is. Written by the server alone, so no bot can reset it.
  */
-chain?: string, hop?: number, 
+chain?: string, hop?: number,
 /**
  * Sent with `--ask`: the receiving bot's reply is passed back to it.
  */
-ask?: boolean, 
+ask?: boolean,
 /**
  * The answer to an `--ask`, passed back by Wain. Needs no answer itself.
  */
-reply?: boolean, 
+reply?: boolean,
 /**
  * The id of the report from a task on another machine that this message
  * delivers (#53). Logged, so the bot's server finds it here before it acks
@@ -2025,17 +2025,17 @@ reply?: boolean,
  */
 report?: string, };
 
-export type Model = { 
+export type Model = {
 /**
  * What an index entry records.
  */
-id: ModelId, label: string, 
+id: ModelId, label: string,
 /**
  * Empty means the model has no effort levels. The CLI tolerates `--effort`
  * on such a model and ignores it, so this drives the UI and keeps the
  * persisted value honest rather than preventing a crash.
  */
-efforts: Array<Effort>, defaultEffort: Effort | null, 
+efforts: Array<Effort>, defaultEffort: Effort | null,
 /**
  * What `--model` receives, where that differs from the persisted id.
  *
@@ -2044,7 +2044,7 @@ efforts: Array<Effort>, defaultEffort: Effort | null,
  * table at all. That table, moved onto the row it describes, so a
  * discovered model carries its own alias instead of needing an arm here.
  */
-arg: string, 
+arg: string,
 /**
  * Who serves it, where the harness has more than one.
  *
@@ -2052,7 +2052,7 @@ arg: string,
  * reads as "do not group". pi's ids are `provider/model`, so the split is
  * its own and made once, in `harness/pi/models.rs`.
  */
-provider: string, 
+provider: string,
 /**
  * Whether the composer's image tray can send to this model at all.
  *
@@ -2060,7 +2060,7 @@ provider: string,
  * a tray that offers to attach a screenshot to it fails at the send with a
  * sentence the reader cannot act on.
  */
-acceptsImages: boolean, 
+acceptsImages: boolean,
 /**
  * Left out of the picker's default shortlist, so off until the reader
  * turns it on under "Shortlist models".
@@ -2070,7 +2070,7 @@ acceptsImages: boolean,
  * older models are added. The flag decides what is *drawn* by default,
  * never what may be run. The frontend reads it once, at seeding.
  */
-secondary: boolean, 
+secondary: boolean,
 /**
  * Whether this model has a fast mode to ask for.
  *
@@ -2115,12 +2115,12 @@ export type ModelId = string;
  * the session on `in_progress`. A shape we don't recognize must cost this
  * struct a field, never the line.
  */
-export type ModelUsage = { 
+export type ModelUsage = {
 /**
  * The harness's own key — a dated id (`claude-haiku-4-5-20251001`), not the
  * alias a session was started with.
  */
-model: string, inputTokens: number | null, outputTokens: number | null, cachedInputTokens: number | null, cacheWriteTokens: number | null, webSearchRequests: number | null, costUsd: number | null, 
+model: string, inputTokens: number | null, outputTokens: number | null, cachedInputTokens: number | null, cacheWriteTokens: number | null, webSearchRequests: number | null, costUsd: number | null,
 /**
  * This model's context window. Also what the composer's gauge measures
  * against — see `context_window` in the Claude Code mapper.
@@ -2135,11 +2135,11 @@ export type NotifyState = { toggles: Toggles, chats: Array<ChatSetting>, };
 /**
  * A code waiting to be typed into an assistant's sign-in page.
  */
-export type Pairing = { 
+export type Pairing = {
 /**
  * The MCP URL to paste into the assistant.
  */
-url: string, 
+url: string,
 /**
  * `ABCD-EFGH`.
  */
@@ -2148,15 +2148,15 @@ code: string, expiresInSecs: number, access: Access, };
 /**
  * A code waiting for approval.
  */
-export type PendingLink = { 
+export type PendingLink = {
 /**
  * The approve page with the code filled in.
  */
-url: string, 
+url: string,
 /**
  * The bare page, for typing the code on another device.
  */
-shortUrl: string, 
+shortUrl: string,
 /**
  * `ABCD-EFGH`.
  */
@@ -2183,11 +2183,11 @@ export type PermissionMode = "default" | "plan" | "manual" | "acceptEdits" | "au
  * a rule that grants more than it appears to from ever being assembled on the
  * UI side.
  */
-export type PermissionOption = { 
+export type PermissionOption = {
 /**
  * Unique within its request, and the whole of what the app sends back.
  */
-id: string, label: string, kind: PermissionOptionKind, 
+id: string, label: string, kind: PermissionOptionKind,
 /**
  * Whether picking this lets the call run. Both `Deny` kinds carry
  * [`Deny`](PermissionBehavior::Deny); everything else allows.
@@ -2201,16 +2201,16 @@ behavior: PermissionBehavior, };
  */
 export type PermissionOptionKind = "once" | "always_rule" | "always_directory" | "switch_mode" | "deny";
 
-export type PrCheck = { name: string, state: CheckState, 
+export type PrCheck = { name: string, state: CheckState,
 /**
  * Where the log lives. `None` for a check that reports no link.
  */
-url: string | null, 
+url: string | null,
 /**
  * The Actions workflow this run belongs to, when it is one — several
  * workflows can contribute checks of the same name.
  */
-workflow: string | null, 
+workflow: string | null,
 /**
  * The mark of whoever reports this check — Vercel's logo on a Vercel
  * check. It is what makes a list of check names scannable without reading
@@ -2229,29 +2229,29 @@ avatar: string | null, };
  */
 export type PrChecksState = "RUNNING" | "FAILING" | "CLEAR";
 
-export type PrComment = { 
+export type PrComment = {
 /**
  * GitHub's node id, unique across comments, reviews and review comments.
  * What the pull requests page picks rows by: a review's `url` was the
  * PR's own until reviews asked for theirs. Absent from an older server.
  */
-id: string, author: string, 
+id: string, author: string,
 /**
  * The commenter's picture. `None` for an account that has none, which the
  * panel draws as their initial rather than as a gap.
  */
-avatar: string | null, body: string, createdAt: string, url: string, kind: CommentKind, 
+avatar: string | null, body: string, createdAt: string, url: string, kind: CommentKind,
 /**
  * The file an inline review comment hangs on — `path:line`, or the path
  * alone once GitHub has forgotten which line it pointed at. `None` for
  * everything on the conversation timeline, which hangs on nothing.
  */
-path: string | null, 
+path: string | null,
 /**
  * Whether the thread has been settled. False for every row that is not a
  * thread, since only a review thread can be resolved.
  */
-resolved: boolean, 
+resolved: boolean,
 /**
  * The rest of the thread, oldest first. Only an inline comment carries
  * any: a PR's own conversation is flat, so a reply is either part of a
@@ -2259,11 +2259,11 @@ resolved: boolean,
  */
 replies: Array<PrComment>, };
 
-export type PrDetail = { 
+export type PrDetail = {
 /**
  * The description as GitHub stores it: markdown, images as links.
  */
-body: string, createdAt: string, authorAvatar: string | null, labels: Array<IssueLabel>, 
+body: string, createdAt: string, authorAvatar: string | null, labels: Array<IssueLabel>,
 /**
  * Asked and answered, one entry per person or team.
  */
@@ -2278,17 +2278,17 @@ export type PrHead = { branch: string, repo: string, };
 /**
  * A pull request as the pull requests page lists it, beside its [`PrMark`].
  */
-export type PrListing = { title: string, author: string, authorAvatar: string | null, updatedAt: string, additions: number, deletions: number, 
+export type PrListing = { title: string, author: string, authorAvatar: string | null, updatedAt: string, additions: number, deletions: number,
 /**
  * Conversation comments plus inline threads, the two lists the panel
  * draws as one timeline.
  */
-commentCount: number, 
+commentCount: number,
 /**
  * The head branch lives in someone else's fork, so a session here can
  * neither match it by name nor push to it.
  */
-isCrossRepository: boolean, viewerDidAuthor: boolean, 
+isCrossRepository: boolean, viewerDidAuthor: boolean,
 /**
  * A review is asked of the viewer and not yet given. Requests to a team
  * the viewer is in are not counted.
@@ -2302,27 +2302,27 @@ reviewRequested: boolean, };
  * what became of it" and nothing else, so carrying checks, comments and review
  * threads for every session in the list would be payload nobody reads.
  */
-export type PrMark = { number: number, 
+export type PrMark = { number: number,
 /**
  * Where the mark opens it. A scalar, so asking costs no rate-limit points.
  */
-url: string, 
+url: string,
 /**
  * The branch it was opened from — what the caller matches a session by.
  */
-headRefName: string, 
+headRefName: string,
 /**
  * The tip commit's sha, on the open half alone. A push is a new one,
  * which is what restarts the merge card's wait for checks to register.
  * Optional in TS too, since a server older than the field sends none.
  */
-headOid?: string, isDraft: boolean, state: PrMarkState, checksState: PrChecksState, 
+headOid?: string, isDraft: boolean, state: PrMarkState, checksState: PrChecksState,
 /**
  * How many checks and statuses report on the tip, on the open half alone.
  * Zero is both "no CI" and "CI not started yet", which only a count seen on
  * an earlier push can tell apart.
  */
-checkCount?: number, 
+checkCount?: number,
 /**
  * Enough of the panel's merge fields to answer "can this land now", which
  * the sidebar itself draws nothing from — the notice for a pull request
@@ -2333,12 +2333,12 @@ checkCount?: number,
  * `None` on the merged half, where they are not asked for. The frontend
  * reads that as *unknown* rather than as ready — see `mergeVerdict`.
  */
-mergeable: string | null, mergeStateStatus: string | null, 
+mergeable: string | null, mergeStateStatus: string | null,
 /**
  * `APPROVED`, `CHANGES_REQUESTED` or `REVIEW_REQUIRED`; `None` where the
  * repo asks for no review, and on the merged half.
  */
-reviewDecision: string | null, 
+reviewDecision: string | null,
 /**
  * What the pull requests page draws on the row, on the open half alone.
  * Absent from a server older than the page.
@@ -2355,7 +2355,7 @@ listing?: PrListing, };
  */
 export type PrMarkState = "OPEN" | "MERGED";
 
-export type PrReviewer = { 
+export type PrReviewer = {
 /**
  * A login, or a team's name.
  */
@@ -2365,11 +2365,11 @@ name: string, avatar: string | null, state: ReviewerState, };
  * What the pull requests page lists: the reader's open pull requests across
  * GitHub, and the owners they can narrow it to.
  */
-export type PrSearch = { 
+export type PrSearch = {
 /**
  * The reader's own login, first among the owners.
  */
-viewer: string, 
+viewer: string,
 /**
  * The organizations the reader belongs to, as GitHub lists them.
  */
@@ -2396,31 +2396,54 @@ export type PrivacySettings = { usage: boolean, crashReports: boolean, lockedBy:
  * [`crate::store::SessionIndexItem::project_path`], which records where a
  * session *did* run — a project can be detached without rewriting history.
  */
-export type Project = { 
+export type Project = {
 /**
  * Canonicalized at attach time, so this is the only spelling of the path
  * that ever reaches the index or the sidebar's grouping key.
  */
-path: string, 
+path: string,
 /**
  * Folder name as of attaching. Cached so a project whose directory was
  * since renamed or removed still has a label.
  */
-name: string, 
+name: string,
+/**
+ * The reader's label for this project's group (#453), or `None` to read as
+ * [`Project::name`]. Display only: renaming never touches the path or repo,
+ * and a blank rename clears back to the folder name.
+ */
+displayName?: string,
+/**
+ * Whether the project's group is collapsed in the session lists (#453).
+ * `None` from files written before grouping existed, which read expanded;
+ * collapsing back writes `None` again rather than a stored false.
+ */
+collapsed?: boolean,
+/**
+ * When the label above was last written (#453 review), so an explicit
+ * clear on one machine wins over a stale label on a sibling that
+ * reconnects later. Absent from files written before it existed.
+ */
+labelAt?: string,
+/**
+ * When `collapsed` was last written, for the same reason: an expansion
+ * is a write too, and must outrank an older collapse elsewhere.
+ */
+collapsedAt?: string,
 /**
  * Which space the project belongs to, or `None` for one nobody filed.
  * The tag is the whole record of a space — there is no spaces file — so a
  * space exists exactly while some project names it, and the last project
  * leaving takes it with them.
  */
-space: string | null, 
+space: string | null,
 /**
  * The repository this checkout is of, so one repo on several machines reads
  * as one project. Read from git on every list and never saved, since a
  * remote can change under us. Absent from a server older than this field
  * and from a repo with no shared remote, both of which group on `path`.
  */
-remote?: string, 
+remote?: string,
 /**
  * Which project launch reopens, and nothing else. It was the sort key too,
  * which moved every picker's rows on each pick; order is now the file's
@@ -2433,17 +2456,17 @@ lastSelected: string, };
  */
 export type ProviderChoice = { id: string, label: string, };
 
-export type PullRequest = { number: number, title: string, url: string, 
+export type PullRequest = { number: number, title: string, url: string,
 /**
  * `OPEN`, `CLOSED` or `MERGED`, carried through as GitHub's own word.
  */
-state: string, isDraft: boolean, author: string, baseRefName: string, headRefName: string, 
+state: string, isDraft: boolean, author: string, baseRefName: string, headRefName: string,
 /**
  * Whether that branch is still on the remote. `headRefName` survives the
  * branch itself — a merged PR keeps naming the branch it came from — so
  * the name cannot answer this and `headRef` going null is what does.
  */
-headRefExists: boolean, 
+headRefExists: boolean,
 /**
  * Whether the head branch lives in a fork rather than in this repo.
  *
@@ -2453,28 +2476,28 @@ headRefExists: boolean,
  * branch that merely shares its name. Unknown reads as `true`, because
  * the only thing this gates is a deletion.
  */
-isCrossRepository: boolean, 
+isCrossRepository: boolean,
 /**
  * `MERGEABLE`, `CONFLICTING`, or `UNKNOWN` while GitHub is still working
  * the merge out — which it starts doing lazily, on being asked.
  */
-mergeable: string, 
+mergeable: string,
 /**
  * The finer answer: `CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, `UNSTABLE`,
  * `DRAFT`, `HAS_HOOKS`, `UNKNOWN`.
  */
-mergeStateStatus: string, 
+mergeStateStatus: string,
 /**
  * `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`. `None` where the
  * repo requires no review, which `gh` reports as an empty string.
  */
-reviewDecision: string | null, checks: Array<PrCheck>, 
+reviewDecision: string | null, checks: Array<PrCheck>,
 /**
  * Comments, reviews and inline threads in one list, oldest first — the
  * order GitHub reads them in, and the only order in which a bot's reply to
  * a review makes sense. A thread is one entry carrying its own replies.
  */
-comments: Array<PrComment>, 
+comments: Array<PrComment>,
 /**
  * Lines added and removed across the whole PR, and how many files moved.
  * The same figures the changes panel shows for a turn, for the same
@@ -2489,23 +2512,23 @@ additions: number, deletions: number, changedFiles: number, updatedAt: string, }
  * filed under, so the text has to survive the round trip unchanged — the
  * harness matches on it verbatim.
  */
-export type Question = { question: string, 
+export type Question = { question: string,
 /**
  * A short chip label for the question — "Indentation", "Auth method".
  */
-header: string | null, 
+header: string | null,
 /**
  * Whether several options may be picked, in which case the answer is one
  * comma-separated string rather than a list.
  */
-multiSelect: boolean, 
+multiSelect: boolean,
 /**
  * Two to four, per the tool's own schema. Never exhaustive: the harness
  * promises the user a free-text box alongside them, and instructs the model
  * not to offer an "Other" option because of it — so a renderer that shows
  * only these takes an answer away.
  */
-options: Array<QuestionOption>, 
+options: Array<QuestionOption>,
 /**
  * Whether an answer outside [`options`](Self::options) is one the asker can
  * take.
@@ -2519,12 +2542,12 @@ options: Array<QuestionOption>,
  */
 freeText: boolean, };
 
-export type QuestionOption = { 
+export type QuestionOption = {
 /**
  * What the user picks, and what travels back as the answer — the harness
  * has no option ids, so the label is the value.
  */
-label: string, description: string | null, 
+label: string, description: string | null,
 /**
  * Markdown the harness expects shown in a monospace box. Single-select
  * questions only.
@@ -2550,25 +2573,25 @@ export type QueueChangedEvent = { sessionId: string, queued: Array<QueuedMessage
  * ([`save_queue`]), so a restart that cuts the turn it waits behind still
  * sends it after the resume (#165).
  */
-export type QueuedMessage = { id: string, sessionId: string, 
+export type QueuedMessage = { id: string, sessionId: string,
 /**
  * The raw prompt. Attachments are resolved at flush rather than now, so
  * what the composer gets back on a cancel is what the user typed.
  */
-text: string, attachmentPaths: Array<string>, 
+text: string, attachmentPaths: Array<string>,
 /**
  * Held with the prompt rather than looked up at flush: a relayed message
  * can wait out a long turn, and the sending session may be renamed or
  * deleted before the boundary that delivers it.
  */
-from: MessageSender | null, 
+from: MessageSender | null,
 /**
  * Resolved when the prompt was typed, not at flush, for `from`'s reason:
  * a held prompt can wait out a long turn, and re-reading the tracker at
  * the boundary would put a network call — and its failure — inside the
  * flush.
  */
-issues: Array<IssueRef>, 
+issues: Array<IssueRef>,
 /**
  * Wain's own prompt, which nobody typed: a bot's kickoff or review, or a
  * reaction told to the agent. No client draws it and a cancel never takes
@@ -2588,24 +2611,24 @@ export type ReadMark = { sessionId: string, seq: number, ts: string, };
  * What the This Mac row draws. No token: it is asked for on Copy, and never
  * stored in the webview.
  */
-export type RemoteAccess = { on: boolean, 
+export type RemoteAccess = { on: boolean,
 /**
  * Over Tailscale rather than Wain's relay. An older server sends none,
  * which a client reads as the relay.
  */
-tailscale: boolean, 
+tailscale: boolean,
 /**
  * `wss://…`, once the relay has it attached.
  */
-address: string | null, 
+address: string | null,
 /**
  * Why this Mac is not answering, while on.
  */
-error: string | null, 
+error: string | null,
 /**
  * What Tailscale still wants on this machine, while on over it.
  */
-need: TailscaleNeed | null, 
+need: TailscaleNeed | null,
 /**
  * Remote access has been on here before, so a device may have connected
  * over the way it last used. An older server sends none, which a client
@@ -2615,7 +2638,7 @@ used: boolean, };
 
 export type ReviewerState = "requested" | "approved" | "changes_requested" | "commented";
 
-export type Routine = { id: string, botId: string, name: string, prompt: string, schedule: Schedule, check?: string, paused: boolean, created: string, 
+export type Routine = { id: string, botId: string, name: string, prompt: string, schedule: Schedule, check?: string, paused: boolean, created: string,
 /**
  * RFC3339. `None` while paused.
  */
@@ -2651,11 +2674,11 @@ export type Schedule = { everyMinutes?: number, at?: string, days: Array<number>
 /**
  * One pull request the search found, with the repo it lives in.
  */
-export type SearchedPr = { 
+export type SearchedPr = {
 /**
  * `owner/name`, the slug `github:` keys and `gh --repo` take.
  */
-repo: string, 
+repo: string,
 /**
  * The repo's owner is an organization, not a person: what the Owner menu
  * searches it by (`org:` or `user:`), membership or not.
@@ -2671,15 +2694,15 @@ export type SecretOutcome = "saved" | "declined" | "replaced" | "used" | "withdr
 /**
  * The task on another machine a bot's secret card answers.
  */
-export type SecretTask = { sessionId: string, title: string, 
+export type SecretTask = { sessionId: string, title: string,
 /**
  * The machine's name, for the card.
  */
-machine: string, 
+machine: string,
 /**
  * Its id in `servers.json`, which the answer is sent through.
  */
-machineId: string, 
+machineId: string,
 /**
  * The task's own request there.
  */
@@ -2690,16 +2713,16 @@ requestId: string, };
  * session being created cannot already be running a turn — but they answer
  * different questions and the frontend acts on each separately.
  */
-export type SendOutcome = { 
+export type SendOutcome = {
 /**
  * `Some` only when this send created the session.
  */
-snapshot: SessionSnapshot | null, 
+snapshot: SessionSnapshot | null,
 /**
  * `Some` when a turn was already running, so the prompt is held rather
  * than sent. The frontend draws it as pending and can still take it back.
  */
-queued: QueuedMessage | null, 
+queued: QueuedMessage | null,
 /**
  * Every issue the session is linked to now, as written.
  *
@@ -2719,99 +2742,99 @@ issues: Array<IssueRef>, };
 /**
  * A remote server as the frontend sees it. No token: that stays here.
  */
-export type ServerInfo = { id: string, name: string, 
+export type ServerInfo = { id: string, name: string,
 /**
  * Whether the reader chose `name`, rather than it being the address's
  * host — so Rename can open empty instead of on a name nobody picked.
  */
-named: boolean, url: string, 
+named: boolean, url: string,
 /**
  * `ssh user@host` for a server reached through a login, else `None`.
  */
-ssh: string | null, on: boolean, status: ServerStatus, 
+ssh: string | null, on: boolean, status: ServerStatus,
 /**
  * Which step a connect through SSH is on.
  */
-stage: Stage | null, 
+stage: Stage | null,
 /**
  * Why the last connect failed, in the server's words where it gave any.
  */
-error: string | null, 
+error: string | null,
 /**
  * What the reader can do about `error`.
  */
-fix: Fix | null, 
+fix: Fix | null,
 /**
  * The CLI release the server runs, once it has said. `None` from a server
  * that never connected, predates saying, or is a local build.
  */
-release: string | null, 
+release: string | null,
 /**
  * The server takes beta releases.
  */
-beta: boolean, 
+beta: boolean,
 /**
  * The newer release out on its channel, while the server is behind it.
  */
-latest: string | null, 
+latest: string | null,
 /**
  * Wain.app's own server on another Mac, updated by that app, not from here.
  */
-app: boolean, 
+app: boolean,
 /**
  * The server can run a model and manage its own, which Settings ›
  * Transcription lists it for. Ready or not: a server with no model yet is
  * where the reader downloads one.
  */
-transcription: boolean, 
+transcription: boolean,
 /**
  * An update landed on the server and it restarts onto it once idle.
  */
-restarting: boolean, 
+restarting: boolean,
 /**
  * Stopped and resuming, for a boat sandbox and a Wain Cloud machine alike.
  */
-boat: BoatStatus | null, 
+boat: BoatStatus | null,
 /**
  * A Wain Cloud machine (#857): drawn as no row of its own, and read as
  * "Cloud" wherever a machine is named.
  */
-cloud: boolean, 
+cloud: boolean,
 /**
  * A bot's own Wain Cloud machine (#258), "<name> on Cloud": a row of its
  * own in Settings, but parked while paused and woken by a send, as a
  * task's machine is.
  */
-cloudBot: boolean, 
+cloudBot: boolean,
 /**
  * The Cloud machine as its task's header draws it (#256), as of
  * `cloudListedAt` (ms since the epoch), from which the menu counts on.
  */
-cloudMachine: CloudMachine | null, cloudListedAt: number | null, 
+cloudMachine: CloudMachine | null, cloudListedAt: number | null,
 /**
  * The server this machine is reached through (#53), which lists it: no
  * row in Settings, since it is that server's to add and remove.
  */
-via: string | null, 
+via: string | null,
 /**
  * The server streams its sessions' browsers and lets the reader drive
  * them (#168). False until it first connects, and from one older.
  */
-liveBrowser: boolean, 
+liveBrowser: boolean,
 /**
  * The server stores bot space assignments. False until the first welcome.
  */
-botSpaces: boolean, 
+botSpaces: boolean,
 /**
  * The server makes a bot from a template (#192). False until it first
  * connects, and from one older.
  */
-botTemplates: boolean, 
+botTemplates: boolean,
 /**
  * The server sends `alert` and keeps the reader's notification switches
  * (#224). False until it first connects, and from one older.
  */
-alerts: boolean, 
+alerts: boolean,
 /**
  * What machine it is, for Settings' icon: the live welcome's word, else
  * the last one saved, else `Server`.
@@ -2827,29 +2850,29 @@ export type ServerStatus = "connecting" | "connected" | "disconnected";
  */
 export type SessionDeletedEvent = { sessionId: string, };
 
-export type SessionIndexItem = { sessionId: string, harness: Harness, 
+export type SessionIndexItem = { sessionId: string, harness: Harness,
 /**
  * Where the agent actually runs. Equals `project_path` for a normal
  * session; points inside `.claude/worktrees/<name>` for a worktree one.
  */
-cwd: string, 
+cwd: string,
 /**
  * Repo root — the grouping key, so worktree sessions still list under
  * their project rather than each becoming a project of their own.
  */
-projectPath: string, branch: string | null, 
+projectPath: string, branch: string | null,
 /**
  * `Some` marks this a worktree session; Claude Code names the branch
  * `worktree-<name>`.
  */
-worktreeName: string | null, 
+worktreeName: string | null,
 /**
  * This session ran in a worktree and that tree has since been deleted, so
  * `cwd` is the project root it was moved back to. The distinction is what
  * keeps `branch` above authoritative: the shared checkout's HEAD describes
  * whatever else is going on in it, not this session's work.
  */
-worktreeRemoved: boolean, title: string, 
+worktreeRemoved: boolean, title: string,
 /**
  * The reader renamed this session, so no generated title may replace it —
  * neither `title.rs`'s nor one a harness sends of its own (grok's
@@ -2857,12 +2880,12 @@ worktreeRemoved: boolean, title: string,
  *
  * `#[serde(default)]`: an entry written before the field reads as unnamed.
  */
-titleLocked: boolean, 
+titleLocked: boolean,
 /**
  * Remembered per session so switching between sessions restores the model
  * the user last picked instead of resetting to a default.
  */
-model: ModelId, 
+model: ModelId,
 /**
  * `None` for models that take no effort flag.
  *
@@ -2870,12 +2893,19 @@ model: ModelId,
  * it never is** — see [`encode_effort`], which is the only place the two
  * differ, and [`decode_effort`], which puts it back.
  */
-effort: Effort | null, 
+effort: Effort | null,
 /**
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval, 
+permissionMode: ApprovalPolicy,
+/**
+ * The stance the reader asked for when `permission_mode` holds a
+ * fallback instead (an OpenCode 2 build that ignores delivered
+ * config runs Bypass, #420). Cleared when a spawn runs the requested
+ * stance again, so the original pick is never lost to the fallback.
+ */
+fallbackFrom?: ApprovalPolicy, codexApproval?: CodexApproval,
 /**
  * Whether the session runs at its harness's faster tier.
  *
@@ -2890,11 +2920,11 @@ permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
  * `#[serde(default)]` for that same rule: an entry written before this
  * field reads as off rather than failing.
  */
-fast: boolean, 
+fast: boolean,
 /**
  * Defaulted so index entries written before this field parse as `Idle`.
  */
-status: SessionStatus, 
+status: SessionStatus,
 /**
  * The latest main turn ended successfully. Missing on indexes that still need a log backfill.
  */
@@ -2909,7 +2939,7 @@ finished?: boolean,
  * Distinct from `parent_session_id` below, which is lineage and permanent:
  * this one is cleared the moment the CLI carries the fork out.
  */
-forkFrom: string | null, 
+forkFrom: string | null,
 /**
  * The id the harness knows this session by, where that is not our own.
  *
@@ -2922,7 +2952,7 @@ forkFrom: string | null,
  * attachments directory and every `wain` address, and all of those are
  * written *before* the child answers. This is read by resume alone.
  */
-threadId: string | null, 
+threadId: string | null,
 /**
  * The issues this session's work is against, newest link last.
  *
@@ -2932,7 +2962,7 @@ threadId: string | null,
  * unreachable. `serde(default)` so entries written before the field read
  * as untagged rather than failing the whole index.
  */
-issues: Array<IssueRef>, 
+issues: Array<IssueRef>,
 /**
  * Pull requests the reader put away from this session (#376).
  *
@@ -2944,14 +2974,14 @@ issues: Array<IssueRef>,
  *
  * `serde(default)`: entries written before the field read as none.
  */
-dismissedPrs?: Array<DismissedPr>, 
+dismissedPrs?: Array<DismissedPr>,
 /**
  * The session whose agent created this one, for a session created over the
  * orchestration socket rather than by a person in the composer. `Some` is
  * also what the depth guard reads: a session that was itself spawned may
  * not spawn more.
  */
-parentSessionId: string | null, created: string, modified: string, archived: boolean, pinned: boolean, 
+parentSessionId: string | null, created: string, modified: string, archived: boolean, pinned: boolean,
 /**
  * Left out of the sidebar, surfacing only as cards beside its parent — a
  * review session nobody means to read on its own. `wain new --hidden` sets
@@ -2960,44 +2990,44 @@ parentSessionId: string | null, created: string, modified: string, archived: boo
  *
  * `#[serde(default)]`: an entry written before the field reads as shown.
  */
-hidden: boolean, 
+hidden: boolean,
 /**
  * Set aside by the reader: started, not wanted now. The sidebar sinks it
  * to the end of its project and fades it. Any send clears it.
  */
-aside: boolean, 
+aside: boolean,
 /**
  * When the server sends this session `continue`, RFC3339 — set when a
  * turn dies on the usage limit, cleared by any send or once it fires. On
  * the index rather than in memory so a server restart re-arms it
  * ([`crate::auto_continue::rearm`]).
  */
-continueAt?: string, 
+continueAt?: string,
 /**
  * The reader cancelled the continue above. Kept beside it rather than
  * clearing it, so they can turn it back on until the time passes.
  */
-continueOff: boolean, 
+continueOff: boolean,
 /**
  * A server restart cut this session off (#165), and `continue_at` is its
  * resume rather than a usage limit's `continue`. With `continue_off` set
  * it waits on the reader: cancelled, or never resumed (the log's newest
  * `restart_cut` says why). Cleared with `continue_at`, by any send.
  */
-cut?: Cut, 
+cut?: Cut,
 /**
  * What a bot's stalled task needs from the reader, one line the bot wrote
  * with `wain session need`. Drawn only while `at` is no older than
  * `modified`, so the task moving clears it without a write.
  */
-need?: TaskNeed, 
+need?: TaskNeed,
 /**
  * The nearest live session above a bot's sub-task while the task that
  * started it is settled or deleted, written by [`readopt`]. A bot's task outlives its parent
  * task, and a client holding the index's active side alone cannot walk
  * through a settled parent to find the bot.
  */
-adoptedBy?: string, 
+adoptedBy?: string,
 /**
  * The routine this session is one run of (#972). A run lives in its bot's
  * folder, which otherwise makes a session part of the bot's chat, so every
@@ -3021,7 +3051,7 @@ export type SessionPage = { events: Array<AgentEvent>, olderBefore: number | nul
  * Emitted as `session_serving` when the serving sweep's verdict on a session
  * changes. Derived state like [`SessionStatusEvent`], never logged.
  */
-export type SessionServingEvent = { sessionId: string, 
+export type SessionServingEvent = { sessionId: string,
 /**
  * The ports the session's background shells listen on, where those
  * servers are all it has left running: the turn is over and nothing will
@@ -3035,40 +3065,40 @@ ports: Array<number>, };
  * replayed event log. Distinct from [`crate::session::Session`], which owns a
  * child process and cannot be serialized.
  */
-export type SessionSnapshot = { events: Array<AgentEvent>, 
+export type SessionSnapshot = { events: Array<AgentEvent>,
 /**
  * Where the log's unread older part ends, when `events` is only its tail.
  */
-olderBefore: number | null, 
+olderBefore: number | null,
 /**
  * `events` is a first frame from [`crate::thin`]: bodies shortened, and
  * maybe the page's oldest events missing. The same read without `lite`
  * is what completes it. Absent from a server older than the argument,
  * which answered whole.
  */
-lite: boolean, sessionId: string, harness: Harness, 
+lite: boolean, sessionId: string, harness: Harness,
 /**
  * Where the agent actually runs. Equals `project_path` for a normal
  * session; points inside `.claude/worktrees/<name>` for a worktree one.
  */
-cwd: string, 
+cwd: string,
 /**
  * Repo root — the grouping key, so worktree sessions still list under
  * their project rather than each becoming a project of their own.
  */
-projectPath: string, branch: string | null, 
+projectPath: string, branch: string | null,
 /**
  * `Some` marks this a worktree session; Claude Code names the branch
  * `worktree-<name>`.
  */
-worktreeName: string | null, 
+worktreeName: string | null,
 /**
  * This session ran in a worktree and that tree has since been deleted, so
  * `cwd` is the project root it was moved back to. The distinction is what
  * keeps `branch` above authoritative: the shared checkout's HEAD describes
  * whatever else is going on in it, not this session's work.
  */
-worktreeRemoved: boolean, title: string, 
+worktreeRemoved: boolean, title: string,
 /**
  * The reader renamed this session, so no generated title may replace it —
  * neither `title.rs`'s nor one a harness sends of its own (grok's
@@ -3076,12 +3106,12 @@ worktreeRemoved: boolean, title: string,
  *
  * `#[serde(default)]`: an entry written before the field reads as unnamed.
  */
-titleLocked: boolean, 
+titleLocked: boolean,
 /**
  * Remembered per session so switching between sessions restores the model
  * the user last picked instead of resetting to a default.
  */
-model: ModelId, 
+model: ModelId,
 /**
  * `None` for models that take no effort flag.
  *
@@ -3089,12 +3119,19 @@ model: ModelId,
  * it never is** — see [`encode_effort`], which is the only place the two
  * differ, and [`decode_effort`], which puts it back.
  */
-effort: Effort | null, 
+effort: Effort | null,
 /**
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval, 
+permissionMode: ApprovalPolicy,
+/**
+ * The stance the reader asked for when `permission_mode` holds a
+ * fallback instead (an OpenCode 2 build that ignores delivered
+ * config runs Bypass, #420). Cleared when a spawn runs the requested
+ * stance again, so the original pick is never lost to the fallback.
+ */
+fallbackFrom?: ApprovalPolicy, codexApproval?: CodexApproval,
 /**
  * Whether the session runs at its harness's faster tier.
  *
@@ -3109,11 +3146,11 @@ permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
  * `#[serde(default)]` for that same rule: an entry written before this
  * field reads as off rather than failing.
  */
-fast: boolean, 
+fast: boolean,
 /**
  * Defaulted so index entries written before this field parse as `Idle`.
  */
-status: SessionStatus, 
+status: SessionStatus,
 /**
  * The latest main turn ended successfully. Missing on indexes that still need a log backfill.
  */
@@ -3128,7 +3165,7 @@ finished?: boolean,
  * Distinct from `parent_session_id` below, which is lineage and permanent:
  * this one is cleared the moment the CLI carries the fork out.
  */
-forkFrom: string | null, 
+forkFrom: string | null,
 /**
  * The id the harness knows this session by, where that is not our own.
  *
@@ -3141,7 +3178,7 @@ forkFrom: string | null,
  * attachments directory and every `wain` address, and all of those are
  * written *before* the child answers. This is read by resume alone.
  */
-threadId: string | null, 
+threadId: string | null,
 /**
  * The issues this session's work is against, newest link last.
  *
@@ -3151,7 +3188,7 @@ threadId: string | null,
  * unreachable. `serde(default)` so entries written before the field read
  * as untagged rather than failing the whole index.
  */
-issues: Array<IssueRef>, 
+issues: Array<IssueRef>,
 /**
  * Pull requests the reader put away from this session (#376).
  *
@@ -3163,14 +3200,14 @@ issues: Array<IssueRef>,
  *
  * `serde(default)`: entries written before the field read as none.
  */
-dismissedPrs?: Array<DismissedPr>, 
+dismissedPrs?: Array<DismissedPr>,
 /**
  * The session whose agent created this one, for a session created over the
  * orchestration socket rather than by a person in the composer. `Some` is
  * also what the depth guard reads: a session that was itself spawned may
  * not spawn more.
  */
-parentSessionId: string | null, created: string, modified: string, archived: boolean, pinned: boolean, 
+parentSessionId: string | null, created: string, modified: string, archived: boolean, pinned: boolean,
 /**
  * Left out of the sidebar, surfacing only as cards beside its parent — a
  * review session nobody means to read on its own. `wain new --hidden` sets
@@ -3179,44 +3216,44 @@ parentSessionId: string | null, created: string, modified: string, archived: boo
  *
  * `#[serde(default)]`: an entry written before the field reads as shown.
  */
-hidden: boolean, 
+hidden: boolean,
 /**
  * Set aside by the reader: started, not wanted now. The sidebar sinks it
  * to the end of its project and fades it. Any send clears it.
  */
-aside: boolean, 
+aside: boolean,
 /**
  * When the server sends this session `continue`, RFC3339 — set when a
  * turn dies on the usage limit, cleared by any send or once it fires. On
  * the index rather than in memory so a server restart re-arms it
  * ([`crate::auto_continue::rearm`]).
  */
-continueAt?: string, 
+continueAt?: string,
 /**
  * The reader cancelled the continue above. Kept beside it rather than
  * clearing it, so they can turn it back on until the time passes.
  */
-continueOff: boolean, 
+continueOff: boolean,
 /**
  * A server restart cut this session off (#165), and `continue_at` is its
  * resume rather than a usage limit's `continue`. With `continue_off` set
  * it waits on the reader: cancelled, or never resumed (the log's newest
  * `restart_cut` says why). Cleared with `continue_at`, by any send.
  */
-cut?: Cut, 
+cut?: Cut,
 /**
  * What a bot's stalled task needs from the reader, one line the bot wrote
  * with `wain session need`. Drawn only while `at` is no older than
  * `modified`, so the task moving clears it without a write.
  */
-need?: TaskNeed, 
+need?: TaskNeed,
 /**
  * The nearest live session above a bot's sub-task while the task that
  * started it is settled or deleted, written by [`readopt`]. A bot's task outlives its parent
  * task, and a client holding the index's active side alone cannot walk
  * through a settled parent to find the bot.
  */
-adoptedBy?: string, 
+adoptedBy?: string,
 /**
  * The routine this session is one run of (#972). A run lives in its bot's
  * folder, which otherwise makes a session part of the bot's chat, so every
@@ -3235,7 +3272,7 @@ export type SessionStatus = "idle" | "in_progress" | "completed";
  * and composer update without a refetch. Like `SessionTitleEvent`, this is not
  * an `AgentEvent`: it's derived state, and must never reach the `.jsonl` log.
  */
-export type SessionStatusEvent = { sessionId: string, status: SessionStatus, 
+export type SessionStatusEvent = { sessionId: string, status: SessionStatus,
 /**
  * The entry's `modified` as the status write left it — completion bumps it,
  * and the sidebar orders by it, so a session finishing has to move to the
@@ -3252,7 +3289,7 @@ finished?: boolean, };
  * updates without a refetch. Not an `AgentEvent`: nothing here came from the
  * agent, and it must never reach the session's `.jsonl` log.
  */
-export type SessionTitleEvent = { sessionId: string, title: string, 
+export type SessionTitleEvent = { sessionId: string, title: string,
 /**
  * Set on the reader's rename alone. Events are not ordered against
  * writes, so a generated title written just before a rename can arrive
@@ -3263,7 +3300,7 @@ titleLocked: boolean, };
 /**
  * The settings a turn was configured with, carried on [`SessionInfo`].
  */
-export type Settings = { model: string | null, 
+export type Settings = { model: string | null,
 /**
  * How much the agent may do without asking. Modeled on Claude Code's
  * `permissionMode`, which is a closed set; Codex's `approval_policy` maps
@@ -3290,12 +3327,12 @@ export type SignInStarted = { url: string, };
  * One command the user may type. `name` carries no leading slash — the picker
  * adds it — and may be namespaced by its plugin (`railway:deploy`).
  */
-export type SlashCommand = { name: string, description: string, 
+export type SlashCommand = { name: string, description: string,
 /**
  * What the command does with the rest of the line — `<model>`, `[name]`.
  * Empty for most; the CLI sends `""` rather than omitting it.
  */
-argumentHint: string, 
+argumentHint: string,
 /**
  * Other names that reach the same command. Absent on most.
  */
@@ -3311,41 +3348,41 @@ export type StallKind = "waiting" | "ready";
 /**
  * One row of a bot's "Waiting on you" card.
  */
-export type StallRow = { 
+export type StallRow = {
 /**
  * Names this one stall: dismissed by it, nudged once by it, and new again
  * only once the task moves. The desktop's own format, so dismissals made
  * before this moved here still hold.
  */
-key: string, kind: StallKind, 
+key: string, kind: StallKind,
 /**
  * A ready row whose PR GitHub is working out again, as it does for every
  * open PR after a merge: kept so the card holds still, and not mergeable.
  */
-checking: boolean, 
+checking: boolean,
 /**
  * When it stalled, in unix ms; the card is ordered by it.
  */
-since: number, 
+since: number,
 /**
  * What the bot wrote the reader needs to do, since the task last moved.
  */
-need?: string, pr?: PrMark, 
+need?: string, pr?: PrMark,
 /**
  * The task as its own server indexes it. A task on another machine
  * carries that machine's paths.
  */
-item: SessionIndexItem, 
+item: SessionIndexItem,
 /**
  * The machine a task started with `--machine` runs on, by name; none for
  * a task on this server.
  */
-machine?: string, 
+machine?: string,
 /**
  * Its machine did not answer the last poll: drawn from what was last
  * known, with nothing to open, merged through GitHub by `repo`.
  */
-offline: boolean, 
+offline: boolean,
 /**
  * The PR's repo as `gh --repo` takes it, for a client that cannot reach
  * the task's machine to merge through the bot's server.
@@ -3366,7 +3403,7 @@ export type StartRefusal = { "kind": "needsModel" } | { "kind": "needsPermission
  * [`AgentEventPayload::ToolCallStarted`] and is what nests a subagent's work
  * under it. Codex uses `agent_path`.
  */
-export type Subagent = { id: string, 
+export type Subagent = { id: string,
 /**
  * Drives the collapsed subagent card's title.
  */
@@ -3375,15 +3412,15 @@ label: string | null, };
 /**
  * Where the next page of [`list_subagents`] starts reading back from.
  */
-export type SubagentCursor = { 
+export type SubagentCursor = {
 /**
  * Index into the session list the first page was asked with.
  */
-session: number, 
+session: number,
 /**
  * Byte offset to read back from; the file's end where `None`.
  */
-before: number | null, 
+before: number | null,
 /**
  * Completions already read whose starts lie further back, by run id. A
  * run's two lines can straddle a page, and dropping these would read the
@@ -3400,11 +3437,11 @@ export type SubagentList = { runs: Array<SubagentSummary>, next: SubagentCursor 
  * One subagent a session ran, read off its log rather than off a transcript,
  * so a bot's Tasks tab can list runs older than the chat has loaded.
  */
-export type SubagentSummary = { 
+export type SubagentSummary = {
 /**
  * The spawning call's id, as on `SubagentRun`.
  */
-id: string, sessionId: string, taskId: string | null, label: string | null, description: string | null, startedAt: string, 
+id: string, sessionId: string, taskId: string | null, label: string | null, description: string | null, startedAt: string,
 /**
  * `None` for a run the log never closed: still going, or its child died.
  */
@@ -3413,11 +3450,11 @@ endedAt: string | null, };
 /**
  * What a server has before Wain is installed on it.
  */
-export type Survey = { 
+export type Survey = {
 /**
  * `uname -s`. Only Linux runs a server.
  */
-os: string, tools: Array<Tool>, 
+os: string, tools: Array<Tool>,
 /**
  * Where git is missing and this login has no admin rights to install it:
  * the line to run as root, the one `wain setup` would print.
@@ -3431,13 +3468,13 @@ gitCommand: string | null, };
  * "may I", "as whom" and "where to" is one value, and its absence is the
  * refusal.
  */
-export type SurveyIdentity = { key: string, host: string, 
+export type SurveyIdentity = { key: string, host: string,
 /**
  * The install id, so the SDK and this module are one person in PostHog
  * rather than two. Bootstrapped on the other side, never `identify`d into
  * existence — a person is already what the POSTs create.
  */
-distinctId: string, 
+distinctId: string,
 /**
  * [`base_properties`], to be `$set` as **person** properties on the other
  * side. Event properties are what this module sends and what surveys
@@ -3456,7 +3493,7 @@ export type TailscaleNeed = { "kind": "install", fix: boolean, } | { "kind": "st
 /**
  * See [`SessionIndexItem::need`].
  */
-export type TaskNeed = { text: string, 
+export type TaskNeed = { text: string,
 /**
  * RFC3339, when the bot wrote it.
  */
@@ -3465,31 +3502,31 @@ at: string, };
 /**
  * One terminal as every client draws it.
  */
-export type TerminalInfo = { id: string, sessionId: string, number: number, 
+export type TerminalInfo = { id: string, sessionId: string, number: number,
 /**
  * "Terminal", "Terminal 2", or the name it was given.
  */
-name: string, customName: boolean, openedBy: Who, cwd: string, createdAt: string, 
+name: string, customName: boolean, openedBy: Who, cwd: string, createdAt: string,
 /**
  * Its tab was closed with Keep running: listed under Running terminals.
  */
-kept: boolean, ended: Ended | null, command: RunningCommand | null, lastCommand: string | null, lastExit: number | null, ports: Array<number>, waiting: Waiting | null, 
+kept: boolean, ended: Ended | null, command: RunningCommand | null, lastCommand: string | null, lastExit: number | null, ports: Array<number>, waiting: Waiting | null,
 /**
  * The agent's command waits on a password only the reader can type.
  */
-needsYou: boolean, agent: AgentActivity | null, 
+needsYou: boolean, agent: AgentActivity | null,
 /**
  * Stop was pressed and the command has not ended: the next Stop kills it.
  */
-stopPending: boolean, cols: number, rows: number, driver: Driver | null, 
+stopPending: boolean, cols: number, rows: number, driver: Driver | null,
 /**
  * Bytes written so far, the offset the next output starts at.
  */
-end: number, 
+end: number,
 /**
  * Whether the shell reports its commands (zsh, bash, fish, PowerShell).
  */
-integrated: boolean, 
+integrated: boolean,
 /**
  * An agent's own sign-in on a Wain Cloud machine (#257): the reader's
  * alone, kept on no disk and out of the agent's reach.
@@ -3507,21 +3544,21 @@ export type Toggles = { asks: boolean, messages: boolean, ready: boolean, failur
  */
 export type Tool = { id: string, name: string, found: boolean, };
 
-export type ToolResult = { 
+export type ToolResult = {
 /**
  * Result content flattened to text; harnesses vary between a bare string
  * and an array of blocks.
  */
-text: string, 
+text: string,
 /**
  * Harnesses routinely omit the error flag on success, so this defaults to
  * `false` rather than being treated as unknown.
  */
-isError: boolean, 
+isError: boolean,
 /**
  * The full result payload when the harness supplies a structured one.
  */
-structured: JsonValue | null, exitCode: number | null, durationMs: number | null, 
+structured: JsonValue | null, exitCode: number | null, durationMs: number | null,
 /**
  * Pictures the tool handed back — a `Read` of a screenshot, an MCP tool
  * that answers in images. Archived under `~/.wain/attachments` before the
@@ -3569,15 +3606,15 @@ export type TranscribeOutcome = { "kind": "text", "value": string } | { "kind": 
  * makes a half-finished download recoverable: a file on disk at the right size
  * and hash is complete whatever happened to the process that wrote it.
  */
-export type TranscriptionModel = { id: string, name: string, description: string, 
+export type TranscriptionModel = { id: string, name: string, description: string,
 /**
  * Hugging Face repo the file lives in.
  */
-repo: string, 
+repo: string,
 /**
  * Pinned commit, so the URL cannot drift onto different bytes.
  */
-revision: string, filename: string, sizeBytes: number, sha256: string, 
+revision: string, filename: string, sizeBytes: number, sha256: string,
 /**
  * What it transcribes, ready to draw.
  *
@@ -3588,7 +3625,7 @@ revision: string, filename: string, sizeBytes: number, sha256: string,
  * fixed compiled-in list, so spelling it here costs nothing and keeps the
  * judgement beside the data it describes.
  */
-languages: string, 
+languages: string,
 /**
  * How quick it is, 0–100, and how right it is, 0–100.
  *
@@ -3603,12 +3640,12 @@ speed: number, accuracy: number, };
 /**
  * The transcription picks. Model and device mean "not chosen" when absent.
  */
-export type TranscriptionSettings = { 
+export type TranscriptionSettings = {
 /**
  * A catalog id. `None` until a model is downloaded and picked, which is
  * also what makes the mic button open settings instead of recording.
  */
-model: string | null, 
+model: string | null,
 /**
  * An input device *name*, `None` meaning the system default.
  *
@@ -3616,13 +3653,13 @@ model: string | null,
  * mic is unplugged, so a stored one silently starts naming a different
  * device. See [`crate::transcription::audio::InputDevice`].
  */
-device: string | null, 
+device: string | null,
 /**
  * Whether the speakers are silenced while the microphone is open. On by
  * default: the mic hears them, so whatever is playing otherwise lands in
  * the transcript as words nobody said.
  */
-muteWhileRecording: boolean, 
+muteWhileRecording: boolean,
 /**
  * The connected server dictation runs on, by its `servers.json` id.
  * `None` is this machine, and so is an id no server answers to any more.
@@ -3636,44 +3673,44 @@ server: string | null, };
  * must not be able to show a model as installed beside a selection that
  * disagrees with it, which is what separate reads landing out of order allow.
  */
-export type TranscriptionStatus = { models: Array<TranscriptionModel>, 
+export type TranscriptionStatus = { models: Array<TranscriptionModel>,
 /**
  * Catalog ids present on disk at the right size.
  */
-installed: Array<string>, 
+installed: Array<string>,
 /**
  * What the reader picked, which may name a model since deleted.
  */
-selectedModel: string | null, 
+selectedModel: string | null,
 /**
  * Suggested for this machine, and only a suggestion.
  */
-recommended: string, 
+recommended: string,
 /**
  * Empty on a server, which has no microphone of its own to offer.
  */
-devices: Array<InputDevice>, 
+devices: Array<InputDevice>,
 /**
  * Stored device name, or `None` for the system default.
  */
-selectedDevice: string | null, 
+selectedDevice: string | null,
 /**
  * Whether the speakers are silenced while the microphone is open.
  */
-muteWhileRecording: boolean, 
+muteWhileRecording: boolean,
 /**
  * False where no model is installed, or the picked one has been deleted.
  */
-ready: boolean, 
+ready: boolean,
 /**
  * Downloads running now, however they were started: one begun with
  * `wain transcription download` over SSH still draws its bar here.
  */
-downloads: Array<DownloadProgress>, 
+downloads: Array<DownloadProgress>,
 /**
  * Why this machine cannot run a model at all, where it cannot.
  */
-unsupported: string | null, 
+unsupported: string | null,
 /**
  * The server the desktop's dictation runs on, `None` for this machine.
  * Only the desktop reads it.
@@ -3691,7 +3728,7 @@ export type TurnStatus = "success" | "error";
 /**
  * What `wain logout` reports.
  */
-export type Unlinked = { org: LinkedOrg, site: string, 
+export type Unlinked = { org: LinkedOrg, site: string,
 /**
  * Set when the site couldn't be told, so its Servers page still lists
  * this server.
@@ -3707,40 +3744,46 @@ export type UpdateChannel = "stable" | "beta";
  * until an update exists, so the frontend's own `null` is the resting state
  * and a failed check leaves the UI exactly as it was.
  */
-export type UpdateStatus = { "state": "downloading", version: string, 
+export type UpdateStatus = { "state": "downloading", version: string,
 /**
  * `None` until the server sends a content length, which not every
  * CDN does — the row shows an indeterminate state rather than 0%.
  */
 percent: number | null, } | { "state": "ready", version: string, notes: string | null, };
 
-export type Usage = { inputTokens: number | null, outputTokens: number | null, cachedInputTokens: number | null, cacheWriteTokens: number | null, 
+export type Usage = { inputTokens: number | null, outputTokens: number | null, cachedInputTokens: number | null, cacheWriteTokens: number | null,
 /**
  * Broken out only by harnesses that report it separately; others fold
  * thinking tokens into `output_tokens`.
  */
-reasoningTokens: number | null, totalTokens: number | null, costUsd: number | null, contextWindow: ContextWindow | null, model: string | null, 
+reasoningTokens: number | null, totalTokens: number | null, costUsd: number | null,
+/**
+ * Time spent waiting on the model itself, excluding tool execution and
+ * queueing, where the harness reports or derives it (#424). The TPS
+ * figure divides output by this, never by the turn's wall time.
+ */
+apiDurationMs?: number | null, contextWindow: ContextWindow | null, model: string | null,
 /**
  * Session-cumulative consumption, split by model. Empty on every harness
  * and every event that doesn't report one. See [`ModelUsage`].
  */
 perModel: Array<ModelUsage>, };
 
-export type WainAccountState = { user: WainUser | null, 
+export type WainAccountState = { user: WainUser | null,
 /**
  * A browser sign-in started and not yet back.
  */
-signingIn: SignInMethod | null, 
+signingIn: SignInMethod | null,
 /**
  * The browser is back and its code is being traded: too late to cancel,
  * since the trade re-keys this machine's link on the site.
  */
-finishing: boolean, 
+finishing: boolean,
 /**
  * Why the last sign-in ended without signing in: `cancelled`,
  * `timed_out`, `offline`, or a sentence for anything else.
  */
-error: string | null, 
+error: string | null,
 /**
  * The site has email sign-in turned off (#1298), so the gate fades its
  * card. False until the site says so, so a site that never answers
@@ -3751,21 +3794,21 @@ emailOff: boolean, };
 /**
  * The account, as the site describes it.
  */
-export type WainUser = { id: string, name: string, 
+export type WainUser = { id: string, name: string,
 /**
  * Absent from a site older than the account card, and from an
  * `account.json` it wrote.
  */
-email: string | null, username: string | null, 
+email: string | null, username: string | null,
 /**
  * The GitHub login the account signed up with, which GitHub names it
  * after where the profile has no name. Absent from a site older than it.
  */
-githubLogin: string | null, 
+githubLogin: string | null,
 /**
  * The Google or GitHub picture, where the account has one.
  */
-image: string | null, 
+image: string | null,
 /**
  * `github` and `google` sign-ins linked to the account, oldest first.
  * Strings, not an enum, so a provider added on the site costs this
@@ -3793,33 +3836,33 @@ export type Who = "user" | "agent";
  * work" — and reading them separately would let the row
  * draw a Commit button from one snapshot beside a Push count from another.
  */
-export type WorkStatus = { 
+export type WorkStatus = {
 /**
  * Uncommitted paths. A count and not a list — the row only asks whether
  * there is anything, and the changes view is where the files are read.
  */
-dirty: number, 
+dirty: number,
 /**
  * `None` on a detached HEAD and outside a repo, which is how the row hides
  * itself entirely.
  */
-branch: string | null, 
+branch: string | null,
 /**
  * `None` for a branch never pushed — the "publish" case.
  */
-upstream: string | null, 
+upstream: string | null,
 /**
  * Commits the upstream doesn't have, zero where there is none. Counted
  * against the *last known* upstream: nothing here fetches.
  */
-ahead: number, 
+ahead: number,
 /**
  * The branch this work would land on, short of its remote (`main`, not
  * `origin/main`). Stripped here rather than in the row, so "am I on the
  * default branch" is one comparison and not a parsing rule that can drift.
  * `None` where there is no remote to ask.
  */
-defaultBranch: string | null, 
+defaultBranch: string | null,
 /**
  * Commits this branch holds that the default branch doesn't — what a pull
  * request would actually contain.
@@ -3840,18 +3883,18 @@ aheadOfBase: number | null, };
  * What removing this worktree would cost, read once so the dialog and the
  * removal agree about what is in the way.
  */
-export type WorktreeDisposition = { 
+export type WorktreeDisposition = {
 /**
  * `false` once the directory is gone — removed by hand, or by a `claude`
  * run that did have an exit prompt. The caller skips the dialog and goes
  * straight to relocating the session, so a half-dead tree tidies itself
  * up rather than asking a question about a directory nobody can see.
  */
-exists: boolean, 
+exists: boolean,
 /**
  * `git status --porcelain` lines: modified, staged, and untracked alike.
  */
-changedFiles: number, 
+changedFiles: number,
 /**
  * Commits **only this branch holds** — reachable from its HEAD and from
  * no other branch, remote or tag. That is the question the reader is
@@ -3867,7 +3910,7 @@ changedFiles: number,
  * other ref whatever landed on `main`. The CLI's own exit prompt has the
  * same blind spot; it over-warns, which is the safe direction.
  */
-unpushedCommits: number, 
+unpushedCommits: number,
 /**
  * The reason string on git's own lock, when one is held by a **live**
  * process. `None` covers both the unlocked tree and the far commoner
