@@ -432,6 +432,9 @@ struct Inner {
     /// between the two): a delivered line's freshness window runs from
     /// here, not from when it was written behind a running command.
     ready_at: Option<Instant>,
+    /// Bytes in this terminal's input worker queue, for admission bounds:
+    /// stamped submissions are only as bounded as the frames carrying them.
+    queued_bytes: usize,
     next_generation: u64,
     /// When this process made the terminal: a shell still starting echoes
     /// what is typed into it above its first prompt.
@@ -616,9 +619,18 @@ impl Inner {
                 .get(&entry.conn)
                 .is_some_and(|sub| sub.generation == entry.generation),
             Some(at) => {
-                self.command.is_some()
-                    || at.elapsed() < SUBMITTED_FRESH
-                    || self.ready_at.is_none_or(|ready| ready < at || ready.elapsed() < SUBMITTED_FRESH)
+                if self.command.is_some() || at.elapsed() < SUBMITTED_FRESH {
+                    return true;
+                }
+                // Past the delivery-age window: an integrated shell's next
+                // prompt (or its absence since delivery) is what keeps the
+                // line visible — precmd hooks run between exit and prompt.
+                // An unintegrated shell has no such hooks and its ready_at
+                // advances only on an observed finish, so a blank prompt or
+                // a between-polls command would pin the entry forever: there
+                // the delivery-age bound alone decides.
+                self.integrated
+                    && self.ready_at.is_none_or(|ready| ready < at || ready.elapsed() < SUBMITTED_FRESH)
             }
         }
     }
@@ -667,9 +679,8 @@ impl Inner {
         // busy_terminals — so it can never consume a real line's identity.
         // Entries whose line the accumulator could not reconstruct exactly
         // (shell editing it never modelled) are never matched by guess: they
-        // leave by expiry, and the fallback skips them too. No match at all
-        // (a process name, not the line, on an unintegrated shell) falls
-        // back to the oldest delivered known entry, in submission order.
+        // leave by expiry. See the no-match arm below for when FIFO order is
+        // all an unintegrated shell offers.
         let matched = self.submitted.iter().position(|entry| {
             entry.delivered.is_some()
                 && !entry.unknown
@@ -680,12 +691,18 @@ impl Inner {
                 self.submitted.remove(pos);
             }
             None => {
-                if let Some(pos) = self
-                    .submitted
-                    .iter()
-                    .position(|entry| entry.delivered.is_some() && !entry.unknown)
-                {
-                    self.submitted.remove(pos);
+                // No text match. On an integrated shell that means the start
+                // belongs to a line ahead of every known entry (an unknown
+                // recalled line, say): retire nothing — the next start
+                // matching a known line must not lose its identity to a
+                // guess, and the unknown entry leaves by expiry. On an
+                // unintegrated shell the start carries only a process name,
+                // never the line, so FIFO order is all there is: the oldest
+                // delivered entry is the one that started.
+                if !self.integrated {
+                    if let Some(pos) = self.submitted.iter().position(|entry| entry.delivered.is_some()) {
+                        self.submitted.remove(pos);
+                    }
                 }
             }
         }
@@ -1240,6 +1257,7 @@ impl Term {
                 submitted: Default::default(),
                 submitted_seq: 0,
                 ready_at: None,
+                queued_bytes: 0,
                 next_generation: 0,
                 opened: Instant::now(),
                 agent_read: end,
@@ -1746,6 +1764,10 @@ fn queue_input(
                         if answer.is_err() {
                             lock(&frame.term.inner).drop_submitted(&frame.seqs);
                         }
+                        {
+                            let mut inner = lock(&frame.term.inner);
+                            inner.queued_bytes = inner.queued_bytes.saturating_sub(frame.data.len());
+                        }
                         let _ = frame.replies.send((frame.reply)(answer));
                     }
                 });
@@ -1762,16 +1784,25 @@ fn queue_input(
     // acknowledged, and can be stopped, separately.
     let (generation, seqs) = {
         let mut inner = lock(&term.inner);
-        // Backpressure at admission rather than eviction after it: frame
-        // bytes only exist in memory once queued, and each carries its
-        // submissions, so refusing here bounds both by the same count a
-        // sleep would have to report.
-        const QUEUED_LIMIT: usize = 128;
-        if inner.submitted.iter().filter(|entry| entry.delivered.is_none()).count() >= QUEUED_LIMIT {
+        // Backpressure at admission rather than eviction after it, over the
+        // whole frame: its bytes, its line count (counted before stamping,
+        // so a refused frame stamps nothing), and the bytes already queued
+        // behind the lifecycle lock. Frames carrying no Enter — paste text,
+        // long writes — are bounded by the byte arms.
+        const MAX_FRAME: usize = 64 * 1024;
+        const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+        const MAX_QUEUED_LINES: usize = 128;
+        let frame_lines = data.iter().filter(|&&b| b == b'\n' || b == b'\r').count();
+        let queued_lines = inner.submitted.iter().filter(|entry| entry.delivered.is_none()).count();
+        if data.len() > MAX_FRAME
+            || queued_lines + frame_lines > MAX_QUEUED_LINES
+            || inner.queued_bytes + data.len() > MAX_QUEUED_BYTES
+        {
             drop(inner);
             let _ = replies.send(reply(Err("Too much input is queued for this terminal. Try again in a moment.".into())));
             return;
         }
+        inner.queued_bytes += data.len();
         let generation = inner.subs.get(&conn).map_or(0, |sub| sub.generation);
         // One stamp per submitted line: a line ending outside a bracketed
         // paste. Paste newlines are text still being edited — the Enter
