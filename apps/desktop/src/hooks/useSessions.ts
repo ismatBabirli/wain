@@ -3780,7 +3780,9 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
       ?? sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
     const urls = dismissedByIdRef.current.get(sessionId);
     const landed = item
-      ? { ...copy, ...item }
+      ? // Explicit, not spread-carried: the server omits an empty list, and
+        // a spread of a missing key would leave the copy's stale list (#451).
+        { ...copy, ...item, dismissedPrs: item.dismissedPrs ?? [] }
       : urls
         ? { ...copy, dismissedPrs: urls.map((u) => (copy.dismissedPrs ?? []).find((d) => d.url === u) ?? { url: u, number: 0, title: "" }) }
         : copy;
