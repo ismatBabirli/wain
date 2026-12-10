@@ -153,13 +153,20 @@ pub async fn init(
     let global = global_rules(permission_mode, agents.as_deref());
     let mut config = stance_config(&rules, permission_mode, agents.as_deref());
     // OpenCode 2 no longer reads `OPENCODE_PERMISSION`; the config's own
-    // `permission` is the global list, appended after each agent's.
-    if v2 {
-        config["permission"] = children_ask(permission_mode, agents.as_deref(), &mut config);
+    // `permission` is the global list, appended after each agent's. Its
+    // content delivery is ignored upstream (#52284), so the stance also
+    // rides a Wain-owned file it discovers by path — best-effort until a
+    // build honors the path.
+    let v2_path = if v2 {
+        let global = children_ask(permission_mode, agents.as_deref(), &mut config);
+        config["permission"] = global.clone();
         // 2 ships `todowrite` off; it is what fills Wain's task list, as 1's
         // did by default.
         config["experimental"] = json!({"todo": true});
-    }
+        Some(write_v2_config(session_id, &v2_config(&config, &global)).await?)
+    } else {
+        None
+    };
     let mut command = Command::new(&bin);
     if let Some(endpoint) = crate::orchestration::child_endpoint() {
         command.env("WAIN_ENDPOINT", endpoint);
@@ -175,6 +182,9 @@ pub async fn init(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(path) = &v2_path {
+        command.env("OPENCODE_CONFIG", path);
+    }
     let mut child = crate::session_processes::spawn_agent(session_id, &mut command)
         .await
         .context("couldn't start opencode")?;
@@ -251,6 +261,59 @@ pub async fn init(
 
 /// Writes this session's rules where `OPENCODE_CONFIG_CONTENT` points, fresh on
 /// every spawn so a bot's edit lands at its next start.
+/// Wain's v1-shaped stance objects as OpenCode 2 rule lists: `bash` is
+/// `shell` there, and `doom_loop` has no v2 action to carry.
+fn v2_permissions(rules: &Value) -> Value {
+    let mut out = Vec::new();
+    let Some(map) = rules.as_object() else {
+        return json!([]);
+    };
+    for (action, effect) in map {
+        let action = match action.as_str() {
+            "bash" => "shell",
+            "doom_loop" => continue,
+            other => other,
+        };
+        match effect {
+            Value::String(effect) => {
+                out.push(json!({"action": action, "resource": "*", "effect": effect}))
+            }
+            Value::Object(patterns) => {
+                for (resource, effect) in patterns {
+                    out.push(json!({"action": action, "resource": resource, "effect": effect}));
+                }
+            }
+            _ => {}
+        }
+    }
+    Value::Array(out)
+}
+
+/// The stance as one OpenCode 2 config document: shared rules on top,
+/// per-agent rules under `agents`, instructions carried over whole.
+fn v2_config(config: &Value, global: &Value) -> Value {
+    let mut agents = json!({});
+    if let Some(map) = config["agent"].as_object() {
+        for (name, agent) in map {
+            agents[name] = json!({"permissions": v2_permissions(&agent["permission"])});
+        }
+    }
+    json!({
+        "instructions": config["instructions"].clone(),
+        "permissions": v2_permissions(global),
+        "agents": agents,
+        "experimental": {"todo": true},
+    })
+}
+
+async fn write_v2_config(session_id: &str, config: &Value) -> Result<String> {
+    let path = store::app_subdir("opencode-config")
+        .await?
+        .join(format!("{session_id}.json"));
+    store::write_atomic(&path, serde_json::to_string(config)?).await?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
 async fn write_rules(session_id: &str, session_cwd: &str) -> Result<String> {
     let text = crate::bots::system_prompt(SYSTEM_PROMPT, session_id, session_cwd, OpenCode).await;
     let path = store::app_subdir("opencode-rules").await?.join(format!("{session_id}.md"));
@@ -265,14 +328,18 @@ async fn write_rules(session_id: &str, session_cwd: &str) -> Result<String> {
 /// Plan is the `plan` agent, which refuses edits itself; its shell still asks.
 /// Every rule OpenCode asks under by default is stated too — outside folders,
 /// `.env` reads and `doom_loop` (a third identical call in a row) — so
-/// [`refusing`] can turn it for subagents and Bypass can answer it. `dontAsk`
-/// is never offered and runs as Auto.
+/// [`refusing`] can turn it for subagents and Bypass can answer it.
+///
+/// Auto takes Bypass's rules whole: OpenCode has no middle setting between
+/// asking per action and allowing it, and Auto's promise is that routine
+/// work proceeds without prompts (#420). `dontAsk` is never offered and
+/// runs as Auto.
 fn permission_rules(mode: ApprovalPolicy) -> Value {
     let (edit, rest) = match mode {
         ApprovalPolicy::Plan | ApprovalPolicy::Manual => ("ask", "ask"),
-        // Edits inside the project go through.
-        ApprovalPolicy::Auto | ApprovalPolicy::DontAsk => ("allow", "ask"),
-        ApprovalPolicy::BypassPermissions => ("allow", "allow"),
+        ApprovalPolicy::Auto | ApprovalPolicy::DontAsk | ApprovalPolicy::BypassPermissions => {
+            ("allow", "allow")
+        }
     };
     json!({
         "edit": edit,
@@ -1244,7 +1311,8 @@ mod tests {
         assert_eq!(permission_rules(ApprovalPolicy::Plan)["bash"], "ask");
         assert_eq!(permission_rules(ApprovalPolicy::Manual)["edit"], "ask");
         assert_eq!(permission_rules(ApprovalPolicy::Auto)["edit"], "allow");
-        assert_eq!(permission_rules(ApprovalPolicy::Auto)["bash"], "ask");
+        // Auto takes Bypass's rules whole (#420): no routine prompts.
+        assert_eq!(permission_rules(ApprovalPolicy::Auto)["bash"], "allow");
         assert_eq!(permission_rules(ApprovalPolicy::BypassPermissions)["bash"], "allow");
     }
 
@@ -1281,12 +1349,14 @@ mod tests {
     fn subagents_are_refused_what_they_cannot_ask_for() {
         // OpenCode's own default asks are refused too: a child reading `.env`
         // or tripping `doom_loop` hung the turn with no card.
+        // Auto takes Bypass's rules whole (#420): nothing asks, so nothing
+        // is refused for subagents either.
         let global = global_rules(ApprovalPolicy::Auto, Some(&[]));
         assert_eq!(
             global,
             json!({
-                "bash": "deny", "webfetch": "deny", "external_directory": "deny", "doom_loop": "deny",
-                "read": {"*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"},
+                "bash": "allow", "webfetch": "allow", "external_directory": "allow", "doom_loop": "allow",
+                "read": {"*.env": "allow", "*.env.*": "allow", "*.env.example": "allow"},
             })
         );
         // Last match wins inside a pattern map too, so the order is OpenCode's.
@@ -1296,12 +1366,38 @@ mod tests {
         let config = stance_config("/r.md", ApprovalPolicy::Auto, Some(&[]));
         assert_eq!(config["instructions"], json!(["/r.md"]));
         assert_eq!(config["agent"]["build"]["permission"], permission_rules(ApprovalPolicy::Auto));
-        assert_eq!(config["agent"]["build"]["permission"]["read"]["*.env"], "ask");
+        assert_eq!(config["agent"]["build"]["permission"]["read"]["*.env"], "allow");
+
+        // Manual still asks, `.env` reads included.
+        let manual = global_rules(ApprovalPolicy::Manual, Some(&[]));
+        assert_eq!(manual["bash"], "deny");
+        assert_eq!(manual["read"]["*.env"], "deny");
 
         // Bypass asks nothing, `.env` and loops included.
         let bypass = global_rules(ApprovalPolicy::BypassPermissions, Some(&[]));
         assert_eq!(bypass["doom_loop"], "allow");
         assert_eq!(bypass["read"]["*.env"], "allow");
+    }
+
+    /// The v2 translation renames `bash` to `shell`, drops `doom_loop`
+    /// (no such v2 action), and keeps read-pattern order.
+    #[test]
+    fn v2_permissions_translate_the_stance() {
+        let manual = v2_permissions(&permission_rules(ApprovalPolicy::Manual));
+        let rules = manual.as_array().unwrap();
+        let find = |action: &str| rules.iter().find(|r| r["action"] == action).unwrap();
+        assert_eq!(find("shell")["effect"], "ask");
+        assert_eq!(find("edit")["effect"], "ask");
+        assert!(rules.iter().all(|r| r["action"] != "doom_loop" && r["action"] != "bash"));
+        let reads: Vec<&str> = rules
+            .iter()
+            .filter(|r| r["action"] == "read")
+            .map(|r| r["resource"].as_str().unwrap())
+            .collect();
+        assert_eq!(reads, ["*.env", "*.env.*", "*.env.example"]);
+
+        let auto = v2_permissions(&permission_rules(ApprovalPolicy::Auto));
+        assert!(auto.as_array().unwrap().iter().all(|r| r["effect"] == "allow"));
     }
 
     /// `edit` is never global while OpenCode can name its agents: it puts the
