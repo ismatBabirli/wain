@@ -916,7 +916,9 @@ impl SessionIndexItem {
             // Never set in memory; `encode_effort` mints it on the way to disk.
             effort_above: None,
             permission_mode: self.permission_mode,
-            fallback_from: None,
+            // Inherited with the mode it fell back from: a fork of a
+            // fallback session restores the same requested stance.
+            fallback_from: self.fallback_from,
             codex_approval: self.codex_approval.clone().map(|mut approval| {
                 approval.notice = false;
                 approval

@@ -154,7 +154,10 @@ pub async fn init(
     // the session opens, runs and is stored as the mode it effectively has.
     let version = crate::binpath::opencode_version_tuple().await;
     let honoring = (2, 4, 0) <= version && version < (2, 5, 0);
-    let config_ignored = !honoring && (v2 || version == (0, 0, 0));
+    // An unread version is not evidence of an unsupported v2 build: it may
+    // be a v1 binary whose `--version` would not parse, and widening that
+    // to Bypass would skip the deny scan below. Only a known v2 major counts.
+    let config_ignored = v2 && !honoring;
     let requested_mode = permission_mode;
     // Supported fallback on a build that ignores delivered config: Bypass,
     // whose allow-all outcome is what its native defaults already run.
@@ -629,21 +632,21 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
             paths.push(std::path::PathBuf::from(inherited));
         }
     }
-    // OpenCode merges direct files farthest-first, then the custom config
-    // dir, then `.opencode` files; later sources win per action.
+    // OpenCode merges direct files farthest-first, then `.opencode` files,
+    // then the custom config dir last; later sources win per action.
     let ancestors: Vec<&std::path::Path> = std::path::Path::new(session_cwd).ancestors().collect();
     for anc in ancestors.iter().rev() {
         for name in ["opencode.json", "opencode.jsonc"] {
             paths.push(anc.join(name));
         }
     }
-    if let Some(dir) = custom_config_dir() {
-        push_dir(&mut paths, &dir);
-    }
     for anc in ancestors.iter().rev() {
         for name in ["opencode.json", "opencode.jsonc"] {
             paths.push(anc.join(".opencode").join(name));
         }
+    }
+    if let Some(dir) = custom_config_dir() {
+        push_dir(&mut paths, &dir);
     }
     for path in paths {
         let Ok(text) = tokio::fs::read_to_string(&path).await else {
