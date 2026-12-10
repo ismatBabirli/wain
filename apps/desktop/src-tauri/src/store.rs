@@ -96,6 +96,13 @@ pub struct SessionIndexItem {
     /// default rather than failing the whole index.
     #[serde(default)]
     pub permission_mode: ApprovalPolicy,
+    /// The stance the reader asked for when `permission_mode` holds a
+    /// fallback instead (an OpenCode 2 build that ignores delivered
+    /// config runs Bypass, #420). Cleared when a spawn runs the requested
+    /// stance again, so the original pick is never lost to the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fallback_from: Option<ApprovalPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub codex_approval: Option<CodexApproval>,
@@ -827,6 +834,7 @@ impl SessionIndexItem {
             // Never set in memory; `encode_effort` mints it on the way to disk.
             effort_above: None,
             permission_mode,
+            fallback_from: None,
             codex_approval: (harness == Harness::Codex).then(CodexApproval::default),
             fast,
             status: SessionStatus::default(),
@@ -908,6 +916,9 @@ impl SessionIndexItem {
             // Never set in memory; `encode_effort` mints it on the way to disk.
             effort_above: None,
             permission_mode: self.permission_mode,
+            // Inherited with the mode it fell back from: a fork of a
+            // fallback session restores the same requested stance.
+            fallback_from: self.fallback_from,
             codex_approval: self.codex_approval.clone().map(|mut approval| {
                 approval.notice = false;
                 approval
@@ -4527,6 +4538,15 @@ async fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 /// deleted between the spawn and this write, which is nothing to report.
 pub async fn clear_fork_from(session_id: &str) -> Result<bool> {
     Ok(update_item(session_id, |item| item.fork_from = None).await?.is_some())
+}
+
+/// Records (or clears) the stance a fallback replaced, for the spawn path
+/// in `session.rs` to restore once the host honors delivered config again.
+pub async fn set_fallback_from(
+    session_id: &str,
+    requested: Option<ApprovalPolicy>,
+) -> Result<bool> {
+    Ok(update_item(session_id, |item| item.fallback_from = requested).await?.is_some())
 }
 
 /// Appends one event as a line to the session's `.jsonl` log.

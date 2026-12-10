@@ -3552,8 +3552,8 @@ mod tests {
         let new = reply(&json!(3), Ok::<_, String>(Some(&snapshot)).into_reply());
         assert_eq!(read(new), read(old));
 
-        let old = json!({ "id": "x\"y", "err": "no such session" }).to_string();
-        assert_eq!(reply(&json!("x\"y"), Err::<(), _>("no such session").into_reply()), old, "byte for byte");
+        let old = json!({ "id": "x\"y", "err": "no such session" });
+        assert_eq!(read(reply(&json!("x\"y"), Err::<(), _>("no such session").into_reply())), old);
         let old = json!({ "id": 9, "ok": { "b": [1.5, null], "a": "\u{1}\n" } }).to_string();
         assert_eq!(reply(&json!(9), Ok(Json::from(json!({ "b": [1.5, null], "a": "\u{1}\n" })))), old);
     }

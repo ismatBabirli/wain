@@ -828,7 +828,12 @@ mod tests {
     /// Replays a capture the way the read loop does: updates for the session
     /// the capture opened, then the answer to the last prompt sent.
     fn replay(fixture: &str) -> Vec<AgentEvent> {
-        replay_into(&mut Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false), fixture)
+        replay_into(&mut Mapper::new(
+            "s".into(),
+            Arc::new(AtomicU64::new(0)),
+            false,
+
+        ), fixture)
     }
 
     fn replay_into(mapper: &mut Mapper, fixture: &str) -> Vec<AgentEvent> {
@@ -1034,7 +1039,12 @@ mod tests {
                 _ => None,
             })
         };
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false);
+        let mut mapper = Mapper::new(
+            "s".into(),
+            Arc::new(AtomicU64::new(0)),
+            false,
+
+        );
         let first = replay_into(&mut mapper, include_str!("fixtures/child_permission_v2.jsonl"));
         assert!(matches!(first.last().unwrap().payload, P::TurnCompleted { status: TurnStatus::Success, .. }));
         assert_eq!(closed(&first), None, "the child is still running");
@@ -1086,7 +1096,12 @@ mod tests {
     /// session; the retry is the shape its `translate.ts` sends.
     #[test]
     fn opencode_2_compaction_and_retry_markers_draw() {
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false);
+        let mut mapper = Mapper::new(
+            "s".into(),
+            Arc::new(AtomicU64::new(0)),
+            false,
+
+        );
         let mut map = |update: Value| {
             let note = super::super::parser::parse_notification(
                 "session/update",
@@ -1247,7 +1262,12 @@ mod tests {
             };
             mapper.map(OpenCodeEvent::Update(note.update));
         }
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false);
+        let mut mapper = Mapper::new(
+            "s".into(),
+            Arc::new(AtomicU64::new(0)),
+            false,
+
+        );
         feed(&mut mapper, json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "read",
                                  "kind": "read", "status": "pending", "locations": [], "rawInput": {}}));
         feed(&mut mapper, json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1",

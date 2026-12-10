@@ -2875,7 +2875,14 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
+permissionMode: ApprovalPolicy,
+/**
+ * The stance the reader asked for when `permission_mode` holds a
+ * fallback instead (an OpenCode 2 build that ignores delivered
+ * config runs Bypass, #420). Cleared when a spawn runs the requested
+ * stance again, so the original pick is never lost to the fallback.
+ */
+fallbackFrom?: ApprovalPolicy, codexApproval?: CodexApproval,
 /**
  * Whether the session runs at its harness's faster tier.
  *
@@ -3094,7 +3101,14 @@ effort: Effort | null,
  * Defaulted so entries written before this field read as the CLI's own
  * default rather than failing the whole index.
  */
-permissionMode: ApprovalPolicy, codexApproval?: CodexApproval,
+permissionMode: ApprovalPolicy,
+/**
+ * The stance the reader asked for when `permission_mode` holds a
+ * fallback instead (an OpenCode 2 build that ignores delivered
+ * config runs Bypass, #420). Cleared when a spawn runs the requested
+ * stance again, so the original pick is never lost to the fallback.
+ */
+fallbackFrom?: ApprovalPolicy, codexApproval?: CodexApproval,
 /**
  * Whether the session runs at its harness's faster tier.
  *

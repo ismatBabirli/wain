@@ -378,6 +378,8 @@ func buildTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
             secretLine(e)
         case .notifySet:
             secretLine(e)
+        case .notice:
+            secretLine(e)
         default:
             break
         }

@@ -517,9 +517,18 @@ export function useSessions() {
     // keeps one model/effort pair, so a level set on a model the reader then
     // switched away from would otherwise be gone on the way back.
     const unsentPicks = useRef(new Map<string, UnsentPick>());
+    // The stance the latest send carried, per session. A stance event whose
+    // unsent entry still names that stance is the send's own answer (apply
+    // it — even after an earlier event in the same send replaced the entry
+    // with a remainder); a different unsent stance is a newer choice.
+    const submittedStance = useRef(new Map<string, ApprovalPolicy>());
     const rememberPick = (pick: UnsentPick) => {
       if (!selectedSessionId) return;
       unsentPicks.current.set(selectedSessionId, { ...unsentPicks.current.get(selectedSessionId), ...pick });
+      // An explicit stance choice is newer than any send still in flight:
+      // expire its submitted marker so a delayed event cannot discard this
+      // pick merely for naming the stance an old send happened to carry.
+      if (pick.permissionMode !== undefined) submittedStance.current.delete(selectedSessionId);
     };
     /// A catch handler for a *session-scoped* action starting now. Reports into
     /// the slot only while the reader has not navigated since — taken at the
@@ -1194,6 +1203,7 @@ const handleSendMsg = async (
   // cloud task always gets a worktree, whatever the saved toggle says.
   const worktree = (useWorktree || placed !== null) && !isBotPath(cwd);
   const stance = (isNewSession ? stanceFor : taskStance)(harness, permissionMode);
+  if (sessionId) submittedStance.current.set(sessionId, stance);
   if (!sessionId) {
     sessionId = (harness === "fx" && !worktree && !switching ? warmId : undefined) ?? crypto.randomUUID();
     // Before the selection moves, so the composer reads this server's models
@@ -1216,6 +1226,11 @@ const handleSendMsg = async (
   // turn must not release that turn's status if it fails — the turn is still
   // running, and the failure was this prompt's alone.
   const wasBusy = statusOf(sessionId) === "in_progress";
+  // The recorded mode before this send, so the success write below can tell
+  // a server-side change (the OpenCode fallback restore, #420) from no
+  // change at all and not stamp the submitted stance back over it.
+  const modeBeforeSend = sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId)
+    ?.permissionMode;
   // Optimistic: the backend publishes the same transition once the prompt
   // reaches the child, but the composer must read busy the moment Enter lands.
   setStatusBySession((prev) => ({ ...prev, [sessionId]: "in_progress" }));
@@ -1389,6 +1404,7 @@ const handleSendMsg = async (
       if (unsentPicks.current.get(sessionId) === sentPick) {
         if (sentPick?.efforts) unsentPicks.current.set(sessionId, { efforts: sentPick.efforts });
         else unsentPicks.current.delete(sessionId);
+        submittedStance.current.delete(sessionId);
       }
       // Only onto the agent the row already names: the agent itself moves on
       // the server's word (`session_changed`, `agent_switched`), never on this
@@ -1396,7 +1412,17 @@ const handleSendMsg = async (
       setSessionIndexItems((prev) =>
         prev.map((i) =>
           i.sessionId === sessionId && i.harness === harness
-            ? { ...i, model: modelId, effort, permissionMode: stance, fast, aside: false, modified: new Date().toISOString() }
+            ? {
+                ...i,
+                model: modelId,
+                effort,
+                // A mode the server changed under this send stands; only an
+                // unchanged row takes the submitted stance.
+                permissionMode: i.permissionMode === modeBeforeSend ? stance : i.permissionMode,
+                fast,
+                aside: false,
+                modified: new Date().toISOString(),
+              }
             : i,
         ),
       );
@@ -4331,8 +4357,26 @@ const reportWorktreeFailureRef = useRef(reportWorktreeFailure);
 reportWorktreeFailureRef.current = reportWorktreeFailure;
 useEffect(() => {
   const listenerPromise = listen<SessionIndexItem>("session_changed", (event) => {
+    const prevMode = sessionIndexItemsRef.current.find((i) => i.sessionId === event.payload.sessionId)
+      ?.permissionMode;
     applyIndexItemRef.current(event.payload);
     followReadMarkRef.current(event.payload);
+    // Follow a server stance change into the composer (the OpenCode
+    // fallback restore, #420) — including when the archive filter hides
+    // the row, where prevMode is undefined — but never over a pick the
+    // reader made after the send that produced this event: a delayed
+    // restore must not discard a newer explicit choice.
+    const unsentMode = unsentPicks.current.get(event.payload.sessionId)?.permissionMode;
+    const isNewerUnsent =
+      unsentMode !== undefined &&
+      unsentMode !== submittedStance.current.get(event.payload.sessionId);
+    const changed =
+      prevMode === undefined
+        ? event.payload.sessionId === selectedSessionIdRef.current
+        : event.payload.permissionMode !== prevMode;
+    if (changed && !isNewerUnsent) {
+      followStancePickRef.current(event.payload);
+    }
   });
   const verifiedArchive = listen<{ sessionId: string }>("session_archive_verified", ({ server, payload }) => {
     void retireIfDone(server, payload.sessionId);

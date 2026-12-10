@@ -824,6 +824,7 @@ internal fun Store.botAbove(key: SessionKey): SecretParty? {
 fun SecretItemLine(item: Item.Secret) {
     val store = LocalStore.current
     val key = LocalCallSession.current
+    item.notice?.let { return Text(it, style = lineStyle) }
     item.restart?.let { return RestartLine(it) }
     item.cloudLost?.let { return CloudLostLine(it) }
     item.signedIn?.let { return SignedInLine(it) }
