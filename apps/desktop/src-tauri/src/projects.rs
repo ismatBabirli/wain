@@ -314,30 +314,35 @@ pub async fn set_project_collapsed(path: &str, collapsed: bool, at: Option<Strin
 
 /// The edits [`rename_project`] and [`set_project_collapsed`] make, split from
 /// the file so they can be tested. Each answers whether anything changed.
-/// The stamp a group write carries (#453 review), canonicalized: the
+/// The stamp a group write carries (#453 review), normalized to UTC: the
 /// caller's revision — one per user action, fanned out to every checkout —
 /// unchanged. A host never promotes a write past its own stamp: a delayed
 /// older action arriving after a newer one is rejected outright, so it
 /// cannot win by being restamped. Ties (two clients advancing past the
 /// same observed revision to the same millisecond) break on the payload,
-/// deterministically on every host.
-fn canonical_stamp(at: &str) -> String {
-    match chrono::DateTime::parse_from_rfc3339(at) {
-        Ok(parsed) => parsed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        Err(_) => at.to_string(),
-    }
+/// deterministically on every host. An invalid incoming stamp is rejected
+/// outright; a malformed stored stamp (written before validation existed)
+/// loses to any valid one rather than blocking it forever.
+fn canonical_stamp(at: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|parsed| parsed.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+/// Whether a write stamped `stamp` may land over `existing`: any valid
+/// stamp beats none or a malformed stored one, a newer stamp always wins,
+/// and an equal stamp goes to the greater payload (`incoming_wins`).
+fn stamp_accepts(existing: &Option<String>, stamp: &str, incoming_wins_tie: bool) -> bool {
+    let Some(have) = existing.as_deref().and_then(canonical_stamp) else { return true };
+    stamp > have.as_str() || (stamp == have.as_str() && incoming_wins_tie)
 }
 
 fn rename_display(projects: &mut [Project], path: &str, name: Option<String>, at: &str) -> bool {
     let name = normalize_space(name);
-    let stamp = canonical_stamp(at);
+    let Some(stamp) = canonical_stamp(at) else { return false };
     match projects.iter_mut().find(|p| p.path == path) {
         Some(project) => {
-            let accepted = match &project.label_at {
-                None => true,
-                Some(have) => stamp.as_str() > have.as_str() || (stamp == *have && name > project.display_name),
-            };
-            if !accepted {
+            if !stamp_accepts(&project.label_at, &stamp, name > project.display_name) {
                 return false;
             }
             if project.display_name == name && project.label_at.as_deref() == Some(stamp.as_str()) {
@@ -353,14 +358,10 @@ fn rename_display(projects: &mut [Project], path: &str, name: Option<String>, at
 
 fn set_collapsed(projects: &mut [Project], path: &str, collapsed: bool, at: &str) -> bool {
     let collapsed = collapsed.then_some(true);
-    let stamp = canonical_stamp(at);
+    let Some(stamp) = canonical_stamp(at) else { return false };
     match projects.iter_mut().find(|p| p.path == path) {
         Some(project) => {
-            let accepted = match &project.collapsed_at {
-                None => true,
-                Some(have) => stamp.as_str() > have.as_str() || (stamp == *have && collapsed > project.collapsed),
-            };
-            if !accepted {
+            if !stamp_accepts(&project.collapsed_at, &stamp, collapsed > project.collapsed) {
                 return false;
             }
             if project.collapsed == collapsed && project.collapsed_at.as_deref() == Some(stamp.as_str()) {
@@ -805,6 +806,29 @@ mod tests {
         assert_eq!(projects[1].collapsed, None);
         assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-03T00:00:00.000Z"));
         assert!(!set_collapsed(&mut projects, "/missing", true, "2026-12-02T00:00:00Z"));
+    }
+
+    #[test]
+    fn an_invalid_stamp_is_rejected_and_an_offset_stamp_normalizes_to_utc() {
+        let mut projects = vec![filed("/a", None)];
+
+        assert!(!rename_display(&mut projects, "/a", Some("X".into()), "not-a-time"));
+        assert_eq!(projects[0].display_name, None);
+        assert!(rename_display(&mut projects, "/a", Some("X".into()), "2026-12-01T05:00:00+05:00"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-01T00:00:00.000Z"));
+
+        // A malformed stored stamp loses to any valid one, not blocks forever.
+        projects[0].label_at = Some("garbage".into());
+        assert!(rename_display(&mut projects, "/a", Some("Y".into()), "2026-12-01T00:00:00Z"));
+        assert_eq!(projects[0].display_name.as_deref(), Some("Y"));
+
+        // Chronologically older, offset-formatted collapse cannot replace a
+        // newer UTC expansion.
+        let mut projects = vec![filed("/a", None)];
+        assert!(set_collapsed(&mut projects, "/a", false, "2026-12-01T01:00:00Z"));
+        assert!(!set_collapsed(&mut projects, "/a", true, "2026-12-01T05:30:00+05:00"));
+        assert_eq!(projects[0].collapsed, None);
+        assert_eq!(projects[0].collapsed_at.as_deref(), Some("2026-12-01T01:00:00.000Z"));
     }
 
     fn filed(path: &str, space: Option<&str>) -> Project {

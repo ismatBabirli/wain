@@ -145,11 +145,16 @@ export function inheritGroupPrefs(projects: Project[]): Project[] {
     const key = projectKey(p);
     byKey.set(key, [...(byKey.get(key) ?? []), p]);
   }
-  const newest = (sibs: Project[], atOf: (p: Project) => string | undefined) => {
+  // Newest stamp wins; equal stamps break on the payload, as the server's
+  // tie-break does, so checkout order cannot flip the displayed value.
+  const newest = <T,>(sibs: Project[], atOf: (p: Project) => string | undefined, payloadOf: (p: Project) => T, payloadGt: (a: T, b: T) => boolean) => {
     let best: Project | undefined;
     for (const s of sibs) {
       const at = atOf(s);
-      if (at && (!best || at > (atOf(best) ?? ""))) best = s;
+      if (!at) continue;
+      if (!best) { best = s; continue; }
+      const bestAt = atOf(best)!;
+      if (at > bestAt || (at === bestAt && payloadGt(payloadOf(s), payloadOf(best)))) best = s;
     }
     return best;
   };
@@ -157,8 +162,8 @@ export function inheritGroupPrefs(projects: Project[]): Project[] {
   for (const [key, sibs] of byKey) {
     const reachable = sibs.filter((s) => serverConnected(serverOfPath(s.path)));
     const pool = reachable.length ? reachable : sibs;
-    const labelWinner = newest(sibs, (s) => s.labelAt);
-    const collapsedWinner = newest(sibs, (s) => s.collapsedAt);
+    const labelWinner = newest(sibs, (s) => s.labelAt, (s) => s.displayName ?? "", (a, b) => a > b);
+    const collapsedWinner = newest(sibs, (s) => s.collapsedAt, (s) => (s.collapsed === undefined ? 0 : s.collapsed ? 2 : 1), (a, b) => a > b);
     settled.set(key, {
       displayName: labelWinner
         ? labelWinner.displayName
@@ -169,7 +174,9 @@ export function inheritGroupPrefs(projects: Project[]): Project[] {
   return projects.map((p) => {
     const pref = settled.get(projectKey(p))!;
     const displayName =
-      serverConnected(serverOfPath(p.path)) && p.displayName && !newest(byKey.get(projectKey(p))!, (s) => s.labelAt)
+      serverConnected(serverOfPath(p.path)) &&
+      p.displayName &&
+      !byKey.get(projectKey(p))!.some((s) => s.labelAt)
         ? p.displayName
         : pref.displayName;
     const collapsed = pref.collapsed;

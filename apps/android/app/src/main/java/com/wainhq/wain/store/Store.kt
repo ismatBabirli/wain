@@ -930,8 +930,10 @@ class Store(private val context: Context) {
         val pool = sibs.filter { serverState[it.first] == ConnState.Connected }
         val authority = pool.ifEmpty { sibs }
         // Each field's newest write wins, clear included (#453 review).
-        val labelWinner = sibs.map { it.second }.filter { it.labelAt != null }.maxByOrNull { it.labelAt ?: "" }
-        val collapsedWinner = sibs.map { it.second }.filter { it.collapsedAt != null }.maxByOrNull { it.collapsedAt ?: "" }
+        val labelWinner = sibs.map { it.second }.filter { it.labelAt != null }
+            .maxWithOrNull(compareBy({ it.labelAt ?: "" }, { it.displayName ?: "" }))
+        val collapsedWinner = sibs.map { it.second }.filter { it.collapsedAt != null }
+            .maxWithOrNull(compareBy({ it.collapsedAt ?: "" }, { it.collapsed }))
         val own = if (serverState[e.key.server] == ConnState.Connected) p.displayName else null
         val label = labelWinner?.let { it.displayName ?: it.name }
             ?: own ?: authority.firstNotNullOfOrNull { it.second.displayName }

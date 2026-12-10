@@ -1248,8 +1248,11 @@ final class Store {
         let authority = (pool.isEmpty ? sibs : pool)
         // Each field's newest write wins, clear included (#453 review); the
         // connected-first rule only breaks writes predating the stamps.
-        let labelWinner = sibs.map(\.project).filter { $0.labelAt != nil }.max(by: { ($0.labelAt ?? "") < ($1.labelAt ?? "") })
-        let collapsedWinner = sibs.map(\.project).filter { $0.collapsedAt != nil }.max(by: { ($0.collapsedAt ?? "") < ($1.collapsedAt ?? "") })
+        let labelWinner = sibs.map(\.project).filter { $0.labelAt != nil }.max(by: { ($0.labelAt ?? "", $0.displayName ?? "") < ($1.labelAt ?? "", $1.displayName ?? "") })
+        let collapsedWinner = sibs.map(\.project).filter { $0.collapsedAt != nil }.max(by: { a, b in
+            let (ta, tb) = (a.collapsedAt ?? "", b.collapsedAt ?? "")
+            return ta != tb ? ta < tb : !(a.collapsed ?? false) && (b.collapsed ?? false)
+        })
         let connected = serverState[e.key.server] == .connected
         let label = labelWinner.map { $0.displayName ?? $0.name }
             ?? (connected ? p.displayName : nil)

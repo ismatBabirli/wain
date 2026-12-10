@@ -145,6 +145,17 @@ describe("inheritGroupPrefs", () => {
     expect(second.collapsed).toBeUndefined();
   });
 
+  it("breaks equal stamps on the payload, whichever checkout comes first", () => {
+    const at = "2026-02-01T00:00:00.000Z";
+    const a = checkout("/code/wain", { remote: REMOTE, displayName: "Apple", labelAt: at, collapsedAt: at });
+    const b = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, displayName: "Zebra", labelAt: at, collapsed: true, collapsedAt: at });
+    for (const sibs of [[a, b], [b, a]]) {
+      const [first] = inheritGroupPrefs(sibs);
+      expect(first.displayName).toBe("Zebra");
+      expect(first.collapsed).toBe(true);
+    }
+  });
+
   it("leaves an unrenamed, expanded project as it was", () => {
     expect(inheritGroupPrefs([here])[0]).toBe(here);
     expect(displayNameOf(here)).toBe("wain");
