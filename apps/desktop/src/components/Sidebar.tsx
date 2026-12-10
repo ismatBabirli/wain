@@ -2887,7 +2887,7 @@ function HeadingRow({
   // `pr-0.5` is the session rows' own right inset, so the plus lands under their
   // timestamps rather than short of them.
   const shared = cn(
-    "flex min-h-6 items-center truncate pr-0.5 pl-2 text-ui text-muted-foreground/70",
+    "flex min-h-6 items-center truncate pr-0.5 pl-2 text-ui font-medium text-muted-foreground",
     offline && "opacity-50",
   );
   const text = (
