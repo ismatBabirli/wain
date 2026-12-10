@@ -4346,14 +4346,21 @@ const reportWorktreeFailureRef = useRef(reportWorktreeFailure);
 reportWorktreeFailureRef.current = reportWorktreeFailure;
 useEffect(() => {
   const listenerPromise = listen<SessionIndexItem>("session_changed", (event) => {
-    // Only a real stance change follows into the composer: read marks and
-    // other metadata ride this event too, and discarding an unsent pick for
-    // those would silently replace it with the recorded mode.
     const prevMode = sessionIndexItemsRef.current.find((i) => i.sessionId === event.payload.sessionId)
       ?.permissionMode;
     applyIndexItemRef.current(event.payload);
     followReadMarkRef.current(event.payload);
-    if (prevMode !== undefined && event.payload.permissionMode !== prevMode) {
+    // Follow a server stance change into the composer (the OpenCode
+    // fallback restore, #420) — including when the archive filter hides
+    // the row, where prevMode is undefined — but never over a pick the
+    // reader made after the send that produced this event: a delayed
+    // restore must not discard a newer explicit choice.
+    const unsentMode = unsentPicks.current.get(event.payload.sessionId)?.permissionMode;
+    const changed =
+      prevMode === undefined
+        ? event.payload.sessionId === selectedSessionIdRef.current
+        : event.payload.permissionMode !== prevMode;
+    if (changed && unsentMode === undefined) {
       followStancePickRef.current(event.payload);
     }
   });

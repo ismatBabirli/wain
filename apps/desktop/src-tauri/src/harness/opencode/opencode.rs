@@ -654,6 +654,10 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
             paths.push(anc.join(".opencode").join(name));
         }
     }
+    // The home-level `.opencode` directory loads after the project walk.
+    if let Some(home) = std::env::home_dir() {
+        push_dir(&mut paths, &home.join(".opencode"));
+    }
     if let Some(dir) = custom_config_dir() {
         push_dir(&mut paths, &dir);
     }
