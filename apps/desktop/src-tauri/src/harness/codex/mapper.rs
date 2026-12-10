@@ -53,6 +53,11 @@ pub struct Mapper {
     /// wall time at close for the API-time figure (#424). Unioned because
     /// items can overlap, and summing would subtract the overlap twice.
     tool_spans: Vec<(std::time::Instant, std::time::Instant)>,
+    /// Open retry backoff window and completed ones this turn. Backoff is
+    /// waiting with no request running, so it leaves API time beside tool
+    /// spans instead of charging to generation.
+    retry_from: Option<std::time::Instant>,
+    retry_spans: Vec<(std::time::Instant, std::time::Instant)>,
     /// Item ids currently open as a streamed block, so a delta for an item we
     /// never saw start cannot mint a block the transcript has no header for.
     open_blocks: std::collections::HashSet<String>,
@@ -114,6 +119,13 @@ fn union_ms(spans: &[(std::time::Instant, std::time::Instant)]) -> u64 {
 }
 
 impl Mapper {
+    /// Closes an open retry backoff window now, if one is running.
+    fn close_retry(&mut self) {
+        if let Some(at) = self.retry_from.take() {
+            self.retry_spans.push((at, std::time::Instant::now()));
+        }
+    }
+
     pub fn new(session_id: String, seq: Arc<AtomicU64>) -> Self {
         Self {
             session_id,
@@ -124,6 +136,8 @@ impl Mapper {
             prev_total: None,
             item_starts: std::collections::HashMap::new(),
             tool_spans: Vec::new(),
+            retry_from: None,
+            retry_spans: Vec::new(),
             open_blocks: std::collections::HashSet::new(),
             plan_updates: 0,
             subagent_threads: std::collections::HashMap::new(),
@@ -173,6 +187,8 @@ impl Mapper {
         self.turn_id = Some(turn.turn.id.clone());
         self.turn_counts = None;
         self.tool_spans.clear();
+        self.retry_from = None;
+        self.retry_spans.clear();
         self.item_starts.clear();
 
         vec![
@@ -205,12 +221,14 @@ impl Mapper {
             }),
             (None, None) => None,
         };
+        self.close_retry();
+        let mut spans = std::mem::take(&mut self.tool_spans);
+        spans.append(&mut self.retry_spans);
         let api_duration_ms = turn
             .turn
             .duration_ms
-            .map(|wall| wall.saturating_sub(union_ms(&self.tool_spans)))
+            .map(|wall| wall.saturating_sub(union_ms(&spans)))
             .filter(|ms| *ms > 0);
-        self.tool_spans.clear();
         if let Some(u) = &mut usage {
             u.api_duration_ms = api_duration_ms;
         }
@@ -264,6 +282,12 @@ impl Mapper {
                 self.item_starts
                     .insert(id.to_string(), std::time::Instant::now());
             }
+        }
+        if matches!(
+            &started.item,
+            ThreadItem::AgentMessage { .. } | ThreadItem::Reasoning { .. }
+        ) {
+            self.close_retry();
         }
         match started.item {
             ThreadItem::AgentMessage { id, .. } => {
@@ -990,6 +1014,7 @@ impl Mapper {
     }
 
     fn delta(&mut self, delta: DeltaNotification) -> Vec<AgentEvent> {
+        self.close_retry();
         // A delta for an item that never opened would mint a block with no
         // header. Dropped rather than guessed at: deltas are a preview, and the
         // committed item still draws the whole text.
@@ -1004,6 +1029,7 @@ impl Mapper {
     }
 
     fn token_usage(&mut self, usage: TokenUsageNotification) -> Vec<AgentEvent> {
+        self.close_retry();
         let counts = usage.token_usage.last;
         let mut advance = true;
         if self.current.is_none() {
@@ -1066,6 +1092,7 @@ impl Mapper {
 
     fn error(&mut self, err: ErrorNotification) -> Vec<AgentEvent> {
         if err.will_retry {
+            self.retry_from.get_or_insert_with(std::time::Instant::now);
             return vec![self.event(AgentEventPayload::ApiRetry {
                 // Codex reports neither an attempt number nor a ceiling, where
                 // Claude carries both. Zero is the existing "unknown" for the

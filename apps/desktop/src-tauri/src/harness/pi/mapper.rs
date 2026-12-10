@@ -77,7 +77,6 @@ pub struct Mapper {
     /// durations. `last_msg_ts` is the newest committed message's start.
     gen_ms: u64,
     last_msg_ts: Option<u64>,
-    tool_ms_since: u64,
     /// When each running tool started here. A tool reporting no duration —
     /// approval waits included — still leaves the generation span by the
     /// measured gap instead of charging its wait to the model.
@@ -86,6 +85,10 @@ pub struct Mapper {
     /// `tool_ms_since`: parallel tools overlap, and summing spans would
     /// subtract the overlap twice.
     tool_spans: Vec<(std::time::Instant, std::time::Instant)>,
+    /// Open retry backoff window and completed ones this span. Backoff is
+    /// waiting, not generation, so it leaves the span beside tool time.
+    retry_from: Option<std::time::Instant>,
+    retry_spans: Vec<(std::time::Instant, std::time::Instant)>,
     /// The running model's context window, the ring's denominator. `0` until
     /// the handshake fills it, and forever on a pi that answered `get_state`
     /// with no window on its model.
@@ -147,6 +150,22 @@ fn union_ms(spans: &[(std::time::Instant, std::time::Instant)]) -> u64 {
 }
 
 impl Mapper {
+    /// Closes an open retry backoff window now, if one is running.
+    fn close_retry(&mut self) {
+        if let Some(at) = self.retry_from.take() {
+            self.retry_spans.push((at, std::time::Instant::now()));
+        }
+    }
+
+    /// Tool and retry time since the last span boundary, unioned and
+    /// drained: both are waits inside a start-to-start span, never
+    /// generation.
+    fn excluded_ms(&mut self) -> u64 {
+        let mut spans = std::mem::take(&mut self.tool_spans);
+        spans.append(&mut self.retry_spans);
+        union_ms(&spans)
+    }
+
     pub fn new(session_id: String, seq: Arc<AtomicU64>, context_window: Arc<AtomicU64>) -> Self {
         Self {
             session_id,
@@ -157,9 +176,10 @@ impl Mapper {
             turn_usage: None,
             gen_ms: 0,
             last_msg_ts: None,
-            tool_ms_since: 0,
             tool_starts: std::collections::HashMap::new(),
             tool_spans: Vec::new(),
+            retry_from: None,
+            retry_spans: Vec::new(),
             context_window,
             compacted_since_usage: false,
         }
@@ -248,16 +268,13 @@ impl Mapper {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
+                self.close_retry();
                 if let Some(last) = self.last_msg_ts {
-                    self.gen_ms += now_ms
-                        .saturating_sub(last)
-                        .saturating_sub(self.tool_ms_since);
+                    self.gen_ms += now_ms.saturating_sub(last).saturating_sub(self.excluded_ms());
                 }
                 let api_duration_ms = (self.gen_ms > 0).then_some(self.gen_ms);
                 self.gen_ms = 0;
                 self.last_msg_ts = None;
-                self.tool_ms_since = 0;
-                self.tool_spans.clear();
                 self.tool_starts.clear();
                 let usage = summed.map(|mut u| {
                     u.context_window = window;
@@ -366,7 +383,6 @@ impl Mapper {
                         }
                     }
                 }
-                self.tool_ms_since = union_ms(&self.tool_spans);
                 vec![self.event(AgentEventPayload::ToolCallCompleted {
                 call_id: tool_call_id,
                 result: ToolResult {
@@ -388,7 +404,9 @@ impl Mapper {
                 attempt,
                 max_attempts,
                 error_message,
-            } => vec![self.event(AgentEventPayload::ApiRetry {
+            } => {
+                self.retry_from.get_or_insert_with(std::time::Instant::now);
+                vec![self.event(AgentEventPayload::ApiRetry {
                 // Defaulted rather than dropped: the indicator's whole message
                 // is "attempt N of M", so a retry that arrives without them
                 // still has to draw something, and `1` is the honest floor for
@@ -400,8 +418,14 @@ impl Mapper {
                 // that drops Claude Code's literal `unknown` on the way in.
                 status: None,
                 reason: error_message.filter(|m| !m.trim().is_empty()),
-                message: None,
-            })],
+                    message: None,
+                })]
+            }
+
+            PiEvent::AutoRetryEnd => {
+                self.close_retry();
+                Vec::new()
+            }
 
             PiEvent::CompactionStart => {
                 vec![self.event(AgentEventPayload::ContextCompactionStarted)]
@@ -499,12 +523,11 @@ impl Mapper {
         // Generation span of the call that just landed: since the previous
         // message started, minus the tool time in between (#424).
         if let Some(t) = timestamp {
+            self.close_retry();
             if let Some(last) = self.last_msg_ts {
-                self.gen_ms += t.saturating_sub(last).saturating_sub(self.tool_ms_since);
+                self.gen_ms += t.saturating_sub(last).saturating_sub(self.excluded_ms());
             }
             self.last_msg_ts = Some(t);
-            self.tool_ms_since = 0;
-            self.tool_spans.clear();
         }
         let mut live: Option<Usage> = None;
         if let Some(u) = usage {
