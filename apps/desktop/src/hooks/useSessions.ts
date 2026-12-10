@@ -2204,9 +2204,9 @@ const setSessionFlags = async (
 /// in applyIndexItem — the rendered rows lag a wake by a frame, which is
 /// exactly the window a delayed reply arrives in — and only falls back to
 /// them for a session no write has recorded yet.
-const applySleepOutcome = (sessionId: string, outcome: SleepOutcome) => {
+const applySleepOutcome = (sessionId: string, outcome: SleepOutcome): boolean => {
   const item = outcome.item;
-  if (!item) return;
+  if (!item) return false;
   // The newest of the synchronous map and the rendered rows: a list read
   // can supply a newer row than any write this client applied (t3 rendered
   // over a t1 map entry), and preferring either source alone loses to the
@@ -2216,8 +2216,9 @@ const applySleepOutcome = (sessionId: string, outcome: SleepOutcome) => {
     sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId)?.modified,
   ].filter((m): m is string => m !== undefined);
   const newest = candidates.length ? candidates.reduce((a, b) => (a < b ? b : a)) : undefined;
-  if (newest && item.modified < newest) return;
+  if (newest && item.modified < newest) return false;
   applyIndexItem(item);
+  return true;
 };
 
 /// Puts a session to sleep (#396). With work live the server stops nothing
@@ -2238,8 +2239,10 @@ const sleepSession = async (sessionId: string): Promise<boolean> => {
       // work changed since answers a fresh list instead of inheriting it.
       outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, blockedToken: outcome.blockedToken ?? null });
     }
-    applySleepOutcome(sessionId, outcome);
-    if (outcome.sleeping) {
+    // A stale reply (a newer wake already landed) applies nothing and
+    // announces nothing: the session it describes no longer exists.
+    const applied = applySleepOutcome(sessionId, outcome);
+    if (outcome.sleeping && applied) {
       pushNotice({
         sessionId,
         kind: "sleep",

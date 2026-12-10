@@ -1520,7 +1520,7 @@ fn term_arg(id: &str) -> Result<Arc<Term>, String> {
 /// Answers one terminal command for connection `conn`. `reply` builds the
 /// reply frame; an attach queues it before it registers, under the
 /// terminal's lock, so no output can overtake the snapshot it describes.
-pub fn call(
+pub async fn call(
     conn: u64,
     outbox: &Arc<Outbox>,
     replies: &tokio::sync::mpsc::UnboundedSender<String>,
@@ -1658,14 +1658,9 @@ pub fn call(
                 Ok(t) => t,
                 Err(e) => return send!(Err(e)),
             };
-            // Spawned like terminal_open: taking the lifecycle lock is async
-            // work in a synchronous dispatch.
-            let replies = replies.clone();
-            let data = a.data;
-            tokio::spawn(async move {
-                let answer = input(&term, conn, data.as_bytes()).await.map(|()| Value::Null);
-                let _ = replies.send(reply(answer));
-            });
+            // Inline, as the serve loop dispatches: keys reach the shell in
+            // the order typed, lifecycle lock wait included.
+            send!(input(&term, conn, a.data.as_bytes()).await.map(|()| Value::Null));
         }
         "terminal_resize" => {
             #[derive(Deserialize)]
@@ -2013,6 +2008,10 @@ async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<O
 /// the reader can watch. Every write checks for a password prompt first,
 /// since an earlier line may have started one.
 async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
+    // The lifecycle lock, as reader keys take it: a sleep in flight either
+    // finishes first (this typing then lands on an ended terminal and
+    // fails) or waits for the typed line, which its blocker re-read sees.
+    let _lifecycle = crate::session_processes::lock(&term.session_id).await;
     crate::analytics::feature_used("terminal_agent_command");
     let lines: Vec<&str> = text.split('\n').collect();
     for (i, line) in lines.iter().enumerate() {

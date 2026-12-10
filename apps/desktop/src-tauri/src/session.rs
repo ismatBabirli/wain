@@ -3345,12 +3345,13 @@ impl SessionManager {
         // under an awake session. Snapshot first, and un-mark exactly what
         // this attempt marked before failing.
         #[cfg(unix)]
+        #[allow(unused_assignments)]
         let mut marked_before: Option<std::collections::HashSet<String>> = None;
         #[cfg(unix)]
         {
             let before = crate::session_processes::pending_tokens(session_id).await
                 .context("This session's cleanup records could not be read, so it is not asleep. Nothing was stopped.")?;
-            if let Err(e) = crate::session_processes::mark_pending(session_id).await {
+            if let Err(e) = crate::session_processes::mark_tentative(session_id).await {
                 // The rollback can fail on the same journal that interrupted
                 // the mark, and a mark that reached disk would then outlive
                 // this error — say so plainly instead of "nothing was
@@ -3453,7 +3454,7 @@ impl SessionManager {
                         None => Ok(()),
                     }
                 },
-                crate::session_processes::clean_pending(session_id, agent),
+                crate::session_processes::clean_pending(session_id, agent, false),
             );
             killed?;
             match cleaned {
@@ -3552,7 +3553,7 @@ impl SessionManager {
                         None => Ok(()),
                     }
                 },
-                crate::session_processes::clean_pending(session_id, agent),
+                crate::session_processes::clean_pending(session_id, agent, false),
             );
             match cleaned {
                 Ok(true) => killed,

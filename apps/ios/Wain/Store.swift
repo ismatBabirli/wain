@@ -1271,8 +1271,10 @@ final class Store {
                 sleepAsk = (key, blocked, outcome.blockedToken)
                 return
             }
-            applySleepOutcome(key, outcome)
-            if outcome.sleeping == true, let stopped = outcome.stopped, !stopped.isEmpty {
+            // A stale reply (a newer wake already landed) applies and
+            // announces nothing: the session it describes no longer exists.
+            if applySleepOutcome(key, outcome), outcome.sleeping == true,
+               let stopped = outcome.stopped, !stopped.isEmpty {
                 sleepNote = stopped.joined(separator: ". ") + "."
             }
         } catch { lastError = error.localizedDescription }
@@ -1288,10 +1290,13 @@ final class Store {
 
     /// A sleep/wake answer's item, unless a newer write already landed:
     /// sleep and wake both move `modified`, so a delayed reply loses on it.
-    private func applySleepOutcome(_ key: SessionKey, _ outcome: SleepOutcome) {
-        guard let item = outcome.item else { return }
-        if let current = items[key], item.modified < current.modified { return }
+    /// Answers whether it applied, for the caller's notice.
+    @discardableResult
+    private func applySleepOutcome(_ key: SessionKey, _ outcome: SleepOutcome) -> Bool {
+        guard let item = outcome.item else { return false }
+        if let current = items[key], item.modified < current.modified { return false }
         items[key] = merged(key, item)
+        return true
     }
 
     /// Takes a read, finished session's unread mark back. Set here at once, ahead of the server's

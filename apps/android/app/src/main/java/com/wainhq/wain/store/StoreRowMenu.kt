@@ -40,8 +40,9 @@ suspend fun Store.sleep(key: SessionKey, confirmedToken: String? = null) {
             sleepAsk = key to (outcome.blocked to outcome.blockedToken)
             return
         }
-        applySleepOutcome(key, outcome)
-        if (outcome?.sleeping == true) {
+        // A stale reply (a newer wake already landed) applies and announces
+        // nothing: the session it describes no longer exists.
+        if (applySleepOutcome(key, outcome) && outcome?.sleeping == true) {
             outcome.stopped.takeIf { it.isNotEmpty() }?.let { sleepNote = it.joinToString(". ") + "." }
         }
     } catch (e: Exception) {
@@ -61,13 +62,14 @@ suspend fun Store.wake(key: SessionKey) {
 
 /**
  * A sleep/wake answer's item, unless a newer write already landed: sleep and wake both move
- * `modified`, so a delayed reply loses on it.
+ * `modified`, so a delayed reply loses on it. Answers whether it applied, for the caller's notice.
  */
-private fun Store.applySleepOutcome(key: SessionKey, outcome: SleepOutcome?) {
-    val item = outcome?.item ?: return
+private fun Store.applySleepOutcome(key: SessionKey, outcome: SleepOutcome?): Boolean {
+    val item = outcome?.item ?: return false
     val current = items[key]
-    if (current != null && item.modified < current.modified) return
+    if (current != null && item.modified < current.modified) return false
     setItem(key, merged(key, item))
+    return true
 }
 
 /**
