@@ -1271,6 +1271,17 @@ async fn remove(term: &Arc<Term>) {
     emit(REMOVED, json!({ "id": term.id, "sessionId": term.session_id }));
 }
 
+/// The shell pid of every running terminal, for ownership walks that must
+/// never class a live session's server as a leftover.
+pub(crate) fn live_pids() -> Vec<u32> {
+    TERMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter_map(|term| lock(&term.inner).running.as_ref().and_then(|r| r.pid))
+        .collect()
+}
+
 /// Settling or deleting a session ends its terminals and what they started.
 pub async fn end_session(session_id: &str) {
     for term in of_session(session_id) {

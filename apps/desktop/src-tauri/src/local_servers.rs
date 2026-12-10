@@ -8,9 +8,10 @@
 //! Everything else on the machine — another worktree's server, databases,
 //! daemons — is left out, so a list of one is the usual answer.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 #[cfg_attr(windows, allow(unused_imports))]
 use std::process::Command;
 
@@ -369,6 +370,603 @@ pub(crate) async fn kill_descendants(root: u32) {
         // with no walk; four spawn sites to change if this bites.
         crate::platform::kill(pid);
     }
+}
+
+/// One listener a cleanup record says belongs to an ended session, with the
+/// evidence to re-verify it before any signal: pid and port alone could be a
+/// stranger's by the time a retry runs, so birth, name and cwd travel with it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct OwnedRecord {
+    pub session_id: String,
+    pub pid: u32,
+    pub port: u16,
+    pub process: String,
+    pub cwd: Option<PathBuf>,
+    /// Windows creation time; Unix re-verifies by port, name and cwd instead.
+    pub born: Option<u64>,
+}
+
+/// A listener still running after its session ended, for the review surface.
+///
+/// `verified` means a cleanup record ties it to the ended session by identity;
+/// without one it is a candidate read off its working directory alone, shown
+/// for review and left running until the reader stops it here.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftoverServer {
+    pub pid: u32,
+    pub port: u16,
+    pub process: String,
+    pub cwd: Option<String>,
+    pub session_id: Option<String>,
+    pub session_title: Option<String>,
+    pub verified: bool,
+    /// Cleanup already ran and could not verify this one's exit.
+    pub pending: bool,
+}
+
+/// What ending one session owns by working directory, snapshotted before its
+/// agent dies: afterwards the ancestry half of the evidence is gone.
+pub(crate) struct SessionEndSnapshot {
+    session_id: String,
+    cwd_owned: Vec<OwnedRecord>,
+}
+
+/// The journal of cleanup that could not verify an exit, one file per session
+/// under `leftover-cleanup/`. The retry loop redrives it until every record's
+/// process is gone, so a server outliving a failed stop stays stoppable.
+fn pending_dir(home: &Path) -> PathBuf {
+    home.join("leftover-cleanup")
+}
+
+fn load_pending(home: &Path) -> Vec<OwnedRecord> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(pending_dir(home)) else { return out };
+    for entry in entries.flatten() {
+        if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(entry.path()) {
+            if let Ok(mut records) = serde_json::from_slice::<Vec<OwnedRecord>>(&bytes) {
+                out.append(&mut records);
+            }
+        }
+    }
+    out
+}
+
+fn save_pending(home: &Path, session_id: &str, records: &[OwnedRecord]) -> anyhow::Result<()> {
+    let dir = pending_dir(home);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{session_id}.json"));
+    if records.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    crate::store::write_private_atomic(&path, &serde_json::to_vec(records)?)?;
+    Ok(())
+}
+
+/// Merges records into the session's journal file, deduped by pid and port.
+fn record_pending(home: &Path, records: &[OwnedRecord]) {
+    if records.is_empty() {
+        return;
+    }
+    let mut by_session: HashMap<&str, Vec<OwnedRecord>> = HashMap::new();
+    for record in records {
+        by_session.entry(&record.session_id).or_default().push(record.clone());
+    }
+    for (session_id, add) in by_session {
+        let mut kept = load_pending(home)
+            .into_iter()
+            .filter(|r| r.session_id == session_id)
+            .collect::<Vec<_>>();
+        for record in add {
+            if !kept.iter().any(|r| r.pid == record.pid && r.port == record.port) {
+                kept.push(record);
+            }
+        }
+        if let Err(e) = save_pending(home, session_id, &kept) {
+            eprintln!("[leftover servers] could not persist pending cleanup for {session_id}: {e:#}");
+        }
+    }
+}
+
+/// Whether `pid` is gone for cleanup purposes: dead, or a zombie whose exit
+/// nobody reaped — signal 0 still answers for the latter.
+fn pid_gone(pid: u32) -> bool {
+    if pid <= 1 || !crate::platform::pid_alive(pid) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("ps").args(["-p", &pid.to_string(), "-o", "stat="]).output() {
+            let state = String::from_utf8_lossy(&out.stdout);
+            if state.trim_start().starts_with('Z') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Signals one process: TERM where the platform has one, hard kill on Windows.
+fn signal_pid(pid: u32, terminate: bool) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, if terminate { libc::SIGTERM } else { libc::SIGKILL });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = terminate;
+        crate::platform::kill(pid);
+    }
+}
+
+/// TERMs the whole owned tree, polls, KILLs survivors, polls again, and
+/// answers whether every pid is verified gone.
+fn terminate_tree(tree: &HashSet<u32>) -> bool {
+    let alive = |tree: &HashSet<u32>| tree.iter().filter(|&&p| !pid_gone(p)).count();
+    for &pid in tree {
+        signal_pid(pid, true);
+    }
+    let mut waited = Duration::ZERO;
+    while waited < Duration::from_secs(5) && alive(tree) > 0 {
+        std::thread::sleep(Duration::from_millis(100));
+        waited += Duration::from_millis(100);
+    }
+    if alive(tree) > 0 {
+        for &pid in tree {
+            if !pid_gone(pid) {
+                signal_pid(pid, false);
+            }
+        }
+        waited = Duration::ZERO;
+        while waited < Duration::from_secs(1) && alive(tree) > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += Duration::from_millis(100);
+        }
+    }
+    alive(tree) == 0
+}
+
+/// Re-verifies one record against the live process table, then stops its tree.
+/// A record whose evidence no longer matches is not signalled: its pid may be
+/// a stranger's now, and the port may be serving something else entirely.
+fn terminate_record(record: &OwnedRecord) -> bool {
+    if pid_gone(record.pid) {
+        return true;
+    }
+    let listeners = listening();
+    if record.port != 0 {
+        let Some((_, name, _)) = listeners.iter().find(|(pid, _, port)| *pid == record.pid && *port == record.port) else {
+            // The pid lives but no longer holds the recorded port: not the
+            // process the record describes, so nothing here is ours to stop.
+            return true;
+        };
+        if !record.process.is_empty() && *name != record.process {
+            return false;
+        }
+    }
+    if let Some(born) = record.born {
+        if birth_of(record.pid) != Some(born) {
+            return false;
+        }
+    }
+    if let Some(cwd) = &record.cwd {
+        let now = cwd_of(vec![record.pid]);
+        if now.get(&record.pid).is_some_and(|p| resolved(p) != resolved(cwd)) {
+            return false;
+        }
+    }
+    let mut tree = descendants(record.pid);
+    tree.insert(record.pid);
+    if !terminate_tree(&tree) {
+        return false;
+    }
+    record.port == 0
+        || !listening().iter().any(|(pid, _, port)| *pid == record.pid && *port == record.port)
+}
+
+/// Whether a pid is a process a live session owns: under an agent child, a
+/// task terminal, or this server itself.
+fn pending_matches(
+    record: &OwnedRecord,
+    pid: u32,
+    port: u16,
+    births: &HashMap<u32, Option<u64>>,
+) -> bool {
+    record.pid == pid
+        && record.port == port
+        && record.born.map_or(true, |born| births.get(&pid).copied().flatten() == Some(born))
+}
+
+/// Classifies the machine's listeners into leftovers. A listener under a live
+/// session is never one, whatever its cwd or records say; a pending record
+/// verified by identity makes a leftover; a cwd inside an ended session's own
+/// trees makes a candidate. Everything else is left out entirely.
+#[allow(clippy::too_many_arguments)]
+fn classify(
+    listeners: &[(u32, String, u16)],
+    cwds: &HashMap<u32, PathBuf>,
+    births: &HashMap<u32, Option<u64>>,
+    live_owned: &HashSet<u32>,
+    ended: &[(String, String, Vec<PathBuf>)],
+    pending: &[OwnedRecord],
+    me: u32,
+) -> Vec<LeftoverServer> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (pid, name, port) in listeners {
+        if *pid == me || *pid <= 1 || live_owned.contains(pid) || !seen.insert((*pid, *port)) {
+            continue;
+        }
+        let cwd = cwds.get(pid).cloned();
+        if let Some(record) = pending.iter().find(|r| pending_matches(r, *pid, *port, births)) {
+            out.push(LeftoverServer {
+                pid: *pid,
+                port: *port,
+                process: name.clone(),
+                cwd: cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                session_id: Some(record.session_id.clone()),
+                session_title: ended.iter().find(|(id, _, _)| *id == record.session_id).map(|(_, t, _)| t.clone()),
+                verified: true,
+                pending: true,
+            });
+            continue;
+        }
+        let Some(cwd) = &cwd else { continue };
+        let resolved_cwd = resolved(cwd);
+        let Some((session_id, title, _)) = ended
+            .iter()
+            .find(|(_, _, trees)| trees.iter().any(|t| resolved_cwd.starts_with(t)))
+        else {
+            continue;
+        };
+        out.push(LeftoverServer {
+            pid: *pid,
+            port: *port,
+            process: name.clone(),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            session_id: Some(session_id.clone()),
+            session_title: Some(title.clone()),
+            verified: false,
+            pending: false,
+        });
+    }
+    out.sort_by_key(|s| (!s.verified, s.port));
+    out
+}
+
+/// Live roots whose descendants are owned by sessions still running: every
+/// non-archived session's agent child, every task terminal's shell. Gathered
+/// here because child pids live behind the manager's async locks.
+async fn live_roots() -> (Vec<crate::store::SessionIndexItem>, HashSet<u32>) {
+    let items = crate::store::read_index().await.unwrap_or_default();
+    let mut roots = HashSet::new();
+    for item in items.iter().filter(|i| !i.archived) {
+        if let Some(pid) = manager().child_pid(&item.session_id).await {
+            roots.insert(pid);
+        }
+    }
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    roots.extend(crate::terminal::live_pids());
+    (items, roots)
+}
+
+fn owned_under(roots: &HashSet<u32>) -> HashSet<u32> {
+    let mut owned = HashSet::new();
+    for &root in roots {
+        owned.extend(descendants(root));
+        owned.insert(root);
+    }
+    owned
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn list_leftover_servers() -> Result<Vec<LeftoverServer>, String> {
+    let (items, roots) = live_roots().await;
+    let home = crate::store::get_home_app_dir().await.map_err(|e| e.to_string())?;
+    let pending = tokio::task::spawn_blocking(move || load_pending(&home))
+        .await
+        .map_err(|e| e.to_string())?;
+    let ended: Vec<(String, String, Vec<PathBuf>)> = items
+        .iter()
+        .filter(|i| i.archived)
+        .map(|i| {
+            (
+                i.session_id.clone(),
+                i.title.clone(),
+                vec![resolved(Path::new(&i.cwd)), resolved(Path::new(&i.project_path))],
+            )
+        })
+        .collect();
+    let live_owned = tokio::task::spawn_blocking(move || owned_under(&roots))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let listeners = listening();
+        let cwds = cwd_of(listeners.iter().map(|(pid, _, _)| *pid).collect());
+        let births: HashMap<u32, Option<u64>> = listeners
+            .iter()
+            .map(|(pid, _, _)| (*pid, birth_of(*pid)))
+            .collect();
+        classify(&listeners, &cwds, &births, &live_owned, &ended, &pending, std::process::id())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Stops one leftover after re-verifying it against current evidence: it must
+/// still classify as a leftover of an ended session (or a pending record's
+/// own process), never merely hold the named port. Answered `true` when the
+/// process is gone afterwards, `false` when it is not — in that case its
+/// cleanup stays pending on this host and the retry loop keeps driving it.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn stop_leftover_server(pid: u32, port: u16) -> Result<bool, String> {
+    let (items, roots) = live_roots().await;
+    let home = crate::store::get_home_app_dir().await.map_err(|e| e.to_string())?;
+    let ended: Vec<(String, String, Vec<PathBuf>)> = items
+        .iter()
+        .filter(|i| i.archived)
+        .map(|i| (i.session_id.clone(), i.title.clone(), vec![resolved(Path::new(&i.cwd)), resolved(Path::new(&i.project_path))]))
+        .collect();
+    let live_owned = tokio::task::spawn_blocking(move || owned_under(&roots))
+        .await
+        .map_err(|e| e.to_string())?;
+    let home2 = home.clone();
+    tokio::task::spawn_blocking(move || {
+        let listeners = listening();
+        let cwds = cwd_of(listeners.iter().map(|(pid, _, _)| *pid).collect());
+        let births: HashMap<u32, Option<u64>> = listeners.iter().map(|(p, _, _)| (*p, birth_of(*p))).collect();
+        let pending = load_pending(&home2);
+        let rows = classify(&listeners, &cwds, &births, &live_owned, &ended, &pending, std::process::id());
+        let Some(row) = rows.iter().find(|r| r.pid == pid && r.port == port) else {
+            // Gone, or owned by a live session now: either way not stoppable here.
+            return Ok(true);
+        };
+        let record = pending
+            .iter()
+            .find(|r| pending_matches(r, pid, port, &births))
+            .cloned()
+            .unwrap_or_else(|| OwnedRecord {
+                session_id: row.session_id.clone().unwrap_or_default(),
+                pid,
+                port,
+                process: row.process.clone(),
+                cwd: row.cwd.as_ref().map(PathBuf::from),
+                born: births.get(&pid).copied().flatten(),
+            });
+        if terminate_record(&record) {
+            let kept: Vec<OwnedRecord> = load_pending(&home2)
+                .into_iter()
+                .filter(|r| !(r.pid == pid && r.port == port))
+                .collect();
+            let _ = save_pending(&home2, &record.session_id, &kept.iter().filter(|r| r.session_id == record.session_id).cloned().collect::<Vec<_>>());
+            Ok(true)
+        } else {
+            record_pending(&home2, std::slice::from_ref(&record));
+            Ok(false)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Snapshots what ending `session_id` owns before anything dies: listeners in
+/// its own trees that no live session also owns (a shared checkout's server
+/// belongs to whoever is still working there), plus — off Unix, where no
+/// scope journal records the agent's descendants — those descendants
+/// themselves, for verifying after the kill.
+pub(crate) async fn snapshot_session_end(session_id: &str) -> SessionEndSnapshot {
+    let (items, mut roots) = live_roots().await;
+    if let Some(pid) = manager().child_pid(session_id).await {
+        roots.insert(pid);
+    }
+    let Some(item) = items.iter().find(|i| i.session_id == session_id).cloned() else {
+        return SessionEndSnapshot { session_id: session_id.to_string(), cwd_owned: Vec::new() };
+    };
+    let trees = vec![resolved(Path::new(&item.cwd)), resolved(Path::new(&item.project_path))];
+    let shared: Vec<PathBuf> = items
+        .iter()
+        .filter(|i| !i.archived && i.session_id != session_id)
+        .flat_map(|i| [resolved(Path::new(&i.cwd)), resolved(Path::new(&i.project_path))])
+        .collect();
+    let session_id = session_id.to_string();
+    let fallback_id = session_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let listeners = listening();
+        let cwds = cwd_of(listeners.iter().map(|(pid, _, _)| *pid).collect());
+        let live_owned = owned_under(&roots);
+        let me = std::process::id();
+        let mut cwd_owned = Vec::new();
+        for (pid, name, port) in &listeners {
+            if *pid == me || live_owned.contains(pid) {
+                continue;
+            }
+            let Some(cwd) = cwds.get(pid) else { continue };
+            let cwd = resolved(cwd);
+            if !trees.iter().any(|t| cwd.starts_with(t)) {
+                continue;
+            }
+            // Another live session works in this same tree: not exclusively
+            // the ending session's, so it stays for them.
+            if shared.iter().any(|t| cwd.starts_with(t)) {
+                continue;
+            }
+            cwd_owned.push(OwnedRecord {
+                session_id: session_id.clone(),
+                pid: *pid,
+                port: *port,
+                process: name.clone(),
+                cwd: Some(cwd),
+                born: birth_of(*pid),
+            });
+        }
+        SessionEndSnapshot { session_id, cwd_owned }
+    })
+    .await
+    .unwrap_or_else(|_| SessionEndSnapshot { session_id: fallback_id, cwd_owned: Vec::new() })
+}
+
+/// Stops the snapshot's cwd-owned listeners and verifies each exit. Failures
+/// join the pending journal for the retry loop; `verify` turns any survivor
+/// into an error so a delete can keep its data until cleanup completes.
+pub(crate) async fn stop_cwd_owned(
+    snapshot: &SessionEndSnapshot,
+    verify: bool,
+) -> anyhow::Result<()> {
+    if snapshot.cwd_owned.is_empty() {
+        return Ok(());
+    }
+    let records = snapshot.cwd_owned.clone();
+    let home = crate::store::get_home_app_dir().await?;
+    let survivors = tokio::task::spawn_blocking(move || {
+        records.iter().filter(|r| !terminate_record(r)).cloned().collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    if !survivors.is_empty() {
+        record_pending(&home, &survivors);
+        let ports: Vec<String> = survivors.iter().map(|r| r.port.to_string()).collect();
+        if verify {
+            anyhow::bail!(
+                "Could not stop every dev server of session {}. Still listening: {}. Its data was kept.",
+                snapshot.session_id,
+                ports.join(", ")
+            );
+        }
+        eprintln!("[leftover servers] still listening after cleanup for {}: {}", snapshot.session_id, ports.join(", "));
+    }
+    Ok(())
+}
+
+/// Identity records for every process under `root`, taken while it still
+/// lives: off Unix no scope journal outlives the agent, so this snapshot is
+/// the only evidence a later verify can check a survivor against.
+#[cfg(not(unix))]
+pub(crate) fn descendant_records(session_id: &str, root: u32) -> Vec<OwnedRecord> {
+    let procs = processes();
+    descendants(root)
+        .into_iter()
+        .filter(|&pid| pid != root)
+        .map(|pid| OwnedRecord {
+            session_id: session_id.to_string(),
+            pid,
+            port: 0,
+            process: procs.args.get(&pid).cloned().unwrap_or_default(),
+            cwd: None,
+            born: birth_of(pid),
+        })
+        .collect()
+}
+
+/// Polls already-signalled records until each verifies gone or the grace
+/// runs out. Survivors join the pending journal; `verify` makes them an
+/// error. Port 0 records (agent descendants) verify by pid identity alone;
+/// listener records by their full evidence, through [`terminate_record`]'s
+/// re-checks without another signal round.
+#[cfg(not(unix))]
+pub(crate) async fn verify_gone(records: &[OwnedRecord], verify: bool) -> anyhow::Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut survivors: Vec<OwnedRecord> = records.to_vec();
+    let mut waited = Duration::ZERO;
+    while waited < Duration::from_secs(2) && !survivors.is_empty() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waited += Duration::from_millis(100);
+        survivors.retain(|r| !pid_gone(r.pid) && r.born.map_or(true, |b| birth_of(r.pid) == Some(b)));
+    }
+    // A survivor still holding its recorded port gets one full stop attempt:
+    // TERM, grace, KILL, verified exit — the same path the retry loop drives.
+    let mut still = Vec::new();
+    for record in &survivors {
+        if record.port != 0 {
+            let record = record.clone();
+            let stopped = tokio::task::spawn_blocking(move || terminate_record(&record))
+                .await
+                .unwrap_or(false);
+            if stopped {
+                continue;
+            }
+        }
+        still.push(record.clone());
+    }
+    if still.is_empty() {
+        return Ok(());
+    }
+    let home = crate::store::get_home_app_dir().await?;
+    record_pending(&home, &still);
+    let label = still
+        .iter()
+        .map(|r| if r.port != 0 { r.port.to_string() } else { r.pid.to_string() })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if verify {
+        anyhow::bail!("Could not verify every session process exited. Still running: {label}. Its data was kept.");
+    }
+    eprintln!("[leftover servers] session processes still running after cleanup: {label}");
+    Ok(())
+}
+
+/// The retry loop: redrives the pending journal until each record verifies
+/// gone. Records whose evidence stopped matching are dropped, never signalled.
+pub(crate) async fn run_leftover_retry() {
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Ok(home) = crate::store::get_home_app_dir().await else { continue };
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut by_session: HashMap<String, Vec<OwnedRecord>> = HashMap::new();
+            for record in load_pending(&home) {
+                by_session.entry(record.session_id.clone()).or_default().push(record);
+            }
+            for (session_id, records) in by_session {
+                let survivors: Vec<OwnedRecord> = records
+                    .iter()
+                    .filter(|r| !terminate_record(r))
+                    .cloned()
+                    .collect();
+                if survivors.len() != records.len() {
+                    if let Err(e) = save_pending(&home, &session_id, &survivors) {
+                        eprintln!("[leftover servers] retry could not persist cleanup for {session_id}: {e:#}");
+                    }
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// A process's creation time where the platform hands one over: Windows'
+/// FILETIME, which a reused pid does not share with its predecessor. Unix
+/// has no equivalent here, so its records re-verify by port, name and cwd.
+#[cfg(windows)]
+pub(crate) fn birth_of(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is checked and closed; the out pointers are locals.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
+        let ok = GetProcessTimes(handle, &mut c, &mut e, &mut k, &mut u) != 0;
+        CloseHandle(handle);
+        ok.then(|| (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+    }
+}
+
+#[cfg(not(windows))]
+fn birth_of(_pid: u32) -> Option<u64> {
+    None
 }
 
 /// `(pid, process name, port)` for every TCP listener, via lsof's machine
@@ -738,6 +1336,122 @@ mod tests {
         let _ = shell.kill();
         let _ = shell.wait();
         assert!(!found.is_empty(), "the shell's server was not seen");
+    }
+
+    fn record(pid: u32, port: u16, cwd: Option<PathBuf>, born: Option<u64>) -> OwnedRecord {
+        OwnedRecord {
+            session_id: "s1".into(),
+            pid,
+            port,
+            process: String::new(),
+            cwd,
+            born,
+        }
+    }
+
+    /// Live-owned never lists; a pending record verifies; cwd in an ended
+    /// session's tree is a candidate; everything else stays off the list.
+    #[test]
+    fn classifies_leftovers() {
+        let listeners = vec![
+            (10, "node".into(), 5173),
+            (20, "python3".into(), 8000),
+            (30, "node".into(), 3000),
+            (40, "postgres".into(), 5432),
+        ];
+        let cwds: HashMap<u32, PathBuf> = [
+            (20, PathBuf::from("/proj/ended/sub")),
+            (30, PathBuf::from("/proj/ended")),
+            (40, PathBuf::from("/elsewhere")),
+        ]
+        .into_iter()
+        .collect();
+        let births: HashMap<u32, Option<u64>> = listeners.iter().map(|(p, _, _)| (*p, None)).collect();
+        let ended = vec![("s1".to_string(), "Ended chat".to_string(), vec![resolved(Path::new("/proj/ended"))])];
+        let pending = vec![record(30, 3000, None, None)];
+        let rows = classify(
+            &listeners,
+            &cwds,
+            &births,
+            &HashSet::from([10]),
+            &ended,
+            &pending,
+            99,
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let candidate = rows.iter().find(|r| r.pid == 20).expect("cwd candidate");
+        assert!(!candidate.verified && !candidate.pending);
+        assert_eq!(candidate.session_id.as_deref(), Some("s1"));
+        assert_eq!(candidate.session_title.as_deref(), Some("Ended chat"));
+        let verified = rows.iter().find(|r| r.pid == 30).expect("pending record");
+        assert!(verified.verified && verified.pending);
+
+        // A birth mismatch means the pid was reused: the record no longer
+        // verifies it, and with no cwd tying it to the ended tree it is out.
+        let births: HashMap<u32, Option<u64>> = [(30, Some(999))].into_iter().collect();
+        let pending = vec![record(30, 3000, None, Some(123))];
+        let rows = classify(
+            &listeners,
+            &HashMap::new(),
+            &births,
+            &HashSet::new(),
+            &ended,
+            &pending,
+            99,
+        );
+        assert!(rows.iter().all(|r| r.pid != 30), "reused pid must not verify: {rows:?}");
+    }
+
+    /// The real stop: a listener and the child it spawned both die on TERM
+    /// and the port frees, verified against a record taken beforehand.
+    #[test]
+    #[cfg(unix)]
+    fn stops_a_listeners_tree_and_frees_its_port() {
+        let dir = std::env::temp_dir().join(format!("wain-leftover-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let strip = dir.join("strip");
+        // `exec` keeps one pid for the listener; the sleep is its child.
+        let script = format!(
+            "sleep 30 & echo $! > {}; exec python3 -m http.server {port} --bind 127.0.0.1 >/dev/null 2>&1",
+            strip.display()
+        );
+        let mut child = Command::new("sh").args(["-c", &script]).current_dir(&dir).spawn().unwrap();
+        let pid = child.id();
+        let mut found = false;
+        for _ in 0..50 {
+            if listening().iter().any(|(p, _, pp)| *p == pid && *pp == port) {
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(found, "listener never came up on {port}");
+        let kid: u32 = std::fs::read_to_string(&strip).unwrap().trim().parse().unwrap();
+        let process = listening()
+            .iter()
+            .find(|(p, _, pp)| *p == pid && *pp == port)
+            .map(|(_, n, _)| n.clone())
+            .unwrap_or_default();
+        let record = OwnedRecord {
+            session_id: "test".into(),
+            pid,
+            port,
+            process,
+            cwd: Some(PathBuf::from(&dir)),
+            born: None,
+        };
+        let stopped = terminate_record(&record);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = Command::new("kill").args(["-9", &kid.to_string()]).status();
+        let free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(stopped, "recorded listener was not verified stopped");
+        assert!(pid_gone(kid), "the listener's child survived");
+        assert!(free, "port {port} still held");
     }
 
     #[test]

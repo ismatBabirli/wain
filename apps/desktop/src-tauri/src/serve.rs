@@ -710,6 +710,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::terminal::start(sink.clone()).await;
     #[cfg(unix)]
     tokio::spawn(crate::session_processes::run());
+    tokio::spawn(crate::local_servers::run_leftover_retry());
     tokio::spawn(crate::session::run_cleanup(sink.clone()));
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
@@ -2713,6 +2714,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Servers listening on *this* machine, which is the one a forwarded
         // port reaches.
         list_local_servers(session_id: String) => crate::local_servers::list_local_servers(session_id).await;
+        list_leftover_servers() => crate::local_servers::list_leftover_servers().await;
+        stop_leftover_server(pid: u32, port: u16) => crate::local_servers::stop_leftover_server(pid, port).await;
         share_port(session_id: String, port: u16) => crate::share::share_port(session_id, port).await;
         stop_share(session_id: String, port: u16) => ok(crate::share::stop_share(session_id, port));
         share_ready() => ok(crate::share::share_ready().await);

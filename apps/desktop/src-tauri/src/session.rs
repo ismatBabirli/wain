@@ -3155,6 +3155,22 @@ impl SessionManager {
         if let Err(e) = crate::session_processes::mark_pending(session_id).await {
             eprintln!("[session processes] could not persist cleanup for {session_id}: {e:#}");
         }
+        // Before the agent dies: listeners this session owns by working
+        // directory alone — started by hand in its tree, so no process scope
+        // holds them — are snapshotted with their evidence while the ancestry
+        // exclusion still reads live.
+        let leftovers = crate::local_servers::snapshot_session_end(session_id).await;
+        #[cfg(not(unix))]
+        let descendants = {
+            let agent = self.child_pid(session_id).await;
+            let session_id = session_id.to_string();
+            tokio::task::spawn_blocking(move || match agent {
+                Some(root) => crate::local_servers::descendant_records(&session_id, root),
+                None => Vec::new(),
+            })
+            .await
+            .unwrap_or_default()
+        };
         let running = self.take(session_id).await;
         #[cfg(unix)]
         let killed = {
@@ -3185,13 +3201,26 @@ impl SessionManager {
         };
         #[cfg(not(unix))]
         let killed = {
-            let _ = verify_cleanup;
-            match running {
+            let killed = match running {
                 Some(session) => session.kill_tree().await,
                 None => Ok(()),
+            };
+            // No scope journal off Unix: verify the snapshotted descendants
+            // actually exited, and journal any survivor for the retry loop.
+            match killed {
+                Ok(()) => crate::local_servers::verify_gone(&descendants, verify_cleanup).await,
+                Err(e) => {
+                    let _ = crate::local_servers::verify_gone(&descendants, false).await;
+                    Err(e)
+                }
             }
         };
-        killed
+        // Working-directory leftovers stop on every platform; a survivor is
+        // pending on this host and, when verifying, refuses the end here.
+        match (killed, crate::local_servers::stop_cwd_owned(&leftovers, verify_cleanup).await) {
+            (Ok(()), result) => result,
+            (Err(e), _) => Err(e),
+        }
     }
 
     async fn finish_end_locked(&self, session_id: &str) {
