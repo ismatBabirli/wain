@@ -293,7 +293,11 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                                 if (k != null && t != null && t != k) scope.launch { store.moveProjectGroup(k, t, a) }
                             },
                             onDragCancel = { dragKey = null; dragDy = 0f; dragTarget = null },
-                            onMoveStep = { scope.launch { store.moveGroupStep(run.key, it) } },
+                            onMoveStep = { delta ->
+                                val at = visibleKeys.indexOf(run.key)
+                                val target = visibleKeys.getOrNull(at + delta)
+                                if (at >= 0 && target != null) scope.launch { store.moveProjectGroup(run.key, target, delta > 0) }
+                            },
                             canUp = visibleKeys.indexOf(run.key) > 0,
                             canDown = visibleKeys.indexOf(run.key).let { at -> at >= 0 && at < visibleKeys.size - 1 })
                     }

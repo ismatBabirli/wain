@@ -2669,8 +2669,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         remove_project(path: String) => crate::projects::remove_project(&path).await;
         set_last_selected_project(path: String) => crate::projects::set_last_selected_project(&path).await;
         set_project_space(path: String, space: Option<String>) => crate::projects::set_project_space(&path, space).await;
-        rename_project(path: String, name: Option<String>) => crate::projects::rename_project(&path, name).await;
-        set_project_collapsed(path: String, collapsed: bool) => crate::projects::set_project_collapsed(&path, collapsed).await;
+        rename_project(path: String, name: Option<String>, at: Option<String>) => crate::projects::rename_project(&path, name, at).await;
+        set_project_collapsed(path: String, collapsed: bool, at: Option<String>) => crate::projects::set_project_collapsed(&path, collapsed, at).await;
         move_project(path: String, delta: isize) => crate::projects::move_project(&path, delta).await;
         retag_space(from: String, to: Option<String>) => Box::pin(retag_space(&from, to, sink)).await;
         analytics_identity() => ok(crate::analytics::analytics_identity().await);

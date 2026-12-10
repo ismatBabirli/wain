@@ -102,18 +102,34 @@ func projectRuns(_ list: [Entry], now: Date = .now, pins: Bool = true,
         for nest in list {
             var byKey: [String: [ListRow]] = [:]
             var order: [String] = []
-            var depthById: [SessionKey: Int] = [:]
             for row in nest {
                 let k = group((row.key, row.item)).key
-                let parentHere = row.item.parentSessionId.flatMap { pid in
-                    nest.first { $0.key.id == pid && group(($0.key, $0.item)).key == k }
-                }
-                let d = parentHere.flatMap { depthById[$0.key] }.map { $0 + 1 } ?? 0
-                depthById[row.key] = d
                 if byKey[k] == nil { byKey[k] = []; order.append(k) }
-                byKey[k]!.append(ListRow(key: row.key, item: row.item, depth: d, aside: row.aside))
+                byKey[k]!.append(row)
             }
-            out += order.compactMap { byKey[$0] }
+            for k in order {
+                let rows = byKey[k]!
+                let ids = Set(rows.map(\.key))
+                var children: [SessionKey: [ListRow]] = [:]
+                var roots: [ListRow] = []
+                for row in rows {
+                    if let pid = row.item.parentSessionId,
+                       ids.contains(SessionKey(server: row.key.server, id: pid)) {
+                        children[SessionKey(server: row.key.server, id: pid), default: []].append(row)
+                    } else { roots.append(row) }
+                }
+                var seg: [ListRow] = []
+                var seenRows = Set<SessionKey>()
+                func walk(_ row: ListRow, _ depth: Int) {
+                    guard seenRows.insert(row.key).inserted else { return }
+                    seg.append(ListRow(key: row.key, item: row.item, depth: depth, aside: row.aside))
+                    for c in children[row.key] ?? [] { walk(c, depth + 1) }
+                }
+                roots.forEach { walk($0, 0) }
+                // A parent cycle roots nowhere; walk what is left as roots.
+                for row in rows { walk(row, 0) }
+                out.append(seg)
+            }
         }
         return out
     }

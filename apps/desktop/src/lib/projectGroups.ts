@@ -112,6 +112,28 @@ export function soleServer(checkouts: Project[]): ServerId | null {
 /// one was made, else the folder name it attached under.
 export const displayNameOf = (project: Project): string => project.displayName ?? project.name;
 
+/// One revision for a whole group action (#453 review): now, advanced past
+/// every stamp this group already carries, so all checkouts the write fans
+/// out to stamp the same revision and no host's clock can let an older
+/// action win. The server advances past its own stamp again on receipt.
+export function nextGroupRevision(projects: Project[], key: string): string {
+  let newest: string | undefined;
+  for (const p of projects) {
+    if (projectKey(p) !== key) continue;
+    for (const at of [p.labelAt, p.collapsedAt]) {
+      if (at && (!newest || at > newest)) newest = at;
+    }
+  }
+  const now = new Date();
+  if (newest) {
+    const seen = new Date(newest);
+    if (!Number.isNaN(seen.getTime()) && now.getTime() <= seen.getTime()) {
+      return new Date(seen.getTime() + 1).toISOString();
+    }
+  }
+  return now.toISOString();
+}
+
 /// A group's label and collapsed state are filed per checkout (#453), so a copy
 /// attached after the rename has neither of its own. Each field's newest write
 /// wins — an explicit clear is a write too, stamped like any other, so a stale

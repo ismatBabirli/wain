@@ -348,10 +348,10 @@ describe("sessionGroups", () => {
     ];
     const groups = sessionGroups(items);
     expect(shape(groups)).toEqual([
-      ["/a", ["root", "grandchild", "direct"]],
+      ["/a", ["root", "direct", "grandchild"]],
       ["/b", ["child"]],
     ]);
-    expect(groups[0].rows.map((r) => r.depth)).toEqual([0, 0, 1]);
+    expect(groups[0].rows.map((r) => r.depth)).toEqual([0, 1, 0]);
     expect(groups[0].rows.every((r) => r.depth >= 0)).toBe(true);
   });
 

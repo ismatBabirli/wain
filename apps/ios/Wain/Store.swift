@@ -1278,19 +1278,27 @@ final class Store {
         return order
     }
 
-    /// One step in the merged order, for the header menu's Move up/down.
-    func moveGroupStep(_ key: String, _ delta: Int, servers: Set<UUID>? = nil) async {
-        let order = projectGroupOrder(servers)
-        guard let from = order.firstIndex(of: key), order.indices.contains(from + delta) else { return }
-        await moveProjectGroup(key, beside: order[from + delta], after: delta > 0, servers: servers)
+    /// One revision for a whole group action (#453 review): now, advanced
+    /// past every stamp the group already carries, so no host's clock can
+    /// let an older action win. The server advances past its own stamp again.
+    private func nextGroupRevision(_ key: String) -> String {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var d = Date()
+        let newest = checkouts(of: key)
+            .flatMap { [$0.project.labelAt, $0.project.collapsedAt] }
+            .compactMap { $0 }.compactMap { fmt.date(from: $0) }.max()
+        if let newest, d <= newest { d = newest.addingTimeInterval(0.001) }
+        return fmt.string(from: d)
     }
 
     /// Renames a group on every checkout it spans (#453); a blank name clears
     /// back to the folder name. Display only — no path or repo moves.
     func renameProjectGroup(_ key: String, name: String?, servers: Set<UUID>? = nil) async {
+        let at = nextGroupRevision(key)
         for c in checkouts(of: key, servers: servers) {
             if let list: [Project] = try? await call(c.server, "rename_project",
-                                                     ["path": .string(c.project.path), "name": name.map(JSON.string) ?? .null]) {
+                                                     ["path": .string(c.project.path), "name": name.map(JSON.string) ?? .null, "at": .string(at)]) {
                 projects[c.server] = list
             }
         }
@@ -1298,9 +1306,10 @@ final class Store {
 
     /// Collapses or expands a group on every checkout it spans. Sessions keep running.
     func setProjectCollapsed(_ key: String, _ collapsed: Bool, servers: Set<UUID>? = nil) async {
+        let at = nextGroupRevision(key)
         for c in checkouts(of: key, servers: servers) {
             if let list: [Project] = try? await call(c.server, "set_project_collapsed",
-                                                     ["path": .string(c.project.path), "collapsed": .bool(collapsed)]) {
+                                                     ["path": .string(c.project.path), "collapsed": .bool(collapsed), "at": .string(at)]) {
                 projects[c.server] = list
             }
         }

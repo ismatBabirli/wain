@@ -421,9 +421,13 @@ struct SessionList: View {
                 Button("Rename…") { renameText = group.label; renaming = group }
                 let order = visibleKeys
                 let at = order.firstIndex(of: group.key)
-                Button("Move up") { Task { await store.moveGroupStep(group.key, -1, servers: machines) } }
+                Button("Move up") {
+                    if let at, at > 0 { Task { await store.moveProjectGroup(group.key, beside: order[at - 1], after: false, servers: machines) } }
+                }
                     .disabled(at == nil || at == 0)
-                Button("Move down") { Task { await store.moveGroupStep(group.key, 1, servers: machines) } }
+                Button("Move down") {
+                    if let at, at + 1 < order.count { Task { await store.moveProjectGroup(group.key, beside: order[at + 1], after: true, servers: machines) } }
+                }
                     .disabled(at == nil || at == order.count - 1)
             }
         }

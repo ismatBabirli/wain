@@ -73,6 +73,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
+import java.time.Instant
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.UUID
@@ -957,26 +958,31 @@ class Store(private val context: Context) {
         return order
     }
 
-    /** One step in the merged order, for the header menu's Move up/down. */
-    suspend fun moveGroupStep(key: String, delta: Int) {
-        val order = projectGroupOrder()
-        val from = order.indexOf(key)
-        if (from < 0 || from + delta !in order.indices) return
-        moveProjectGroup(key, order[from + delta], after = delta > 0)
+    /** One revision for a whole group action (#453 review): now, advanced
+     * past every stamp the group already carries. The server stamps past
+     * its own again on receipt, so no host clock can let an older action win. */
+    private fun nextGroupRevision(key: String): String {
+        var now = Instant.now()
+        val newest = checkouts(key).flatMap { listOf(it.second.labelAt, it.second.collapsedAt) }
+            .filterNotNull().mapNotNull { runCatching { Instant.parse(it) }.getOrNull() }.maxOrNull()
+        if (newest != null && !now.isAfter(newest)) now = newest.plusMillis(1)
+        return now.toString()
     }
 
     /** Renames a group on every checkout it spans (#453); a blank name clears to the folder name. */
     suspend fun renameProjectGroup(key: String, name: String?) {
+        val at = nextGroupRevision(key)
         for ((server, p) in checkouts(key)) {
-            runCatching { decodeList<Project>(call(server, "rename_project", jsonOf("path" to p.path, "name" to name))) }
+            runCatching { decodeList<Project>(call(server, "rename_project", jsonOf("path" to p.path, "name" to name, "at" to at))) }
                 .getOrNull()?.let { projects = projects + (server to it) }
         }
     }
 
     /** Collapses or expands a group on every checkout it spans. Sessions keep running. */
     suspend fun setProjectCollapsed(key: String, collapsed: Boolean) {
+        val at = nextGroupRevision(key)
         for ((server, p) in checkouts(key)) {
-            runCatching { decodeList<Project>(call(server, "set_project_collapsed", jsonOf("path" to p.path, "collapsed" to collapsed))) }
+            runCatching { decodeList<Project>(call(server, "set_project_collapsed", jsonOf("path" to p.path, "collapsed" to collapsed, "at" to at))) }
                 .getOrNull()?.let { projects = projects + (server to it) }
         }
     }

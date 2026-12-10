@@ -281,13 +281,14 @@ pub async fn set_project_space(path: &str, space: Option<String>) -> Result<Vec<
 /// with a blank one. One checkout at a time: a group spanning machines is
 /// renamed by the caller on every checkout it can reach, as a space is filed.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn rename_project(path: &str, name: Option<String>) -> Result<Vec<Project>, Fail> {
+pub async fn rename_project(path: &str, name: Option<String>, at: Option<String>) -> Result<Vec<Project>, Fail> {
     refresh_remotes().await;
     let _guard = PROJECTS_LOCK.lock().await;
     let _across = crate::store::lock_across_processes("projects.json").await;
     let mut projects = read_projects().await?;
+    let fallback = now_rfc3339();
 
-    if rename_display(&mut projects, path, name, &now_rfc3339()) {
+    if rename_display(&mut projects, path, name, at.as_deref().unwrap_or(&fallback)) {
         write_projects(&projects).await?;
     }
 
@@ -297,13 +298,14 @@ pub async fn rename_project(path: &str, name: Option<String>) -> Result<Vec<Proj
 /// Collapses or expands a project's group (#453), on this checkout alone.
 /// Collapsing hides rows only; sessions keep running.
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn set_project_collapsed(path: &str, collapsed: bool) -> Result<Vec<Project>, Fail> {
+pub async fn set_project_collapsed(path: &str, collapsed: bool, at: Option<String>) -> Result<Vec<Project>, Fail> {
     refresh_remotes().await;
     let _guard = PROJECTS_LOCK.lock().await;
     let _across = crate::store::lock_across_processes("projects.json").await;
     let mut projects = read_projects().await?;
+    let fallback = now_rfc3339();
 
-    if set_collapsed(&mut projects, path, collapsed, &now_rfc3339()) {
+    if set_collapsed(&mut projects, path, collapsed, at.as_deref().unwrap_or(&fallback)) {
         write_projects(&projects).await?;
     }
 
@@ -312,12 +314,33 @@ pub async fn set_project_collapsed(path: &str, collapsed: bool) -> Result<Vec<Pr
 
 /// The edits [`rename_project`] and [`set_project_collapsed`] make, split from
 /// the file so they can be tested. Each answers whether anything changed.
+/// The stamp a group write carries (#453 review): the caller's revision —
+/// one per user action, fanned out to every checkout — advanced past this
+/// checkout's own stamp, so a late delivery or a host clock ahead of the
+/// actor's cannot let an older action win. An explicit write stamps even
+/// when the value already matches locally: that stamp is what lets the
+/// clear outrank a stale sibling elsewhere.
+fn revision_after(existing: &Option<String>, at: &str) -> String {
+    let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    match (existing.as_deref().and_then(parse), parse(at)) {
+        (Some(have), Some(want)) if have >= want => {
+            (have + chrono::Duration::milliseconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        }
+        (_, Some(want)) => want.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        _ => at.to_string(),
+    }
+}
+
 fn rename_display(projects: &mut [Project], path: &str, name: Option<String>, at: &str) -> bool {
     let name = normalize_space(name);
     match projects.iter_mut().find(|p| p.path == path) {
-        Some(project) if project.display_name != name => {
+        Some(project) => {
+            let stamp = revision_after(&project.label_at, at);
+            if project.display_name == name && project.label_at.as_deref() == Some(stamp.as_str()) {
+                return false;
+            }
             project.display_name = name;
-            project.label_at = Some(at.to_string());
+            project.label_at = Some(stamp);
             true
         }
         _ => false,
@@ -327,9 +350,13 @@ fn rename_display(projects: &mut [Project], path: &str, name: Option<String>, at
 fn set_collapsed(projects: &mut [Project], path: &str, collapsed: bool, at: &str) -> bool {
     let collapsed = collapsed.then_some(true);
     match projects.iter_mut().find(|p| p.path == path) {
-        Some(project) if project.collapsed != collapsed => {
+        Some(project) => {
+            let stamp = revision_after(&project.collapsed_at, at);
+            if project.collapsed == collapsed && project.collapsed_at.as_deref() == Some(stamp.as_str()) {
+                return false;
+            }
             project.collapsed = collapsed;
-            project.collapsed_at = Some(at.to_string());
+            project.collapsed_at = Some(stamp);
             true
         }
         _ => false,
@@ -731,8 +758,13 @@ mod tests {
         assert!(rename_display(&mut projects, "/a", Some(" Wain app ".into()), "2026-12-01T00:00:00Z"));
         assert_eq!(projects[0].display_name.as_deref(), Some("Wain app"));
         assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-01T00:00:00Z"));
-        assert!(!rename_display(&mut projects, "/a", Some("Wain app".into()), "2026-12-02T00:00:00Z"));
-        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        // Rewriting the same value still stamps: the stamp is what lets an
+        // explicit clear on this checkout outrank a stale sibling.
+        assert!(rename_display(&mut projects, "/a", Some("Wain app".into()), "2026-12-02T00:00:00Z"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-02T00:00:00.000Z"));
+        // A revision from a clock behind this checkout's stamp advances past it.
+        assert!(rename_display(&mut projects, "/a", Some("Wain app".into()), "2026-12-01T00:00:00Z"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-02T00:00:00.001Z"));
         assert!(rename_display(&mut projects, "/a", Some("  ".into()), "2026-12-03T00:00:00Z"));
         assert_eq!(projects[0].display_name, None);
         assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-03T00:00:00Z"));
@@ -748,10 +780,11 @@ mod tests {
         assert_eq!(projects[0].collapsed, None);
         assert_eq!(projects[1].collapsed, Some(true));
         assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-01T00:00:00Z"));
-        assert!(!set_collapsed(&mut projects, "/b", true, "2026-12-02T00:00:00Z"));
-        assert!(set_collapsed(&mut projects, "/b", false, "2026-12-02T00:00:00Z"));
+        // Restamping the same value still advances the stamp.
+        assert!(set_collapsed(&mut projects, "/b", true, "2026-12-02T00:00:00Z"));
+        assert!(set_collapsed(&mut projects, "/b", false, "2026-12-03T00:00:00Z"));
         assert_eq!(projects[1].collapsed, None);
-        assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-02T00:00:00Z"));
+        assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-03T00:00:00.000Z"));
         assert!(!set_collapsed(&mut projects, "/missing", true, "2026-12-02T00:00:00Z"));
     }
 

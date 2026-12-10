@@ -688,26 +688,33 @@ function projectSegments(nests: SessionListRow[][], projects: Project[]): Sessio
   const out: SessionListRow[][] = [];
   for (const nest of nests) {
     const byPath = new Map<string, SessionListRow[]>();
-    const depthById = new Map<string, number>();
     for (const row of nest) {
       const path = leadPath(projects, row.item.projectPath);
-      const parent = row.item.parentSessionId;
-      const parentHere =
-        parent && nest.some((r) => r.item.sessionId === parent && leadPath(projects, r.item.projectPath) === path);
-      const depth = parentHere ? (depthById.get(parent!) ?? 0) + 1 : 0;
-      depthById.set(row.item.sessionId, depth);
-      const adjusted: SessionListRow = {
-        ...row,
-        depth,
-        guides: row.guides.slice(Math.max(0, row.depth - depth)),
-        opens: false,
-      };
-      byPath.set(path, [...(byPath.get(path) ?? []), adjusted]);
+      byPath.set(path, [...(byPath.get(path) ?? []), row]);
     }
-    for (const seg of byPath.values()) {
-      seg.forEach((row, i) => {
-        row.opens = seg.slice(i + 1).some((r, j) => r.depth > row.depth && seg.slice(i + 1, i + 1 + j).every((x) => x.depth > row.depth));
-      });
+    for (const rows of byPath.values()) {
+      // Rebuild this project's trees and walk them in preorder, so a parent
+      // and its children stay contiguous under their own heading.
+      const ids = new Set(rows.map((r) => r.item.sessionId));
+      const children = new Map<string, SessionListRow[]>();
+      for (const row of rows) {
+        const parent = row.item.parentSessionId;
+        const key = parent && ids.has(parent) ? parent : "";
+        children.set(key, [...(children.get(key) ?? []), row]);
+      }
+      const seg: SessionListRow[] = [];
+      const seenRows = new Set<string>();
+      const walk = (row: SessionListRow, depth: number, guides: boolean[], isLast: boolean) => {
+        if (seenRows.has(row.item.sessionId)) return;
+        seenRows.add(row.item.sessionId);
+        const kids = children.get(row.item.sessionId) ?? [];
+        seg.push({ ...row, depth, guides, opens: kids.length > 0 });
+        kids.forEach((kid, i) => walk(kid, depth + 1, [...guides, !isLast], i === kids.length - 1));
+      };
+      const roots = children.get("") ?? [];
+      roots.forEach((root, i) => walk(root, 0, [], i === roots.length - 1));
+      // A parent cycle roots nowhere; walk what is left as roots rather than lose it.
+      for (const row of rows) walk(row, 0, [], true);
       out.push(seg);
     }
   }

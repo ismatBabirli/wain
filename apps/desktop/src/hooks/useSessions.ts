@@ -1,6 +1,6 @@
 import { codexApprovalOptions, dispatchTaskPrompt, setCodexApproval, type ApprovalOptions } from "@/lib/codexApproval";
 import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, qualifyRecord, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
-import { groupProjects, inheritGroupPrefs, inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
+import { groupProjects, inheritGroupPrefs, inheritSpaces, keyOfPath, nextGroupRevision, projectKey } from "@/lib/projectGroups";
 import { botsOf, botSpaceNames, botSpacesOf, isBotPath, keepBots, refreshBots, refreshBotSpaces, useBots } from "@/lib/bots";
 import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers, wokenBySend } from "@/lib/servers";
 import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network";
@@ -813,10 +813,16 @@ const forEachGroupCheckout = async (path: string, command: string, args: Record<
 };
 
 const renameProjectGroup = (path: string, name: string | null) =>
-  forEachGroupCheckout(path, "rename_project", { name });
+  forEachGroupCheckout(path, "rename_project", {
+    name,
+    at: nextGroupRevision(projects, keyOfPath(projects, path)),
+  });
 
 const setProjectCollapsedGroup = (path: string, collapsed: boolean) =>
-  forEachGroupCheckout(path, "set_project_collapsed", { collapsed });
+  forEachGroupCheckout(path, "set_project_collapsed", {
+    collapsed,
+    at: nextGroupRevision(projects, keyOfPath(projects, path)),
+  });
 
 // Dragging a group header to `targetKey` (#453): the local order takes the
 // group as one block, then each server's own list takes the same places, one

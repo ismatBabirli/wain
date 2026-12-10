@@ -98,17 +98,29 @@ fun projectRuns(
         val out = mutableListOf<List<ListRow>>()
         for (nest in list) {
             val byKey = LinkedHashMap<String, MutableList<ListRow>>()
-            val depthById = mutableMapOf<SessionKey, Int>()
             for (row in nest) {
                 val k = group(Entry(row.key, row.item)).key
-                val parentHere = row.item.parentSessionId?.let { pid ->
-                    nest.firstOrNull { it.key.id == pid && group(Entry(it.key, it.item)).key == k }
-                }
-                val d = parentHere?.let { (depthById[it.key] ?: 0) + 1 } ?: 0
-                depthById[row.key] = d
-                byKey.getOrPut(k) { mutableListOf() } += if (d == row.depth) row else row.copy(depth = d)
+                byKey.getOrPut(k) { mutableListOf() } += row
             }
-            out += byKey.values
+            for (rows in byKey.values) {
+                val ids = rows.map { it.key }.toSet()
+                val children = mutableMapOf<SessionKey, MutableList<ListRow>>()
+                val roots = mutableListOf<ListRow>()
+                for (row in rows) {
+                    val pid = row.item.parentSessionId?.let { SessionKey(row.key.server, it) }
+                    if (pid != null && pid in ids) children.getOrPut(pid) { mutableListOf() } += row else roots += row
+                }
+                val seg = mutableListOf<ListRow>()
+                val seenRows = mutableSetOf<SessionKey>()
+                fun walk(row: ListRow, depth: Int) {
+                    if (!seenRows.add(row.key)) return
+                    seg += if (depth == row.depth) row else row.copy(depth = depth)
+                    for (c in children[row.key].orEmpty()) walk(c, depth + 1)
+                }
+                roots.forEach { walk(it, 0) }
+                for (row in rows) walk(row, 0)
+                out += seg
+            }
         }
         return out
     }
