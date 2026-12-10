@@ -40,6 +40,9 @@ export type MergeCardHost = {
   open: (taskId: string, alone: boolean) => void;
   /// Asks the task's agent to resolve the PR's conflicts and push.
   fixConflicts: (card: MergeCardPayload) => Promise<void>;
+  /// Whether the task put this card's PR away itself: posted cards draw
+  /// nothing for it (#451). Optional: a host that cannot say draws as before.
+  putAway?: (taskId: string, url: string) => boolean;
 };
 
 export const MergeCardHostContext = createContext<MergeCardHost | null>(null);
@@ -105,6 +108,8 @@ export default function MergeCard({ event }: { event: AgentEvent }) {
   const owner = chat.bot && cwd ? botAt(bots, cwd) : undefined;
   const warm = { onPointerEnter, onPointerLeave, onPointerDown };
   if (!payload) return null;
+  // Put away by its task since it was posted: the card leaves with the mark.
+  if (host?.putAway?.(payload.taskId, payload.url)) return null;
   const card = { ...payload, projectPath: repo };
   // Without `machine`, the task lives where the chat does, even where no list
   // has told us yet.

@@ -1077,12 +1077,16 @@ extension Store {
         let judged: [Stall] = (card?.rows ?? []).compactMap { r in
             // `tasks` already prefers a connected copy over a cached one of the same task.
             let key = tasks.first { $0.id == r.item.sessionId } ?? items.keys.first { $0.id == r.item.sessionId }
+            // A PR its task put away judges as no PR, as the server now does (#451).
+            let putAway = { (item: SessionItem) in r.pr.map { pr in (item.dismissedPrs ?? []).contains { $0.url == pr.url } } ?? false }
             if let key, let own = items[key] {
                 if own.modified != r.item.modified || own.busy || isAsking(key) { return nil }
-                return Stall(task: key, item: own, pr: r.pr, ready: r.kind == "ready", judged: r)
+                let gone = putAway(own)
+                return Stall(task: key, item: own, pr: gone ? nil : r.pr, ready: !gone && r.kind == "ready", judged: r)
             }
-            return Stall(task: SessionKey(server: server, id: r.item.sessionId), item: r.item, pr: r.pr,
-                         ready: r.kind == "ready", judged: r, held: false)
+            let gone = putAway(r.item)
+            return Stall(task: SessionKey(server: server, id: r.item.sessionId), item: r.item, pr: gone ? nil : r.pr,
+                         ready: !gone && r.kind == "ready", judged: r, held: false)
         }
         // The server's rows hold their order; the phone's own go after them.
         return judged + local

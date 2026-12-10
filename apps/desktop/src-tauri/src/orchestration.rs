@@ -2932,6 +2932,12 @@ pub async fn auto_merge_card(
     if task.row.archived || task.working().await? {
         return Ok(None);
     }
+    // The app filtered at scheduling; recheck here, since dismissal may have
+    // landed between its look and this post. Answering the chat stops the
+    // caller's retries without posting the card (#451).
+    if task.row.dismissed_prs.iter().any(|d| d.url == url) {
+        return Ok(Some(chat.session_id.clone()));
+    }
     manager().post_event(&chat.session_id, chat.harness, task.card(branch, number, url), &sink).await?;
     Ok(Some(chat.session_id.clone()))
 }
