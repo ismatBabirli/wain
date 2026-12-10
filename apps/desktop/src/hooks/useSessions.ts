@@ -4333,6 +4333,10 @@ useEffect(() => {
   const listenerPromise = listen<SessionIndexItem>("session_changed", (event) => {
     applyIndexItemRef.current(event.payload);
     followReadMarkRef.current(event.payload);
+    // A server-side stance change (the OpenCode fallback restore, #420)
+    // must reach the composer too, or the next send carries the old pick
+    // back out and undoes it.
+    followStancePickRef.current(event.payload);
   });
   const verifiedArchive = listen<{ sessionId: string }>("session_archive_verified", ({ server, payload }) => {
     void retireIfDone(server, payload.sessionId);

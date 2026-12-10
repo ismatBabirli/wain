@@ -632,15 +632,16 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
             paths.push(std::path::PathBuf::from(inherited));
         }
     }
-    // OpenCode merges direct files farthest-first, then `.opencode` files,
-    // then the custom config dir last; later sources win per action.
+    // OpenCode merges direct files farthest-first, then `.opencode` files
+    // nearest-first (the walk from the session upward, root applied last),
+    // then the custom config dir; later sources win per action.
     let ancestors: Vec<&std::path::Path> = std::path::Path::new(session_cwd).ancestors().collect();
     for anc in ancestors.iter().rev() {
         for name in ["opencode.json", "opencode.jsonc"] {
             paths.push(anc.join(name));
         }
     }
-    for anc in ancestors.iter().rev() {
+    for anc in ancestors.iter() {
         for name in ["opencode.json", "opencode.jsonc"] {
             paths.push(anc.join(".opencode").join(name));
         }

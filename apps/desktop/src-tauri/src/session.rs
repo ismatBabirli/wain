@@ -1789,7 +1789,10 @@ impl SessionManager {
                         fallback_clear = true;
                     } else {
                         let version = crate::binpath::opencode_version_tuple().await;
-                        let honoring = (2, 4, 0) <= version && version < (2, 5, 0);
+                        // v1 honors delivered config; on v2 only the 2.4.x
+                        // line is verified to. Unread (0,0,0) never restores.
+                        let honoring = version.0 == 1
+                            || ((2, 4, 0) <= version && version < (2, 5, 0));
                         if honoring {
                             permission_mode = requested;
                             fallback_clear = true;
