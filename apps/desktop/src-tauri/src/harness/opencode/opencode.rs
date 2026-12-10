@@ -616,14 +616,16 @@ fn env_permission_doc(raw: &str) -> Option<Value> {
 async fn user_denies(session_cwd: &str) -> UserDenies {
     let mut out = UserDenies::default();
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
-    let mut push_dir = |paths: &mut Vec<std::path::PathBuf>, dir: &std::path::Path| {
-        // v1 loads config.json from the global directory too.
-        paths.push(dir.join("config.json"));
+    let mut push_dir = |paths: &mut Vec<std::path::PathBuf>, dir: &std::path::Path, with_config_json: bool| {
+        // v1 loads config.json only from the default global directory.
+        if with_config_json {
+            paths.push(dir.join("config.json"));
+        }
         paths.push(dir.join("opencode.json"));
         paths.push(dir.join("opencode.jsonc"));
     };
     if let Some(dir) = default_config_dir() {
-        push_dir(&mut paths, &dir);
+        push_dir(&mut paths, &dir, true);
     }
     // The inherited OPENCODE_CONFIG file loads after the global file (v1's
     // order), so collect it after global and before the project chain.
@@ -656,10 +658,10 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
     }
     // The home-level `.opencode` directory loads after the project walk.
     if let Some(home) = std::env::home_dir() {
-        push_dir(&mut paths, &home.join(".opencode"));
+        push_dir(&mut paths, &home.join(".opencode"), false);
     }
     if let Some(dir) = custom_config_dir() {
-        push_dir(&mut paths, &dir);
+        push_dir(&mut paths, &dir, false);
     }
     for path in paths {
         let Ok(text) = tokio::fs::read_to_string(&path).await else {

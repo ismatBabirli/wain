@@ -517,6 +517,10 @@ export function useSessions() {
     // keeps one model/effort pair, so a level set on a model the reader then
     // switched away from would otherwise be gone on the way back.
     const unsentPicks = useRef(new Map<string, UnsentPick>());
+    // The pick object the latest send carried, per session: a stance event
+    // landing while it is still the current unsent entry is that send's own
+    // answer (apply it); a different entry is a newer choice (keep it).
+    const submittedPicks = useRef(new Map<string, UnsentPick>());
     const rememberPick = (pick: UnsentPick) => {
       if (!selectedSessionId) return;
       unsentPicks.current.set(selectedSessionId, { ...unsentPicks.current.get(selectedSessionId), ...pick });
@@ -1046,6 +1050,7 @@ const handleSendMsg = async (
   // The unsent pick this send carries. A later edit made while it is out
   // replaces the map entry, and must survive this send landing.
   const sentPick = sessionId ? unsentPicks.current.get(sessionId) : undefined;
+  if (sessionId && sentPick) submittedPicks.current.set(sessionId, sentPick);
   const heldCreated = sessionIndexItems.find((row) => row.sessionId === sessionId)?.created;
   // Kept until the send lands: one that fails before reaching the server —
   // a sandbox that will not resume — leaves the reader's pick standing.
@@ -4355,12 +4360,14 @@ useEffect(() => {
     // the row, where prevMode is undefined — but never over a pick the
     // reader made after the send that produced this event: a delayed
     // restore must not discard a newer explicit choice.
-    const unsentMode = unsentPicks.current.get(event.payload.sessionId)?.permissionMode;
+    const unsent = unsentPicks.current.get(event.payload.sessionId);
+    const isNewerUnsent =
+      unsent !== undefined && unsent !== submittedPicks.current.get(event.payload.sessionId);
     const changed =
       prevMode === undefined
         ? event.payload.sessionId === selectedSessionIdRef.current
         : event.payload.permissionMode !== prevMode;
-    if (changed && unsentMode === undefined) {
+    if (changed && !isNewerUnsent) {
       followStancePickRef.current(event.payload);
     }
   });
