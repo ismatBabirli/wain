@@ -2476,6 +2476,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             &session_id, Some(crate::bots::Act::Stopped), &sink.clone(), crate::interrupt_session(&session_id, sink),
         ).await;
         stop_task(session_id: String, task_id: String) => crate::stop_task(&session_id, &task_id).await;
+        sleep_session(session_id: String) => crate::sleep_session(&session_id, sink).await;
+        wake_session(session_id: String) => crate::wake_session(&session_id, sink).await;
         switch_agent(
             session_id: String, harness: Harness, model: ModelId, effort: Option<Effort>,
             permission_mode: ApprovalPolicy, fast: bool,
@@ -3171,6 +3173,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_island_is_handed_the_apps_links() {
+        // The host list is the process's, as the tests offering a host know:
+        // a call made while one is registered here waits on an answer nobody
+        // is left to give, with no timeout on this path.
+        let _one = HOSTING.lock().await;
         assert!(island_links(false).await.is_err());
         assert_eq!(island_links(true).await, Ok(json!([])), "no app connected is no links");
     }

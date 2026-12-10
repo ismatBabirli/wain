@@ -149,6 +149,11 @@ data class SessionItem(
     val pinned: Boolean? = null,
     /** Set aside by the reader: started, not wanted now. */
     val aside: Boolean? = null,
+    /**
+     * Put to sleep by the reader (#396): agent, terminals and the processes it started are stopped,
+     * the conversation kept. Absent from an older server, which reads as awake.
+     */
+    val sleeping: Boolean? = null,
     val parentSessionId: String? = null,
     val created: String? = null,
     val need: Need? = null,
@@ -178,6 +183,19 @@ data class IssueLink(val tracker: String = "", val id: String = "", val identifi
 /** A pull request put away from a session's view, the server's `DismissedPr`: matched by URL. */
 @Serializable
 data class DismissedPr(val url: String = "", val number: Int = 0, val title: String = "")
+
+/**
+ * What a sleep or a wake answered (#396). Every field defaulted: the item is the row's next
+ * reading either way, and a server answering less still replaced nothing rather than failing the row.
+ */
+@Serializable
+data class SleepOutcome(
+    val sessionId: String = "",
+    val sleeping: Boolean? = null,
+    /** One line per thing sleep stopped, for the reader to see. */
+    val stopped: List<String> = emptyList(),
+    val item: SessionItem? = null,
+)
 
 /** A bot, as `list_bots` answers it. Its chat is any session whose `cwd` is `path`. */
 @Serializable

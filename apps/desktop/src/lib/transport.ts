@@ -108,6 +108,7 @@ function qualifyAs(value: unknown, server: ServerId, note: boolean): unknown {
     if (typeof out[key] === "string") out[key] = qualify(out[key] as string, server);
   }
   if (out.snapshot) out.snapshot = qualifyAs(out.snapshot, server, note);
+  if (out.item && typeof out.item === "object") out.item = qualifyAs(out.item, server, note);
   if (note && typeof out.sessionId === "string") noteSession(out.sessionId, server);
   return out;
 }
@@ -136,6 +137,8 @@ const QUALIFIED = new Set([
   "scan_cleanup",
   "clean_cleanup",
   "set_session_flags",
+  "sleep_session",
+  "wake_session",
   "get_session_by_id",
   "fork_session",
   "send_msg",

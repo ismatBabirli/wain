@@ -1272,8 +1272,11 @@ async fn remove(term: &Arc<Term>) {
 }
 
 /// Settling or deleting a session ends its terminals and what they started.
-pub async fn end_session(session_id: &str) {
-    for term in of_session(session_id) {
+/// Answers how many it ended, for a caller reporting what it stopped (#396).
+pub async fn end_session(session_id: &str) -> usize {
+    let terms = of_session(session_id);
+    let ended = terms.len();
+    for term in terms {
         // Shared terminals already went through verified scope cleanup.
         #[cfg(unix)]
         if !lock(&term.inner).meta.private {
@@ -1285,6 +1288,7 @@ pub async fn end_session(session_id: &str) {
         let _ = end(&term.id).await;
     }
     lock(&LAST_USED).remove(session_id);
+    ended
 }
 
 /// Ctrl-C to the running command; a second Stop before it ends kills it and

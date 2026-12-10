@@ -41,7 +41,10 @@ export type NoticeKind =
   | "draft-saved"
   // A Wain Cloud org's spend or its 30-day clock (#255). Its subject is the
   // org's id, not a session.
-  | "cloud";
+  | "cloud"
+  // The reader put a session to sleep (#396) and the card says what sleep
+  // stopped. Raised by that click, not by anything happening off screen.
+  | "sleep";
 
 /// How long each kind stays on screen. Read by the card to time its own progress
 /// bar, which is also what dismisses it — see [NoticeStack](../components/NoticeStack.tsx).
@@ -70,6 +73,9 @@ export const NOTICE_TTL_MS: Record<NoticeKind, number> = {
   "draft-saved": 4_000,
   // Money the reader may have to act on, kept up as long as a failure.
   cloud: 15_000,
+  // News that will keep, like a finished turn. The detail names what sleep
+  // stopped, which is the part worth the seconds.
+  sleep: 15_000,
 };
 
 /// One in-app notice — something happened in a session the reader was not

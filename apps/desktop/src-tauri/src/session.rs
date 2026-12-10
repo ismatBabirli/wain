@@ -394,6 +394,32 @@ pub struct SendOutcome {
     pub issues: Vec<IssueRef>,
 }
 
+/// What a sleep or a wake did (#396): the entry as written, and one line per
+/// thing sleep stopped, for a client to show. `stopped` is empty on a wake,
+/// and on a sleep that found nothing running.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "events.ts")]
+#[serde(rename_all = "camelCase")]
+pub struct SleepOutcome {
+    pub session_id: String,
+    pub sleeping: bool,
+    #[serde(default)]
+    pub stopped: Vec<String>,
+    pub item: Option<SessionIndexItem>,
+}
+
+impl SleepOutcome {
+    /// This outcome for `item` as written, with `stopped` lines.
+    fn new(item: &SessionIndexItem, stopped: Vec<String>) -> Self {
+        Self {
+            session_id: item.session_id.clone(),
+            sleeping: item.sleeping,
+            stopped,
+            item: Some(item.clone()),
+        }
+    }
+}
+
 /// The model `harness` knows as `model`, from whichever table can name it. The
 /// two single-vendor harnesses have one written here; pi, fx, grok and Codex
 /// answer from what the machine last reported, so a model shipped after this
@@ -3125,6 +3151,158 @@ impl SessionManager {
             Some(s) => s.status.lock().await.turn_in_flight(),
             None => false,
         }
+    }
+
+    /// Puts a session to sleep (#396): interrupts its turn, stops its
+    /// background tasks, winds the agent child down, reaps the processes it
+    /// started through the same recorded scopes a settle uses, and ends its
+    /// terminals. Conversation, worktree and settings stay. The mark is
+    /// written only once the stopping is verified, so a failed cleanup reads
+    /// as awake rather than asleep with things still running.
+    pub async fn sleep(&self, session_id: &str, app: &Sink) -> Result<SleepOutcome> {
+        let _lifecycle = crate::session_processes::lock(session_id).await;
+        let item = get_session_index_item(session_id)
+            .await?
+            .with_context(|| format!("unknown session {session_id}"))?;
+        if item.archived {
+            bail!("This session is settled, so nothing of it is running. Unsettle it before putting it to sleep.");
+        }
+        if item.sleeping {
+            return Ok(SleepOutcome::new(&item, Vec::new()));
+        }
+
+        // What sleep is about to stop, read before anything is touched: the
+        // outcome names it, and nothing here is interrupted unannounced.
+        let (turn, tasks, queued, pending) = match self.existing(session_id).await {
+            Some(slot) => {
+                let guard = slot.lock().await;
+                match guard.as_ref() {
+                    Some(s) => {
+                        let tracker = s.status.lock().await;
+                        (
+                            tracker.turn_in_flight(),
+                            tracker.background_tasks(),
+                            s.queued.lock().await.len(),
+                            s.pending_permissions.try_lock().map_or(0, |p| p.len()),
+                        )
+                    }
+                    None => (false, Vec::new(), 0, 0),
+                }
+            }
+            None => (false, Vec::new(), 0, 0),
+        };
+
+        let mut stopped: Vec<String> = Vec::new();
+        if turn {
+            stopped.push("Interrupted the running turn".into());
+            if let Err(e) = self.interrupt(session_id, app).await {
+                eprintln!("[sleep] could not interrupt {session_id}: {e:#}");
+            }
+        }
+        if !tasks.is_empty() {
+            stopped.push(format!("Stopped {} background task{}", tasks.len(), if tasks.len() == 1 { "" } else { "s" }));
+            for (task_id, _) in &tasks {
+                if let Err(e) = self.stop_task(session_id, task_id).await {
+                    eprintln!("[sleep] could not stop task {task_id} of {session_id}: {e:#}");
+                }
+            }
+        }
+        if pending > 0 {
+            stopped.push(format!("Dropped {pending} unanswered question{}", if pending == 1 { "" } else { "s" }));
+        }
+        if queued > 0 {
+            stopped.push(format!("Dropped {queued} queued prompt{}", if queued == 1 { "" } else { "s" }));
+            forget_queue(session_id);
+        }
+        // pi answers off its desk, which the slot below may not hold yet (its
+        // first send, blocked as this one was) — stop it there too, as
+        // `interrupt` does, or its child outlives the sleep.
+        let desk_stopped = match crate::harness::pi::desk::find(session_id) {
+            Some(desk) => {
+                if let Err(e) = desk.stop(app).await {
+                    eprintln!("[sleep] could not stop {session_id} at its pi desk: {e:#}");
+                }
+                true
+            }
+            None => false,
+        };
+
+        // Mark the recorded scopes before the child goes, as a settle does:
+        // after it exits its jobs are reparented and unfindable.
+        #[cfg(unix)]
+        if let Err(e) = crate::session_processes::mark_pending(session_id).await {
+            eprintln!("[sleep] could not persist process cleanup for {session_id}: {e:#}");
+        }
+        let running = self.take(session_id).await;
+        let agent_stopped = running.is_some();
+        #[cfg(unix)]
+        {
+            let agent = running.as_ref().and_then(|s| s.child.id());
+            let (killed, cleaned) = tokio::join!(
+                async {
+                    match running {
+                        Some(session) => session.stop_for_settle().await,
+                        None => Ok(()),
+                    }
+                },
+                crate::session_processes::clean_pending(session_id, agent),
+            );
+            killed?;
+            match cleaned {
+                Ok(true) => {}
+                Ok(false) => bail!("The processes this session started could not all be confirmed stopped, so it is not marked asleep. Sleep it again to retry."),
+                Err(e) if e.is::<crate::session_processes::ScopedSignalsUnavailable>() => return Err(e),
+                Err(e) => return Err(e).context("Could not verify the processes this session started stopped. It is not marked asleep."),
+            }
+        }
+        #[cfg(not(unix))]
+        if let Some(session) = running {
+            session.kill_tree().await?;
+        }
+
+        #[allow(unused_mut)]
+        let mut terminals = 0;
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        {
+            terminals = crate::terminal::end_session(session_id).await;
+        }
+        crate::share::close_session(session_id);
+
+        if agent_stopped || desk_stopped {
+            stopped.push("Stopped the agent and what it started".into());
+        }
+        if terminals > 0 {
+            stopped.push(format!(
+                "Ended {terminals} terminal{} — fresh shells open on wake",
+                if terminals == 1 { "" } else { "s" }
+            ));
+        }
+
+        let item = crate::store::set_sleeping(session_id, true)
+            .await?
+            .with_context(|| format!("unknown session {session_id}"))?;
+        crate::orchestration::announce_change(std::slice::from_ref(&session_id.to_string()), app).await;
+        Ok(SleepOutcome::new(&item, stopped))
+    }
+
+    /// Wakes a sleeping session (#396) by clearing the mark only. The next
+    /// send spawns through the ordinary resume path, as an unsettled session
+    /// does; spawning here would hold the runtime again before the reader
+    /// has said anything. Terminals and dev servers do not come back: wake
+    /// resumes the conversation and worktree, nothing it chose to stop.
+    pub async fn wake(&self, session_id: &str, app: &Sink) -> Result<SleepOutcome> {
+        let _lifecycle = crate::session_processes::lock(session_id).await;
+        let item = get_session_index_item(session_id)
+            .await?
+            .with_context(|| format!("unknown session {session_id}"))?;
+        if !item.sleeping {
+            return Ok(SleepOutcome::new(&item, Vec::new()));
+        }
+        let item = crate::store::set_sleeping(session_id, false)
+            .await?
+            .with_context(|| format!("unknown session {session_id}"))?;
+        crate::orchestration::announce_change(std::slice::from_ref(&session_id.to_string()), app).await;
+        Ok(SleepOutcome::new(&item, Vec::new()))
     }
 
     /// Stops what a session has running and nothing else: the child with

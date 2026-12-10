@@ -152,6 +152,8 @@ class Store(private val context: Context) {
         set(value) {
             if (value == null || online || !connectionFailure(value)) shownError = value
         }
+    /** What a sleep stopped (#396), shown once and cleared: an interrupted turn must not vanish without a word. */
+    var sleepNote by mutableStateOf<String?>(null)
     /** False while the phone reaches no internet, captive portal included, which every server shares. */
     var online by mutableStateOf(true)
         private set

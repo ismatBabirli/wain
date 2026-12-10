@@ -433,6 +433,8 @@ function App() {
     restoreDraftControls,
     markSessionUnread,
     setSessionFlags,
+    sleepSession,
+    wakeSession,
     forkSession,
     unlinkIssue,
     dismissPr,
@@ -4793,6 +4795,8 @@ function App() {
           onFork={forkSession}
           onDelete={deleteTask}
           onMarkUnread={markSessionUnread}
+          onSleepSession={(sessionId) => void sleepSession(sessionId)}
+          onWakeSession={(sessionId) => void wakeSession(sessionId)}
           archivedShown={archivedShown}
           archivedRequested={archivedRequested}
           onToggleArchived={() => {
@@ -5454,6 +5458,8 @@ function App() {
             selectedSessionId &&
             void handleSetSessionFlags(selectedSessionId, { archived: false })
           }
+          sleeping={selectedSession?.sleeping ?? false}
+          onWake={() => selectedSessionId && void wakeSession(selectedSessionId)}
           onRemoveWorktree={
             selectedSessionId && selectedSession?.worktreeName
               ? () =>

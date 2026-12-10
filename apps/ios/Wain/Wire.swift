@@ -258,6 +258,10 @@ struct SessionItem: Codable, Hashable {
     let pinned: Bool?
     /// Set aside by the reader: started, not wanted now.
     let aside: Bool?
+    /// Put to sleep by the reader (#396): agent, terminals and the processes
+    /// it started are stopped, the conversation kept. Absent from an older
+    /// server, which reads as awake.
+    let sleeping: Bool?
     let parentSessionId: String?
     let created: String?
     /// A bot task's one line to the reader, written by its bot (`wain session need`).
@@ -280,6 +284,17 @@ struct SessionItem: Codable, Hashable {
 
     var busy: Bool { status == "in_progress" }
     var project: String { (projectPath as NSString).lastPathComponent }
+}
+
+/// What a sleep or a wake answered (#396). Every field optional: the item is
+/// the row's next reading either way, and a server answering less still
+/// replaced nothing rather than failing the row.
+struct SleepOutcome: Codable {
+    let sessionId: String?
+    let sleeping: Bool?
+    /// One line per thing sleep stopped, for the reader to see.
+    let stopped: [String]?
+    let item: SessionItem?
 }
 
 /// A restart's cut on an index entry; only that there was one is read.

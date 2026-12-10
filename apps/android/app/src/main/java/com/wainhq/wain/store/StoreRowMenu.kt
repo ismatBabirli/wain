@@ -3,6 +3,7 @@ package com.wainhq.wain.store
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.SessionItem
+import com.wainhq.wain.wire.SleepOutcome
 import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.jsonOf
 import kotlinx.serialization.json.JsonObject
@@ -16,6 +17,31 @@ suspend fun Store.setFlags(key: SessionKey, flags: Map<String, Boolean>) {
     try {
         val args = JsonObject(flags.mapValues { JsonPrimitive(it.value) } + ("sessionId" to JsonPrimitive(key.id)))
         decodeOrNull<SessionItem>(call(key.server, "set_session_flags", args))?.let { setItem(key, merged(key, it)) }
+    } catch (e: Exception) {
+        lastError = e.message
+    }
+}
+
+/**
+ * Puts a session to sleep (#396): stop its turn, tasks, agent, terminals and what they started,
+ * keeping the conversation. The answer's item replaces the row, and `stopped` is shown — nothing
+ * sleep interrupts goes unannounced.
+ */
+suspend fun Store.sleep(key: SessionKey) {
+    try {
+        val outcome = decodeOrNull<SleepOutcome>(call(key.server, "sleep_session", jsonOf("sessionId" to key.id)))
+        outcome?.item?.let { setItem(key, merged(key, it)) }
+        outcome?.stopped?.takeIf { it.isNotEmpty() }?.let { sleepNote = it.joinToString(". ") + "." }
+    } catch (e: Exception) {
+        lastError = e.message
+    }
+}
+
+/** Wakes a sleeping session (#396). The next send resumes it. */
+suspend fun Store.wake(key: SessionKey) {
+    try {
+        decodeOrNull<SleepOutcome>(call(key.server, "wake_session", jsonOf("sessionId" to key.id)))
+            ?.item?.let { setItem(key, merged(key, it)) }
     } catch (e: Exception) {
         lastError = e.message
     }

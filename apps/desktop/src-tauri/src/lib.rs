@@ -1434,6 +1434,27 @@ async fn interrupt_session(
     Ok(manager().interrupt(session_id, &sink).await?)
 }
 
+/// Puts a session to sleep (#396): stops its turn, tasks, agent, terminals
+/// and what they started, keeping conversation and worktree. Answers what
+/// was stopped, so nothing is interrupted unannounced.
+#[cfg_attr(feature = "desktop", tauri::command)]
+async fn sleep_session(
+    session_id: &str,
+    sink: Sink,
+) -> Result<session::SleepOutcome, Fail> {
+    Ok(manager().sleep(session_id, &sink).await?)
+}
+
+/// Wakes a sleeping session (#396). Clears the mark; the next send resumes
+/// the same conversation through the ordinary path.
+#[cfg_attr(feature = "desktop", tauri::command)]
+async fn wake_session(
+    session_id: &str,
+    sink: Sink,
+) -> Result<session::SleepOutcome, Fail> {
+    Ok(manager().wake(session_id, &sink).await?)
+}
+
 /// Stops one background task without touching the rest of the session.
 ///
 /// Not reachable through `interrupt_session`, which ends the turn and leaves

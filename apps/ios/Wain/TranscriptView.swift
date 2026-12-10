@@ -174,7 +174,12 @@ struct TranscriptView: View {
         .environment(\.callSession, key)
         // A card arriving is the agent stopping to ask: felt, once per card.
         .onChange(of: asks.count + taskAsks.count) { old, new in if new > old { Haptic.warning() } }
-        .safeAreaInset(edge: .bottom, spacing: 0) { if !readOnly { ReplyDock(key: key) } }
+        // Asleep (#396): no composer — reading must not wake it. The wake bar stands where the dock would.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !readOnly {
+                if store.items[key]?.sleeping == true { AsleepBar(key: key) } else { ReplyDock(key: key) }
+            }
+        }
         // Read with the dock inside, so the dock's pickers learn where the bar ends.
         .assistBand()
         .overlay(alignment: .top) {

@@ -1,6 +1,7 @@
 package com.wainhq.wain.ui
 
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.DarkMode
 import com.wainhq.wain.store.offline
 import com.wainhq.wain.store.cloudMachine
 import com.wainhq.wain.store.chatSetting
@@ -48,8 +49,10 @@ import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.RadioButtonChecked
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.WifiOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -110,6 +113,16 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
     val openSettings = nav.openSettings
     val addServer = nav.addServer
     val store = LocalStore.current
+    // What a sleep stopped (#396), said once where the reader slept it.
+    store.sleepNote?.let { note ->
+        AlertDialog(
+            onDismissRequest = { store.sleepNote = null },
+            containerColor = Wain.card,
+            title = { Text("Session asleep", style = Wain.Font.headline) },
+            text = { Text(note, style = Wain.Font.subhead.copy(color = Wain.secondary)) },
+            confirmButton = { TextButton({ store.sleepNote = null }) { Text("OK", color = Wain.secondary) } },
+        )
+    }
     val scope = rememberCoroutineScope()
     var settled by rememberSaveable { mutableStateOf(false) }
     var drafts by rememberSaveable { mutableStateOf(false) }
@@ -313,6 +326,7 @@ private fun SessionRow(rows: List<ListRow>, i: Int, muted: Boolean, longPress: (
         "Running".takeIf { running },
         "Finished".takeIf { finished },
         "unread replies".takeIf { unread },
+        "Asleep".takeIf { item.sleeping == true },
     ).joinToString(", ")
     val status = if (state.isEmpty()) Modifier else Modifier.semantics { stateDescription = state }
     val title: @Composable (Modifier) -> Unit = { modifier ->
@@ -323,6 +337,9 @@ private fun SessionRow(rows: List<ListRow>, i: Int, muted: Boolean, longPress: (
             )
             if (store.cloudMachine(row.key.server) != null) {
                 Icon(Icons.Outlined.Cloud, "Cloud", Modifier.padding(start = 5.dp).size(14.dp), tint = Wain.tertiary)
+            }
+            if (item.sleeping == true) {
+                Icon(Icons.Outlined.DarkMode, "Asleep", Modifier.padding(start = 5.dp).size(13.dp), tint = Wain.tertiary)
             }
         }
     }

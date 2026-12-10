@@ -71,7 +71,7 @@ import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KE
 import { FIRST_MOUNT } from "@/lib/turnWindow";
 import { forget, stopWaiting, upload, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
-import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, DismissedPr, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, PullRequest, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent, WorkStatus } from "../types/events";
+import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, DismissedPr, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, PullRequest, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent, SleepOutcome, WorkStatus } from "../types/events";
 
 const DEFAULT_EFFORT: Effort = "high";
 
@@ -1140,6 +1140,7 @@ const handleSendMsg = async (
     pinned: false,
     hidden: false,
     aside: false,
+    sleeping: false,
     continueOff: false,
   });
   if (pick) {
@@ -1421,6 +1422,7 @@ const handleSendMsg = async (
                 permissionMode: i.permissionMode === modeBeforeSend ? stance : i.permissionMode,
                 fast,
                 aside: false,
+                sleeping: false,
                 modified: new Date().toISOString(),
               }
             : i,
@@ -1972,6 +1974,7 @@ const applyIndexItem = (updated: SessionIndexItem) => {
             archived: updated.archived,
             pinned: updated.pinned,
             hidden: updated.hidden,
+            sleeping: updated.sleeping,
             cwd: updated.cwd,
             worktreeName: updated.worktreeName,
             worktreeRemoved: updated.worktreeRemoved,
@@ -2184,6 +2187,42 @@ const setSessionFlags = async (
     }
     fail(e);
     return "failed";
+  }
+};
+
+/// Puts a session to sleep (#396). The server answers what sleep stopped —
+/// an interrupted turn, ended terminals — and that is shown on the session's
+/// own notice, so nothing sleep interrupts goes unreported. The item it
+/// answers with lands like any other write's.
+const sleepSession = async (sessionId: string): Promise<boolean> => {
+  const fail = failUnlessLeft();
+  try {
+    const outcome = await invoke<SleepOutcome>("sleep_session", { sessionId });
+    if (outcome.item) applyIndexItem(outcome.item);
+    pushNotice({
+      sessionId,
+      kind: "sleep",
+      label: "Session asleep",
+      detail: outcome.stopped.length ? outcome.stopped.join(". ") + "." : undefined,
+    });
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
+  }
+};
+
+/// Wakes a sleeping session (#396). Clears the mark; the next send resumes
+/// the same conversation.
+const wakeSession = async (sessionId: string): Promise<boolean> => {
+  const fail = failUnlessLeft();
+  try {
+    const outcome = await invoke<SleepOutcome>("wake_session", { sessionId });
+    if (outcome.item) applyIndexItem(outcome.item);
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
   }
 };
 
@@ -2998,7 +3037,7 @@ useEffect(() => {
               setSessionIndexItems((prev) =>
                 prev.map((i) =>
                   i.sessionId === agentEvent.sessionId
-                    ? { ...i, aside: false, continueAt: undefined, continueOff: false, cut: undefined, modified }
+                    ? { ...i, aside: false, sleeping: false, continueAt: undefined, continueOff: false, cut: undefined, modified }
                     : i,
                 ),
               );
@@ -4652,6 +4691,6 @@ const turnStatsView = turnLive
     ? { settled: settledStats }
     : null;
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, sleepSession, wakeSession, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

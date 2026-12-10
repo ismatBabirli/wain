@@ -102,6 +102,9 @@ final class Store {
     /// either because the Island, which shares this store, has no card for them.
     private(set) var secretAsks: [SessionKey: [AgentEvent]] = [:]
     var lastError: String? { didSet { dropOffline() } }
+    /// What a sleep stopped (#396), shown once and cleared: an interrupted
+    /// turn must not vanish without a word.
+    var sleepNote: String?
     /// False while the device reaches no network, which every server shares.
     private(set) var online = true { didSet { dropOffline() } }
     /// A server that connected and then failed to read its sessions, by server.
@@ -1245,6 +1248,28 @@ final class Store {
             let item = try await call(key.server, "set_session_flags", flags.merging(["sessionId": .string(key.id)]) { $1 },
                                       as: SessionItem?.self)
             if let item { items[key] = merged(key, item) }
+        } catch { lastError = error.localizedDescription }
+    }
+
+    /// Puts a session to sleep (#396): stop its turn, tasks, agent, terminals
+    /// and what they started, keeping the conversation. The answer's item
+    /// replaces the row, and `stopped` is shown — nothing sleep interrupts
+    /// goes unannounced.
+    func sleep(_ key: SessionKey) async {
+        do {
+            let outcome = try await call(key.server, "sleep_session", ["sessionId": .string(key.id)], as: SleepOutcome.self)
+            if let item = outcome.item { items[key] = merged(key, item) }
+            if let stopped = outcome.stopped, !stopped.isEmpty {
+                sleepNote = stopped.joined(separator: ". ") + "."
+            }
+        } catch { lastError = error.localizedDescription }
+    }
+
+    /// Wakes a sleeping session (#396). The next send resumes it.
+    func wake(_ key: SessionKey) async {
+        do {
+            let outcome = try await call(key.server, "wake_session", ["sessionId": .string(key.id)], as: SleepOutcome.self)
+            if let item = outcome.item { items[key] = merged(key, item) }
         } catch { lastError = error.localizedDescription }
     }
 
