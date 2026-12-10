@@ -287,6 +287,7 @@ struct BotStartView: View {
 /// A bot's chat: the conversation, a line where it started or messaged a task,
 /// merge cards, lessons, and a time label wherever 15 minutes passed between rows.
 struct BotChatRows: View {
+    @Environment(Store.self) private var store
     /// Any of the chat's sessions: its rows reach only for the server.
     let key: SessionKey
     /// The whole chat's items, its sessions oldest first (`chatItems`).
@@ -296,15 +297,39 @@ struct BotChatRows: View {
 
     var body: some View {
         let rows = botRows(items)
+        let hidden = hiddenCards(items)
         ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
             if row.id == newFrom { NewDivider() }
             if let label = timeLabel(rows, i) {
                 Text(label).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
                     .frame(maxWidth: .infinity).padding(.top, Theme.Space.s)
             }
-            BotRowView(key: key, row: row, late: late(items, row))
+            BotRowView(key: key, row: row, late: late(items, row), hiddenCard: hidden.contains(row.id))
                 .heldRow(row.id)
         }
+    }
+
+    /// Cards a newer visible card for the same PR stands over: one visible
+    /// merge card per PR, as the desktop draws (#451).
+    private func hiddenCards(_ items: [BotItem]) -> Set<String> {
+        var latest: [String: String] = [:]
+        for item in items {
+            guard case .card(let id, let card, _) = item else { continue }
+            let gone = cardTaskKey(card).flatMap { store.items[$0]?.dismissedPrs }?.contains { $0.url == card.url } ?? false
+            if !gone { latest[card.url] = id }
+        }
+        var hidden: Set<String> = []
+        for item in items {
+            guard case .card(let id, let card, _) = item else { continue }
+            if latest[card.url] != id { hidden.insert(id) }
+        }
+        return hidden
+    }
+
+    private func cardTaskKey(_ card: MergeCard) -> SessionKey? {
+        guard let machine = card.machine else { return SessionKey(server: key.server, id: card.taskId) }
+        return store.servers.first { $0.via?.parent == key.server && ($0.via?.machine == machine || $0.name == machine) }
+            .map { SessionKey(server: $0.id, id: card.taskId) }
     }
 
     /// Before the first row, and before any row 15 minutes or more after the one above.
@@ -384,6 +409,8 @@ private struct BotRowView: View {
     let key: SessionKey
     let row: BotRow
     let late: Bool
+    /// A newer visible card for this PR stands in the chat (#451).
+    let hiddenCard: Bool
     @State private var expanded = false
 
     var body: some View {
@@ -403,10 +430,12 @@ private struct BotRowView: View {
             case .notice(_, let text, _):
                 FailureRow(text: text)
             case .card(_, let card, _):
-                VStack(alignment: .leading, spacing: 6) {
-                    MergeCardView(server: key.server, card: card, compact: late)
-                    let pr = store.marks[ProjectKey(server: key.server, path: card.prPath)]?.values.first { $0.number == card.number }
-                    if pr?.state == "OPEN", let bot = store.bot(key) { AutoMergeHint(server: key.server, bot: bot) }
+                if !hiddenCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        MergeCardView(server: key.server, card: card, compact: late)
+                        let pr = store.marks[ProjectKey(server: key.server, path: card.prPath)]?.values.first { $0.number == card.number }
+                        if pr?.state == "OPEN", let bot = store.bot(key) { AutoMergeHint(server: key.server, bot: bot) }
+                    }
                 }
             case .issues(let id, let card, let sessionId, let started, _):
                 IssueCardView(session: SessionKey(server: key.server, id: sessionId), cardId: id, card: card, started: started)
@@ -747,13 +776,17 @@ struct MergeCardView: View {
         let pr = byBranch?.values.first { $0.number == card.number }
         let read = store.marksRead(server, card.prPath)
         let task = taskKey
+        // Put away by its task since it was posted: the card leaves with the mark (#451).
+        let putAway = task.flatMap { store.items[$0]?.dismissedPrs }?.contains { $0.url == card.url } ?? false
         let title = task.flatMap { store.items[$0]?.title }.flatMap { $0.isEmpty ? nil : $0 } ?? card.title
         let verdict = pr.map(verdictOf)
         // Said, never enforced: merging over it is the reader's call.
         let tasks = pr?.state == "MERGED" ? [] : task.flatMap { store.tasks[$0] } ?? []
         let work = runningLabel(tasks)
         Group {
-            if compact || pr?.state == "MERGED" || (read && pr == nil) {
+            if putAway {
+                EmptyView()
+            } else if compact || pr?.state == "MERGED" || (read && pr == nil) {
                 HStack(spacing: 6) {
                     if let pr { PrGlyph(mark: pr, size: 14) }
                     Link(pr?.state == "MERGED" ? "Merged #\(String(card.number))" : "#\(String(card.number))", destination: URL(string: card.url)!)
@@ -816,7 +849,15 @@ struct MergeCardView: View {
                 .overlay(RoundedRectangle(cornerRadius: Theme.Radius.group, style: .continuous).strokeBorder(Theme.hairline))
             }
         }
-        .task { await store.ensureMarks(server, card.prPath) }
+        // Keyed on the task's server connecting: a card mounted before that
+        // server was reachable skips it in `loadSettled`, and must ask again
+        // once it lands, or a settled task's dismissal never fills in (#451).
+        .task(id: "\(task?.server ?? server):\(store.serverState[task?.server ?? server] == .connected):\(task.flatMap { store.items[$0] } != nil)") {
+            await store.ensureMarks(server, card.prPath)
+            // A settled task is not loaded on a fresh launch, so its dismissal
+            // cannot be read until it is; loading settled rows fills it (#451).
+            if let task, store.items[task] == nil { await store.loadSettled(task.server) }
+        }
     }
 
     /// The task where the phone can reach it: the chat's server, or for a task on
@@ -1077,12 +1118,16 @@ extension Store {
         let judged: [Stall] = (card?.rows ?? []).compactMap { r in
             // `tasks` already prefers a connected copy over a cached one of the same task.
             let key = tasks.first { $0.id == r.item.sessionId } ?? items.keys.first { $0.id == r.item.sessionId }
+            // A PR its task put away judges as no PR, as the server now does (#451).
+            let putAway = { (item: SessionItem) in r.pr.map { pr in (item.dismissedPrs ?? []).contains { $0.url == pr.url } } ?? false }
             if let key, let own = items[key] {
                 if own.modified != r.item.modified || own.busy || isAsking(key) { return nil }
-                return Stall(task: key, item: own, pr: r.pr, ready: r.kind == "ready", judged: r)
+                let gone = putAway(own)
+                return Stall(task: key, item: own, pr: gone ? nil : r.pr, ready: !gone && r.kind == "ready", judged: r)
             }
-            return Stall(task: SessionKey(server: server, id: r.item.sessionId), item: r.item, pr: r.pr,
-                         ready: r.kind == "ready", judged: r, held: false)
+            let gone = putAway(r.item)
+            return Stall(task: SessionKey(server: server, id: r.item.sessionId), item: r.item, pr: gone ? nil : r.pr,
+                         ready: !gone && r.kind == "ready", judged: r, held: false)
         }
         // The server's rows hold their order; the phone's own go after them.
         return judged + local

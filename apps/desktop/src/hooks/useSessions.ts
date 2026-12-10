@@ -1,6 +1,6 @@
 import { codexApprovalOptions, dispatchTaskPrompt, setCodexApproval, type ApprovalOptions } from "@/lib/codexApproval";
 import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, qualifyRecord, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
-import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
+import { groupProjects, inheritGroupPrefs, inheritSpaces, keyOfPath, nextGroupRevision, projectKey } from "@/lib/projectGroups";
 import { botsOf, botSpaceNames, botSpacesOf, isBotPath, keepBots, refreshBots, refreshBotSpaces, useBots } from "@/lib/bots";
 import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers, wokenBySend } from "@/lib/servers";
 import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network";
@@ -252,6 +252,7 @@ export type PaneState = {
   compacting: boolean;
   apiRetry: ApiRetryState | null;
   queuedMessages: QueuedPrompt[];
+  dismissedById: ReadonlyMap<string, readonly string[]>;
 };
 
 /// The project picked most recently, which is what launch reopens. The list is
@@ -336,6 +337,23 @@ export function useSessions() {
     const [sessions, setSessions] = useState<SessionSnapshot[]>([]);
     const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
     const [sessionIndexItems, setSessionIndexItems] = useState<SessionIndexItem[]>([]);
+    // Dismissed PR URLs by session, accumulated across both sidebar sides and
+    // every index write: the loaded list holds one side at a time, so a
+    // settled task's dismissal otherwise has nowhere to be read from (#451).
+    const [dismissedById, setDismissedById] = useState<ReadonlyMap<string, readonly string[]>>(new Map());
+    // Written synchronously by `noteDismissed`, never assigned from render:
+    // a fetch resolving ahead of the render queued by an event must still
+    // see that event's entry, or it folds its older answer back in (#451).
+    const dismissedByIdRef = useRef(dismissedById);
+    // Bumped on every server's `live_state`: a fallback fetch that missed
+    // because its host was down must be asked again once a host connects,
+    // even when the reconnect changed no map entry (#451).
+    const [connectEpoch, setConnectEpoch] = useState(0);
+    // The newest index row per session, written synchronously by every
+    // application below: a list reply landing before the render that carries
+    // a queued write still finds the fresh row here, where the rendered
+    // list ref does not yet (#451).
+    const latestIndexRef = useRef(new Map<string, SessionIndexItem>());
     // Which side of the archived split the sidebar is showing. Not persisted:
     // archived is the exception view, so every launch starts on the active list.
     const [showArchived, setShowArchived] = useState(false);
@@ -399,7 +417,7 @@ export function useSessions() {
     const [fastState, setFastState] = useState(() => prefs.fast);
     const [projects, setProjects] = useState<Project[]>([]);
     const [projectOrder, setProjectOrder] = useLocalStorage<string[]>(PROJECT_ORDER_KEY, []);
-    const orderedProjects = useMemo(() => inheritSpaces(orderProjects(projects, projectOrder)), [projects, projectOrder]);
+    const orderedProjects = useMemo(() => inheritGroupPrefs(inheritSpaces(orderProjects(projects, projectOrder))), [projects, projectOrder]);
     const [projectPath, setProjectPath] = useState<string | null>(null);
     // Derived from the selected project, not a preference — refetched on switch
     // and never persisted.
@@ -773,6 +791,73 @@ const moveProject = async (path: string, delta: number) => {
     setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
   } catch (e) {
     setError(String(e));
+  }
+};
+
+// A group's label and collapsed state are filed per checkout (#453), so a
+// write goes to every checkout the reader can reach — the moved path itself
+// first, then its siblings, one answer at a time like `setProjectSpace`. A
+// dropped machine keeps its old value and inherits the first sibling's.
+const forEachGroupCheckout = async (path: string, command: string, args: Record<string, unknown>) => {
+  const key = keyOfPath(projects, path);
+  const targets = projects.filter(
+    (p) => p.path === path || (projectKey(p) === key && serverConnected(serverOfPath(p.path))),
+  );
+  for (const target of targets) {
+    try {
+      const list = await invoke<Project[]>(command, { path: target.path, ...args });
+      setProjects((prev) => mergeFrom(prev, serverOfPath(target.path), list, pathOfProject));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+};
+
+const renameProjectGroup = (path: string, name: string | null) =>
+  forEachGroupCheckout(path, "rename_project", {
+    name,
+    at: nextGroupRevision(projects, keyOfPath(projects, path)),
+  });
+
+const setProjectCollapsedGroup = (path: string, collapsed: boolean) =>
+  forEachGroupCheckout(path, "set_project_collapsed", {
+    collapsed,
+    at: nextGroupRevision(projects, keyOfPath(projects, path)),
+  });
+
+// Dragging a group header to `targetKey` (#453): the local order takes the
+// group as one block, then each server's own list takes the same places, one
+// checkout at a time — measured against that server's share, which another
+// client may have arranged differently.
+const moveProjectGroup = async (key: string, targetKey: string, after: boolean) => {
+  const groups = groupProjects(orderedProjects);
+  const keys = groups.map((g) => g.key);
+  const from = keys.indexOf(key);
+  let to = keys.indexOf(targetKey);
+  if (from < 0 || to < 0) return;
+  if (after) to += 1;
+  if (to > from) to -= 1;
+  if (to === from) return;
+  const byKey = new Map(groups.map((g) => [g.key, g]));
+  const nextKeys = [...keys];
+  nextKeys.splice(to, 0, ...nextKeys.splice(from, 1));
+  const paths = nextKeys.flatMap((k) => byKey.get(k)!.checkouts.map((p) => p.path));
+  setProjectOrder(paths);
+  for (const server of new Set(paths.map(serverOfPath))) {
+    const target = paths.filter((p) => serverOfPath(p) === server);
+    let share = projects.filter((p) => serverOfPath(p.path) === server).map((p) => p.path);
+    for (let i = 0; i < target.length; i++) {
+      const path = target[i];
+      const cur = share.indexOf(path);
+      if (cur < 0 || cur === i) continue;
+      try {
+        const list = await invoke<Project[]>("move_project", { path, delta: i - cur });
+        setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
+        share.splice(i, 0, ...share.splice(cur, 1));
+      } catch (e) {
+        setError(String(e));
+      }
+    }
   }
 };
 
@@ -1928,9 +2013,37 @@ const attachSession = async (sessionId: string, bot: Bot) => {
 };
 
 /// Puts a session's index entry, as the store now holds it, into both copies.
+/// Records one session's dismissed PRs in the cross-side map, skipping the
+/// write when nothing changed so index events do not churn every reader.
+const noteDismissed = (sessionId: string, urls: readonly string[]) => {
+  const cur = dismissedByIdRef.current.get(sessionId);
+  if (cur && cur.length === urls.length && cur.every((u, i) => u === urls[i])) return;
+  const next = new Map(dismissedByIdRef.current);
+  next.set(sessionId, urls);
+  dismissedByIdRef.current = next;
+  setDismissedById(next);
+};
+
+/// The row as last applied, for spots that restore a kept list read taken
+/// before a later write: the kept copy is the stale one, this is not.
+const freshest = (i: SessionIndexItem): SessionIndexItem => latestIndexRef.current.get(i.sessionId) ?? i;
+
+/// A list read lands whole, on either side: fold it in so the map holds the
+/// side not loaded too, until its own writes take over.
+useEffect(() => {
+  for (const i of sessionIndexItems) {
+    latestIndexRef.current.set(i.sessionId, i);
+    noteDismissed(i.sessionId, (i.dismissedPrs ?? []).map((d) => d.url));
+  }
+}, [sessionIndexItems]);
+
 /// Shared by the sidebar's own writes and by `session_changed`, which carries
 /// the ones `wain session settle` and friends make.
 const applyIndexItem = (updated: SessionIndexItem) => {
+  latestIndexRef.current.set(updated.sessionId, updated);
+  // Every write counts here, including one for the side not loaded: that is
+  // the only place a settled task's dismissal from another client lands.
+  noteDismissed(updated.sessionId, (updated.dismissedPrs ?? []).map((d) => d.url));
   const { sessionId } = updated;
   // Recorded synchronously, before any render: the sleep/wake stale guard
   // reads this, and a render lag must not let a delayed reply win.
@@ -1985,6 +2098,7 @@ const applyIndexItem = (updated: SessionIndexItem) => {
             worktreeName: updated.worktreeName,
             worktreeRemoved: updated.worktreeRemoved,
             branch: updated.branch,
+            dismissedPrs: updated.dismissedPrs,
           }
         : s,
     ),
@@ -2299,7 +2413,49 @@ const unlinkIssue = async (sessionId: string, key: string) => {
 
 // Applies what a dismissal write answered with to both copies, for `applyIssues`'
 // reason: the sidebar reads the index items and the open transcript its own copy.
-const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[]) => {
+/// One task's dismissal answer for surfaces outside the loaded lists (a
+/// posted merge card): the accumulated map first, then each host that could
+/// hold the task, uncached on a miss — a found answer is folded into the map,
+/// so cards and the selector that hides superseded ones converge on it.
+const askDismissed = useCallback(
+  async (taskId: string, url: string): Promise<boolean> => {
+    const known = dismissedById.get(taskId);
+    if (known) return known.includes(url);
+    const hosts = [...new Set([serverOfSession(taskId), LOCAL, ...connectedRemotes()])];
+    for (const host of hosts) {
+      try {
+        const item = await invoke<SessionIndexItem | null>("session_index_item", { sessionId: taskId }, host);
+        if (item) {
+          // A write may have landed while this fetch was out: the map (fed by
+          // every event) is newer than a reply sampled before it, and wins.
+          const now = dismissedByIdRef.current.get(taskId);
+          if (now) return now.includes(url);
+          latestIndexRef.current.set(taskId, item);
+          noteDismissed(taskId, (item.dismissedPrs ?? []).map((d) => d.url));
+          return (item.dismissedPrs ?? []).some((d) => d.url === url);
+        }
+      } catch {
+        // That host cannot say; the next may.
+      }
+    }
+    return false;
+  },
+  // connectEpoch included: a miss while down retries when a host connects.
+  [dismissedById, connectEpoch],
+);
+
+const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[], writesAt?: number) => {
+  // The reply left the server before another client's write to this task,
+  // whose event already applied here: the event's list is newer-or-equal
+  // and stands, or this older whole list would put its dismissal back.
+  if (writesAt !== undefined && (indexWrites.get(sessionId) ?? 0) !== writesAt) return;
+  // This reply is now the newest write applied here: bump the counter a
+  // list read in flight compares against, or its sampled rows overwrite
+  // this list before the write's own event arrives (#451).
+  indexWrites.set(sessionId, (indexWrites.get(sessionId) ?? 0) + 1);
+  const held = latestIndexRef.current.get(sessionId);
+  if (held) latestIndexRef.current.set(sessionId, { ...held, dismissedPrs });
+  noteDismissed(sessionId, dismissedPrs.map((d) => d.url));
   setSessionIndexItems((prev) =>
     prev.map((i) => (i.sessionId === sessionId ? { ...i, dismissedPrs } : i)),
   );
@@ -2317,6 +2473,7 @@ const dismissPr = async (
   pr: Pick<PullRequest, "url" | "number" | "title">,
 ): Promise<boolean> => {
   const fail = failUnlessLeft();
+  const writesAt = indexWrites.get(sessionId) ?? 0;
   try {
     applyDismissedPrs(
       sessionId,
@@ -2326,6 +2483,7 @@ const dismissPr = async (
         number: pr.number,
         title: pr.title,
       }),
+      writesAt,
     );
     return true;
   } catch (e) {
@@ -2336,8 +2494,9 @@ const dismissPr = async (
 
 const restorePr = async (sessionId: string, url: string) => {
   const fail = failUnlessLeft();
+  const writesAt = indexWrites.get(sessionId) ?? 0;
   try {
-    applyDismissedPrs(sessionId, await invoke<DismissedPr[]>("restore_pr", { sessionId, url }));
+    applyDismissedPrs(sessionId, await invoke<DismissedPr[]>("restore_pr", { sessionId, url }), writesAt);
   } catch (e) {
     fail(e);
   }
@@ -2698,7 +2857,7 @@ useEffect(() => {
       lastIndex.set(`${s.id}:${!showArchived}`, left);
       const moved = new Set(left.map((i) => i.sessionId));
       const kept = lastIndex.get(`${s.id}:${showArchived}`) ?? [];
-      next = [...next, ...kept.filter((i) => !moved.has(i.sessionId))];
+      next = [...next, ...kept.filter((i) => !moved.has(i.sessionId)).map(freshest)];
     }
     return next;
   });
@@ -2808,9 +2967,30 @@ const readServerProjects = (server: ServerId) => {
 
 const readServer = (server: ServerId) => {
   const archived = showArchivedRef.current;
+  const writesAtRead = new Map(indexWrites);
   invoke<SessionIndexItem[]>("list_session_index_items", { archived }, server)
-    .then((items) => {
+    .then((reply) => {
       if (removed(server)) return;
+      // A write that landed while this read was out is newer than the reply
+      // sampled before it: keep the row already applied for those, or a
+      // dismissal (or restore) arriving by event is overwritten by the
+      // reply, map included. Read from the synchronous latest-row ref, not
+      // the rendered list: the event may be queued ahead of this reply
+      // landing yet not yet rendered (#451).
+      const items = reply.map((item) => {
+        const written = (indexWrites.get(item.sessionId) ?? 0) !== (writesAtRead.get(item.sessionId) ?? 0);
+        // No applied row to keep (a write landed on a transcript-only task):
+        // the dismissal map holds the write; fold its URLs into this row.
+        const fromMap = (row: SessionIndexItem): SessionIndexItem => {
+          const urls = dismissedByIdRef.current.get(row.sessionId);
+          if (!urls) return row;
+          const byUrl = new Map((row.dismissedPrs ?? []).map((d) => [d.url, d]));
+          return { ...row, dismissedPrs: urls.map((u) => byUrl.get(u) ?? { url: u, number: 0, title: "" }) };
+        };
+        const landed = written ? fromMap(latestIndexRef.current.get(item.sessionId) ?? item) : item;
+        latestIndexRef.current.set(item.sessionId, landed);
+        return landed;
+      });
       lastIndex.set(`${server}:${archived}`, items);
       answered.add(`${server}:sessions`);
       // A remote answer noted its rows as it was qualified; This Mac's
@@ -2853,7 +3033,7 @@ useEffect(() => {
     const absent = unreachable(list);
     const side = showArchivedRef.current;
     setProjects((prev) => withKept(prev, list, absent, (id) => lastProjects.get(id), pathOfProject));
-    setSessionIndexItems((prev) => withKept(prev, list, absent, (id) => lastIndex.get(`${id}:${side}`), (i) => i.cwd));
+    setSessionIndexItems((prev) => withKept(prev, list, absent, (id) => lastIndex.get(`${id}:${side}`), (i) => i.cwd).map(freshest));
   };
   const unsubscribe = subscribeServers(keep);
   void loadServerCaches().then((caches) => {
@@ -2906,11 +3086,11 @@ useEffect(() => {
       if (!answered.has(`${id}:sessions`) && !answered.has(`${id}:projects`)) continue;
       const sessions = lastIndex
         .get(`${id}:false`)
-        ?.map((row) => keptRow(row, keptPrMark, statusBySession[row.sessionId], keptBefore.get(row.sessionId)));
+        ?.map((row) => keptRow(freshest(row), keptPrMark, statusBySession[row.sessionId], keptBefore.get(row.sessionId)));
       for (const row of sessions ?? []) keptBefore.set(row.sessionId, row);
       saveServerCache(id, {
         sessions,
-        archived: lastIndex.get(`${id}:true`),
+        archived: (lastIndex.get(`${id}:true`) ?? []).map(freshest),
         projects: lastProjects.get(id),
         bots: botsOf(id),
         ghLogin: loginOf(id),
@@ -3576,6 +3756,20 @@ useEffect(() => {
       ...without(prev),
       ...Object.fromEntries((payload.serving ?? []).map((s) => [s.sessionId, s.ports])),
     }));
+    // Dismissals are index writes too: entries this server held from before
+    // the drop may be stale for sessions neither re-read below reaches (a
+    // settled task off the active list), so they go now; the list read and
+    // transcript re-reads put back what still holds, and a card whose task
+    // they miss asks its server afresh (#451).
+    {
+      const next = new Map(dismissedByIdRef.current);
+      for (const id of next.keys()) if (ours(id)) next.delete(id);
+      if (next.size !== dismissedByIdRef.current.size) {
+        dismissedByIdRef.current = next;
+        setDismissedById(next);
+      }
+    }
+    setConnectEpoch((n) => n + 1);
     readServer(server);
     if (server !== LOCAL) flushHeld(server);
 
@@ -3736,8 +3930,20 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
   const copy = takeTranscript(sessionId);
   if (copy) {
     if (touch) lastViewedRef.current.set(sessionId, Date.now());
-    const item = sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
-    upsertSession(item ? { ...copy, ...item } : copy);
+    // The rendered list holds one sidebar side: a task settled off it has
+    // its fresh row only in the latest-row ref (events land there regardless
+    // of side), and its dismissals in the map when no row is held at all.
+    const item = latestIndexRef.current.get(sessionId)
+      ?? sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
+    const urls = dismissedByIdRef.current.get(sessionId);
+    const landed = item
+      ? // Explicit, not spread-carried: the server omits an empty list, and
+        // a spread of a missing key would leave the copy's stale list (#451).
+        { ...copy, ...item, dismissedPrs: item.dismissedPrs ?? [] }
+      : urls
+        ? { ...copy, dismissedPrs: urls.map((u) => (copy.dismissedPrs ?? []).find((d) => d.url === u) ?? { url: u, number: 0, title: "" }) }
+        : copy;
+    upsertSession(landed);
     catchUpOrDrop(sessionId, copy.events);
     evictSessionsRef.current();
     return Promise.resolve(true);
@@ -3748,6 +3954,7 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
   const server = item ? serverOfPath(item.cwd) : serverOfSession(sessionId);
   const kept = wokenBySend(server) && !serverConnected(server) ? keptCloudTranscript(server, sessionId) : null;
   const abort = new AbortController();
+  const writesAtLoad = indexWrites.get(sessionId) ?? 0;
   const as = readAs(server, item?.cwd);
   const above = (before: number) =>
     invoke<SessionPage>("get_session_page", { sessionId, before, turns: 1, ...as }, undefined, abort.signal);
@@ -3772,7 +3979,31 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
       // neighbour prefetch is not, so it is the first thing out once it stops
       // being a neighbour.
       if (touch) lastViewedRef.current.set(sessionId, Date.now());
-      upsertSession(snapshot);
+      // A transcript opened off-list is this session's only index copy: seed
+      // the latest-row ref, or a list read racing a dismissal write on it
+      // has no fresh row to keep and falls back to its sampled one. Only
+      // when no row is held — the server samples the index before the
+      // transcript page, so a late reply can be older than an event already
+      // applied — and stripped to index fields: the ref outlives transcript
+      // eviction, and kept rows are serialized from it (#451).
+      // A dismissal applied by event while this read was out is newer than
+      // the snapshot sampled before it: the transcript takes its list, or
+      // the header and PR panel read the old one off this copy (#451).
+      let landed = snapshot;
+      if ((indexWrites.get(sessionId) ?? 0) !== writesAtLoad) {
+        const freshRow = latestIndexRef.current.get(sessionId);
+        const urls = dismissedByIdRef.current.get(sessionId);
+        if (freshRow) landed = { ...snapshot, dismissedPrs: freshRow.dismissedPrs };
+        else if (urls) {
+          const byUrl = new Map((snapshot.dismissedPrs ?? []).map((d) => [d.url, d]));
+          landed = { ...snapshot, dismissedPrs: urls.map((u) => byUrl.get(u) ?? { url: u, number: 0, title: "" }) };
+        }
+      }
+      if (!latestIndexRef.current.has(sessionId)) {
+        const { events: _events, olderBefore: _older, lite: _lite, ...row } = landed;
+        latestIndexRef.current.set(sessionId, row as unknown as SessionIndexItem);
+      }
+      upsertSession(landed);
       evictSessionsRef.current();
       return true;
     })
@@ -4669,6 +4900,7 @@ const paneState = (sessionId: string): PaneState => {
     compacting: compactingOf(session, paneBusy),
     apiRetry: apiRetryOf(session, paneBusy),
     queuedMessages: queuedBySession[sessionId] ?? [],
+    dismissedById,
   };
 };
 
@@ -4742,6 +4974,6 @@ const turnStatsView = turnLive
     ? { settled: settledStats }
     : null;
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, sleepSession, wakeSession, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, renameProjectGroup, setProjectCollapsedGroup, moveProjectGroup, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, sleepSession, wakeSession, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

@@ -324,11 +324,15 @@ fun Store.judgedStalls(server: String, botId: String, tasks: List<SessionKey>, n
     val judged = card?.rows.orEmpty().mapNotNull { r ->
         val key = tasks.firstOrNull { it.id == r.item.sessionId } ?: items.keys.firstOrNull { it.id == r.item.sessionId }
         val own = key?.let { items[it] }
+        // A PR its task put away judges as no PR, as the server now does (#451).
+        fun putAway(item: SessionItem) = r.pr?.let { pr -> item.dismissedPrs.any { it.url == pr.url } } ?: false
         if (key != null && own != null) {
+            val gone = putAway(own)
             if (own.modified != r.item.modified || own.busy || isAsking(key)) null
-            else Stall(key, own, r.pr, r.kind == "ready", r)
+            else Stall(key, own, if (gone) null else r.pr, !gone && r.kind == "ready", r)
         } else {
-            Stall(SessionKey(server, r.item.sessionId), r.item, r.pr, r.kind == "ready", r, held = false)
+            val gone = putAway(r.item)
+            Stall(SessionKey(server, r.item.sessionId), r.item, if (gone) null else r.pr, !gone && r.kind == "ready", r, held = false)
         }
     }
     // The server's rows hold their order; the phone's own go after them.
