@@ -1197,10 +1197,11 @@ final class Store {
 
     // MARK: Sessions
 
-    /// What the list draws, in the desktop sidebar's runs: the live sessions,
-    /// or the settled ones, narrowed to one project by name when one is picked —
-    /// by name, so a repo checked out on two machines is one project.
-    func runs(project: String?, settled: Bool = false, servers: Set<UUID>? = nil) -> [(stage: Stage, rows: [ListRow])] {
+    /// What the list draws, in the desktop sidebar's project groups (#453):
+    /// the live sessions, or the settled ones, narrowed to one project by name
+    /// when one is picked — by name, so a repo checked out on two machines is
+    /// one project.
+    func runs(project: String?, settled: Bool = false, servers: Set<UUID>? = nil) -> [SessionGroupRun] {
         // A bot's chat is its row in the Bots section, never a task row.
         let chats = Dictionary(uniqueKeysWithValues: bots.map { ($0.key, $0.value.map(\.path)) })
         let list = items.filter { key, item in
@@ -1212,7 +1213,90 @@ final class Store {
                 && !covered.contains(key.server)
                 && (servers?.contains(key.server) ?? true)
         }.map { (key: $0.key, item: $0.value) }
-        return stageRuns(list, pins: !settled) { stage($0.key, $0.item) }
+        return projectRuns(list, pins: !settled, stage: { stage($0.key, $0.item) },
+                           group: { groupOf($0) }, order: projectGroupOrder(servers))
+    }
+
+    /// A project's identity here, the desktop's `projectKey`: its remote where
+    /// the server reports one, else this machine's path for it.
+    private func keyOf(_ p: Project, _ server: UUID) -> String {
+        p.remote ?? "\(server.uuidString)|\(p.path)"
+    }
+
+    /// Every checkout of the group `key`, across the shown machines.
+    private func checkouts(of key: String, servers: Set<UUID>? = nil) -> [(server: UUID, project: Project)] {
+        let shown = servers ?? Set(projects.keys)
+        return self.servers.map(\.id).filter { shown.contains($0) }
+            .flatMap { s in (projects[s] ?? []).map { (s, $0) } }
+            .filter { keyOf($0.project, $0.server) == key }
+    }
+
+    /// The group a session belongs to: its project's label and collapsed state
+    /// inherited across its checkouts, the desktop's `inheritGroupPrefs`.
+    private func groupOf(_ e: Entry) -> (key: String, label: String, collapsed: Bool, attached: Bool, lead: ProjectKey?) {
+        let path = e.item.projectPath
+        if path.isEmpty { return ("", "No project", false, false, nil) }
+        guard let p = (projects[e.key.server] ?? []).first(where: { $0.path == path }) else {
+            return ("\(e.key.server.uuidString)|\(path)", (path as NSString).lastPathComponent, false, false, ProjectKey(server: e.key.server, path: path))
+        }
+        let key = keyOf(p, e.key.server)
+        let sibs = checkouts(of: key).map(\.project)
+        let label = sibs.compactMap { $0.displayName }.first ?? p.name
+        return (key, label, sibs.contains { $0.collapsed == true }, true, ProjectKey(server: e.key.server, path: path))
+    }
+
+    /// Group keys in the order the shown machines' project lists first meet them.
+    private func projectGroupOrder(_ servers: Set<UUID>? = nil) -> [String] {
+        let shown = servers ?? Set(projects.keys)
+        var order: [String] = []
+        for s in self.servers.map(\.id) where shown.contains(s) {
+            for p in projects[s] ?? [] where !order.contains(keyOf(p, s)) { order.append(keyOf(p, s)) }
+        }
+        return order
+    }
+
+    /// Renames a group on every checkout it spans (#453); a blank name clears
+    /// back to the folder name. Display only — no path or repo moves.
+    func renameProjectGroup(_ key: String, name: String?, servers: Set<UUID>? = nil) async {
+        for c in checkouts(of: key, servers: servers) {
+            if let list: [Project] = try? await call(c.server, "rename_project",
+                                                     ["path": .string(c.project.path), "name": name.map(JSON.string) ?? .null]) {
+                projects[c.server] = list
+            }
+        }
+    }
+
+    /// Collapses or expands a group on every checkout it spans. Sessions keep running.
+    func setProjectCollapsed(_ key: String, _ collapsed: Bool, servers: Set<UUID>? = nil) async {
+        for c in checkouts(of: key, servers: servers) {
+            if let list: [Project] = try? await call(c.server, "set_project_collapsed",
+                                                     ["path": .string(c.project.path), "collapsed": .bool(collapsed)]) {
+                projects[c.server] = list
+            }
+        }
+    }
+
+    /// Moves a dragged group beside `target` (#453), then each shown machine's
+    /// own list takes the same places, one checkout at a time.
+    func moveProjectGroup(_ key: String, beside target: String, after: Bool, servers: Set<UUID>? = nil) async {
+        var order = projectGroupOrder(servers)
+        guard let from = order.firstIndex(of: key), let t = order.firstIndex(of: target) else { return }
+        order.remove(at: from)
+        let at = after ? (t > from ? t : t + 1) : (t > from ? t - 1 : t)
+        order.insert(key, at: max(0, min(at, order.count)))
+        let shown = servers ?? Set(projects.keys)
+        for s in self.servers.map(\.id) where shown.contains(s) {
+            var share = (projects[s] ?? []).map { (keyOf($0, s), $0.path) }
+            let wanted = order.flatMap { k in share.filter { $0.0 == k }.map(\.1) }
+            for (i, path) in wanted.enumerated() {
+                guard let cur = share.firstIndex(where: { $0.1 == path }), cur != i else { continue }
+                if let list: [Project] = try? await call(s, "move_project",
+                                                         ["path": .string(path), "delta": .number(Double(i - cur))]) {
+                    projects[s] = list
+                }
+                share.insert(share.remove(at: cur), at: i)
+            }
+        }
     }
 
     /// The desktop's `sessionState`: a merged PR holds its session whatever

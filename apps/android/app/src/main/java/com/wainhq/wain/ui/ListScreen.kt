@@ -1,6 +1,18 @@
 package com.wainhq.wain.ui
 
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.foundation.layout.offset
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import com.wainhq.wain.model.ProjectRun
+import kotlin.math.roundToInt
 import com.wainhq.wain.store.offline
 import com.wainhq.wain.store.cloudMachine
 import com.wainhq.wain.store.chatSetting
@@ -127,6 +139,15 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
 
     // The row whose Delete is waiting on its confirm.
     var deleting by remember { mutableStateOf<ListRow?>(null) }
+    // Project-group headers (#453): their measured middles judge a drag, and
+    // the group being renamed meanwhile.
+    var renaming by remember { mutableStateOf<ProjectRun?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var headerMids by remember { mutableStateOf(mapOf<String, Float>()) }
+    var dragKey by remember { mutableStateOf<String?>(null) }
+    var dragDy by remember { mutableFloatStateOf(0f) }
+    var dragTarget by remember { mutableStateOf<String?>(null) }
+    var dragAfter by remember { mutableStateOf(false) }
     // Read whatever the view, and again as servers come up: an empty live list counts what was settled today.
     LaunchedEffect(settled, connected) { if (connected > 0) store.loadSettled() }
     // Every connected server's drafts, newest first. A server whose read fails keeps what it last said,
@@ -186,7 +207,7 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
             },
             modifier = Modifier.fillMaxSize(),
         ) {
-            val rows = runs.flatMap { it.rows }
+            val rows = runs.filter { filter != null || !it.collapsed }.flatMap { it.rows }
             val empty = !settled && !drafts && runs.isEmpty()
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp)) {
                 for (s in store.shown) {
@@ -236,10 +257,43 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                 runs.forEachIndexed { r, run ->
                     if (left <= 0) return@forEachIndexed
                     if (r > 0) item("gap-$r") { Spacer(Modifier.height(16.dp)) }
-                    // The one run with a heading: nothing else on the rows says why they lead. In line with the titles, past the rail.
-                    if (run.stage == Stage.Pinned) item("pinned") {
-                        Text("Pinned", Modifier.padding(start = 22.dp, bottom = 4.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
+                    val folded = run.collapsed && filter == null
+                    val waiting = run.rows.count { store.isAsking(it.key) }
+                    if (dragTarget == run.key && dragKey != null && !dragAfter) item("insert-before-${run.key}") {
+                        Box(Modifier.padding(horizontal = 14.dp, vertical = 2.dp).height(2.dp).background(Wain.accent))
                     }
+                    if (run.key == "pinned") item("pinned") {
+                        Text("Pinned", Modifier.padding(start = 22.dp, bottom = 4.dp), style = Wain.Font.footnote.copy(color = Wain.secondary))
+                    } else item("head-${run.key}") {
+                        ProjectHeader(run, folded, waiting,
+                            dragging = dragKey == run.key, dragDy = dragDy,
+                            onToggle = { scope.launch { store.setProjectCollapsed(run.key, !run.collapsed) } },
+                            onRename = { renameText = run.label; renaming = run },
+                            onFrame = { headerMids = headerMids + (run.key to it) },
+                            onDragChanged = { total ->
+                                dragKey = run.key; dragDy = total
+                                val mine = headerMids[run.key]
+                                if (mine != null) {
+                                    val mid = mine + total
+                                    val others = headerMids.filterKeys { it != run.key }.entries.sortedBy { it.value }
+                                    val past = others.takeWhile { mid > it.value }
+                                    if (others.isNotEmpty() && past.size >= others.size) {
+                                        dragTarget = others.last().key; dragAfter = true
+                                    } else if (others.isNotEmpty()) {
+                                        dragTarget = others[past.size].key; dragAfter = false
+                                    }
+                                }
+                            },
+                            onDragEnd = {
+                                val k = dragKey; val t = dragTarget; val a = dragAfter
+                                dragKey = null; dragDy = 0f; dragTarget = null
+                                if (k != null && t != null && t != k) scope.launch { store.moveProjectGroup(k, t, a) }
+                            })
+                    }
+                    if (dragTarget == run.key && dragKey != null && dragAfter) item("insert-after-${run.key}") {
+                        Box(Modifier.padding(horizontal = 14.dp, vertical = 2.dp).height(2.dp).background(Wain.accent))
+                    }
+                    if (!folded) {
                     // A nest is never cut: the page runs on past rows hanging under one already shown.
                     var cut = run.rows.size
                     if (run.rows.size > left) {
@@ -252,13 +306,13 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                         item(row.key.toString()) {
                             var rowMenu by remember { mutableStateOf(false) }
                             Box {
-                                SessionRow(rowsHere, i, muted = run.stage == Stage.Aside, longPress = { rowMenu = true }) {
+                                SessionRow(rowsHere, i, muted = row.aside, longPress = { rowMenu = true }) {
                                     openSession(row.key)
                                 }
                                 RowMenu(
                                     rowMenu, { rowMenu = false }, row,
-                                    aside = run.stage == Stage.Aside || row.item.aside == true,
-                                    inheritsPin = run.stage == Stage.Pinned && row.depth > 0 && row.item.pinned != true,
+                                    aside = row.aside || row.item.aside == true,
+                                    inheritsPin = run.key == "pinned" && row.depth > 0 && row.item.pinned != true,
                                     opened = openSession,
                                     delete = { deleting = row },
                                 )
@@ -270,6 +324,7 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                             }
                         }
                     }
+                    }
                 }
                 if (shown < rows.size) item("more") { LaunchedEffect(Unit) { shown += PAGE }; Spacer(Modifier.height(1.dp)) }
             }
@@ -278,6 +333,103 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
         }
     }
     deleting?.let { DeleteConfirm(it) { deleting = null } }
+    renaming?.let { g ->
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("Rename group") },
+            text = { TextField(renameText, { renameText = it }, singleLine = true) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val name = renameText.trim()
+                    scope.launch { store.renameProjectGroup(g.key, name.ifEmpty { null }) }
+                    renaming = null
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+/** A project group's header (#453): chevron, label, its waiting work when shut, and the grip a reorder drags by. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ProjectHeader(
+    run: ProjectRun,
+    folded: Boolean,
+    waiting: Int,
+    dragging: Boolean,
+    dragDy: Float,
+    onToggle: () -> Unit,
+    onRename: () -> Unit,
+    onFrame: (Float) -> Unit,
+    onDragChanged: (Float) -> Unit,
+    onDragEnd: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth().onGloballyPositioned { onFrame(it.boundsInRoot().center.y) }) {
+        Row(
+            Modifier.fillMaxWidth().height(36.dp)
+                .offset { IntOffset(0, if (dragging) dragDy.roundToInt() else 0) }
+                .background(if (dragging) Wain.card else Color.Transparent)
+                .combinedClickable(onClick = onToggle, onLongClick = { if (run.attached) menu = true })
+                .padding(start = if (run.attached) 6.dp else 14.dp, end = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (run.attached) {
+                Icon(
+                    if (folded) Icons.AutoMirrored.Filled.KeyboardArrowRight else Icons.Filled.KeyboardArrowDown,
+                    if (folded) "Expand ${run.label} group" else "Collapse ${run.label} group",
+                    Modifier.size(18.dp), tint = Wain.secondary,
+                )
+            }
+            Text(run.label, style = Wain.Font.footnoteStrong.copy(color = Wain.secondary), maxLines = 1)
+            if (folded && waiting > 0) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(Wain.accent))
+                Text("$waiting waiting", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+            } else if (folded && run.rows.isNotEmpty()) {
+                Text(if (run.rows.size == 1) "1 task" else "${run.rows.size} tasks", style = Wain.Font.footnote.copy(color = Wain.tertiary))
+            }
+            Spacer(Modifier.weight(1f))
+            if (run.attached) {
+                Box(
+                    Modifier.size(20.dp).pointerInput(run.key) {
+                        var total = 0f
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { total = 0f },
+                            onDragEnd = onDragEnd,
+                            onDragCancel = onDragEnd,
+                        ) { change, amount ->
+                            change.consume()
+                            total += amount.y
+                            onDragChanged(total)
+                        }
+                    },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        repeat(3) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                repeat(2) { Box(Modifier.size(3.dp).clip(CircleShape).background(Wain.tertiary)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (run.attached) {
+            DropdownMenu(menu, { menu = false }, containerColor = Wain.raised) {
+                DropdownMenuItem(
+                    { Text(if (run.collapsed) "Expand group" else "Collapse group", style = Wain.Font.body) },
+                    { menu = false; onToggle() },
+                )
+                DropdownMenuItem(
+                    { Text("Rename…", style = Wain.Font.body) },
+                    { menu = false; onRename() },
+                )
+            }
+        }
+    }
 }
 
 @Composable

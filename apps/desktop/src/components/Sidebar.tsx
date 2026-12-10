@@ -13,6 +13,7 @@ import {
   CircleDashed,
   Ellipsis,
   GitBranchPlus,
+  GripVertical,
   Link2,
   Unlink,
   Pin,
@@ -45,6 +46,7 @@ import {
   ContextMenu,
   ContextMenuContent,
   ContextMenuItem,
+  ContextMenuSeparator,
   ContextMenuSub,
   ContextMenuSubContent,
   ContextMenuSubTrigger,
@@ -78,7 +80,7 @@ import { startSessionDrag, type DropTarget } from "@/lib/dragSession";
 import { basename, isToday, relativeTime } from "@/lib/format";
 import { groupName, members, type SplitGroup } from "@/lib/groups";
 import { sessionBranch } from "@/lib/pr";
-import { checkoutsOf, groupProjects, keyOfPath, leadPath, soleServer } from "@/lib/projectGroups";
+import { checkoutsOf, displayNameOf, expandedProjects, groupProjects, keyOfPath, leadPath, projectKey, soleServer } from "@/lib/projectGroups";
 import { cloudServer, offlineLine, projectLabel, serverName, shownOffline, useServers } from "@/lib/servers";
 import { cloudBotLine, lineGlimpse, type BotStart } from "@/lib/cloudBots";
 import { BoatIcon, CloudIcon } from "@/components/WainIcons";
@@ -234,6 +236,13 @@ type SidebarProps = {
   /// project — the only thing a project heading can offer, since the picker is
   /// hidden once a session exists.
   onNewSessionInProject: (projectPath: string) => void;
+  /// Renames a project's group (#453): a display label only, `null` back to
+  /// the folder name. Written to every checkout the group spans.
+  onRenameProject?: (path: string, name: string | null) => Promise<void> | void;
+  /// Collapses or expands a project's group. Sessions keep running either way.
+  onSetProjectCollapsed?: (path: string, collapsed: boolean) => Promise<void> | void;
+  /// Drags a group header to beside `targetKey` (#453).
+  onMoveProjectGroup?: (key: string, targetKey: string, after: boolean) => Promise<void> | void;
   updateStatus: UpdateStatus | null;
   // Any session mid-turn, not just the open one — installing relaunches the
   // whole app.
@@ -249,6 +258,9 @@ type SidebarProps = {
 /// rails are drawn from.
 type SessionListRow = {
   item: SessionIndexItem;
+  /// Set aside (by the reader or by three untouched days), drawn dimmed under
+  /// its project like the run it used to lead from.
+  aside?: boolean;
   /// Levels below the top. 0 is a root and draws no connector at all.
   depth: number;
   /// One entry per level *above* this row, saying whether that level's rail
@@ -344,7 +356,7 @@ export function sessionRows(items: SessionIndexItem[]): SessionListRow[] {
 type SessionGroup =
   | { kind: "pinned"; rows: SessionListRow[] }
   | { kind: "group"; id: number; rows: SessionListRow[] }
-  | { kind: "project"; projectPath: string; rows: SessionListRow[] }
+  | { kind: "project"; projectPath: string; collapsed?: boolean; rows: SessionListRow[] }
   | { kind: "stage"; state: SessionState; rows: SessionListRow[] };
 
 /// What a run of rows is waiting on, strongest first.
@@ -385,11 +397,7 @@ const SESSION_STATES: SessionState[] = [
   "aside",
 ];
 
-/// Stages whose single-row runs may share a break, each in drawn order.
-const SHARED_BREAKS: SessionState[][] = [
-  ["asking", "completed"],
-  ["unreadPr", "pr", "checks", "merged"],
-];
+
 
 /// Three untouched days set a session aside without being asked.
 const ASIDE_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
@@ -570,9 +578,9 @@ function splitPinned(
 /// sees them, so the Pinned group holds that project's pins alone and opens no
 /// group at all when it holds none.
 ///
-/// **The live list is one run per [`SessionState`], in that order, across every
-/// project and under no heading** — the break between runs is the whole signal.
-/// Rows inside a run stay newest-first, and a nest stays whole under its root.
+/// **Every other row sits under its project** (#453), in the project list's
+/// order, its nests strongest-state first on the live list. A nest stays whole
+/// under its root.
 export function sessionGroups(
   items: SessionIndexItem[],
   projects: Project[] = [],
@@ -634,36 +642,39 @@ export function sessionGroups(
     ...(pinnedRows.length ? [{ kind: "pinned" as const, rows: pinnedRows }] : []),
   ];
 
-  // The settled list is a history, so it keeps one run per project under its
-  // heading — the question asked of it is "what did I finish in this repo".
-  if (!live) return [...lead, ...projectRuns(nestsOf(rest), projects)];
-
-  // The live list is stages on top, workspace-wide. Split per project, the
-  // answer to "what wants me" was scattered under every heading, and past three
-  // rows nobody could read it. Rows inside a stage stay newest-first.
-  const byState = stageRuns(nestsOf(activeItems), nestState, SHARED_BREAKS);
-  const aside = nestsOf(asideItems).flat();
-  if (aside.length) byState.set("aside", aside);
-
-  return [
-    ...lead,
-    ...SESSION_STATES.flatMap((state) => {
-      const rows = byState.get(state);
-      return rows ? [{ kind: "stage" as const, state, rows }] : [];
-    }),
-  ];
+  // Both lists group under their project (#453), in the project list's own
+  // order. The settled list is a history: newest nests first, as `sessionRows`
+  // already orders them. The live list keeps the stage reading inside each
+  // group instead — strongest state first, newest within a state — so what
+  // wants the reader still leads its project. Set-aside nests close their
+  // project, dimmed by their row's own flag.
+  const asideNests = nestsOf(asideItems).map((nest) =>
+    nest.map((row) => (row.aside ? row : { ...row, aside: true })),
+  );
+  let activeNests = nestsOf(activeItems);
+  if (live) {
+    const rank = (nest: SessionListRow[]) =>
+      SESSION_STATES.indexOf(nestState(nest));
+    activeNests = [...activeNests].sort((a, b) => rank(a) - rank(b));
+  }
+  return [...lead, ...projectRuns([...activeNests, ...asideNests], projects)];
 }
 
-/// The settled list's runs: one per project, under its heading.
+/// One run per project, under its heading.
 ///
 /// **Order is the project list's own**, not the recency of the sessions inside
 /// it, so headings the eye has learned the position of hold still. A project no
 /// longer attached goes after the attached ones in first-appearance order —
-/// not one shared sentinel, which would let two unattached projects interleave.
+/// not one shared sentinel, which would let two unattached projects interleave —
+/// and sessions with no project at all (`""`) close the list under their own
+/// heading.
 ///
 /// Grouped on the root rather than on the row: a spawned session hangs off its
 /// parent wherever its own `projectPath` points, and splitting one nest across
 /// two headings would draw a child under a parent that isn't there.
+///
+/// A collapsed group keeps its rows in the run — the header counts them — and
+/// the render, the walk and the rail each skip them by the flag.
 function projectRuns(nests: SessionListRow[][], projects: Project[]): SessionGroup[] {
   const byPath = new Map<string, SessionListRow[]>();
   for (const nest of nests) {
@@ -672,10 +683,16 @@ function projectRuns(nests: SessionListRow[][], projects: Project[]): SessionGro
   }
   const seen = new Map([...byPath.keys()].map((path, i) => [path, i]));
   const rank = new Map(projects.map((p, i) => [p.path, i]));
-  const place = (path: string) => rank.get(path) ?? projects.length + seen.get(path)!;
+  const place = (path: string) =>
+    path === "" ? Infinity : (rank.get(path) ?? projects.length + seen.get(path)!);
   return [...byPath]
     .sort(([a], [b]) => place(a) - place(b))
-    .map(([projectPath, rows]) => ({ kind: "project" as const, projectPath, rows }));
+    .map(([projectPath, rows]) => ({
+      kind: "project" as const,
+      projectPath,
+      collapsed: checkoutsOf(projects, projectPath)[0]?.collapsed || undefined,
+      rows,
+    }));
 }
 
 /// The order alone, for callers that only step through it.
@@ -696,13 +713,16 @@ export function sortSessions(
   settled = false,
   splits: SplitGroup[] = [],
 ): SessionIndexItem[] {
+  // A collapsed group draws no rows, so the walk steps past it with the eye.
   return sessionGroups(items, projects, live, settled, splits).flatMap((group) =>
-    group.rows.map((row) => row.item),
+    group.kind === "project" && group.collapsed
+      ? []
+      : group.rows.map((row) => row.item),
   );
 }
 
 /// A project's drafts, drawn as one run of their own.
-type DraftRun = { kind: "drafts"; projectPath: string; drafts: Draft[] };
+type DraftRun = { kind: "drafts"; projectPath: string; collapsed?: boolean; drafts: Draft[] };
 
 /// The session runs with each project's drafts placed as the first run under
 /// it — where the session will sit once it starts. A project holding drafts
@@ -728,6 +748,7 @@ export function placeDrafts(
   const run = (projectPath: string): DraftRun => ({
     kind: "drafts",
     projectPath,
+    collapsed: checkoutsOf(projects, projectPath)[0]?.collapsed || undefined,
     drafts: byPath.get(projectPath)!,
   });
 
@@ -755,7 +776,8 @@ export function placeDrafts(
 }
 
 /// That same order one run per step, for the chord that walks runs rather than
-/// rows: a split group, Pinned, a stage, or a settled project.
+/// rows: a split group, Pinned, or a project. A collapsed project is no unit
+/// at all — its rows are stepped past like the walk's.
 export function sessionUnits(
   items: SessionIndexItem[],
   projects: Project[] = [],
@@ -763,8 +785,10 @@ export function sessionUnits(
   settled = false,
   splits: SplitGroup[] = [],
 ): SessionIndexItem[][] {
-  return sessionGroups(items, projects, live, settled, splits).map((group) =>
-    group.rows.map((row) => row.item),
+  return sessionGroups(items, projects, live, settled, splits).flatMap((group) =>
+    group.kind === "project" && group.collapsed
+      ? []
+      : [group.rows.map((row) => row.item)],
   );
 }
 
@@ -1177,6 +1201,9 @@ export default function Sidebar({
   onProjectFilterChange,
   onStepProjectFilter,
   onNewSessionInProject,
+  onRenameProject,
+  onSetProjectCollapsed,
+  onMoveProjectGroup,
   updateStatus,
   updateBlocked,
   updateManual,
@@ -1242,12 +1269,23 @@ export default function Sidebar({
     [archivedShown, statusBySession, askingSessions, prFor],
   );
   // No split runs in the settled list, for the reason it draws no Pinned group.
+  // A search or a project filter relaxes every group open (#453): the rows it
+  // matched are the ones being looked for.
+  const shownProjects = useMemo(
+    () => expandedProjects(projects, Boolean(search.trim() || projectFilter)),
+    [projects, search, projectFilter],
+  );
   const groups = useMemo(
-    () => sessionGroups(items, projects, live, archivedShown, archivedShown ? [] : splits),
-    [items, projects, live, archivedShown, splits],
+    () => sessionGroups(items, shownProjects, live, archivedShown, archivedShown ? [] : splits),
+    [items, shownProjects, live, archivedShown, splits],
   );
   const rowCount = useMemo(
-    () => groups.reduce((n, group) => n + group.rows.length, 0),
+    () =>
+      groups.reduce(
+        (n, group) =>
+          n + (group.kind === "project" && group.collapsed ? 0 : group.rows.length),
+        0,
+      ),
     [groups],
   );
 
@@ -1258,6 +1296,69 @@ export default function Sidebar({
   // index is one file parsed whole however few entries are asked for.
   const [settledLimit, setSettledLimit] = useState(SETTLED_STEP);
   const listRef = useRef<HTMLDivElement>(null);
+
+  // Dragging a project header by its grip (#453): the header follows the
+  // pointer while the rows stay put, and an insertion line marks the group it
+  // would land beside. The grip alone carries the press, so the name and
+  // chevron keep answering their own clicks (folding).
+  const [groupDrag, setGroupDrag] = useState<{
+    key: string;
+    dy: number;
+    targetKey: string | null;
+    after: boolean;
+  } | null>(null);
+  const startGroupDrag = (key: string) => (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 || !onMoveProjectGroup || !listRef.current) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    const origin = e.clientY;
+    const headers = [...listRef.current.querySelectorAll<HTMLElement>("[data-project-header]")].map(
+      (h) => {
+        const rect = h.getBoundingClientRect();
+        return { key: h.dataset.projectHeader!, mid: (rect.top + rect.bottom) / 2 };
+      },
+    );
+    const { pointerId } = e;
+    el.setPointerCapture(pointerId);
+    let moved = false;
+    let targetKey: string | null = null;
+    let after = false;
+    const place = (y: number) => {
+      const others = headers.filter((h) => h.key !== key);
+      if (!others.length) {
+        targetKey = null;
+        return;
+      }
+      const idx = others.filter((h) => y > h.mid).length;
+      if (idx >= others.length) {
+        targetKey = others[others.length - 1].key;
+        after = true;
+      } else {
+        targetKey = others[idx].key;
+        after = false;
+      }
+    };
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const dy = ev.clientY - origin;
+      if (!moved && Math.abs(dy) < 4) return;
+      moved = true;
+      place(ev.clientY);
+      setGroupDrag({ key, dy, targetKey, after });
+    };
+    const end = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      el.removeEventListener("pointermove", move);
+      el.removeEventListener("pointerup", end);
+      el.removeEventListener("pointercancel", end);
+      setGroupDrag(null);
+      if (moved && ev.type === "pointerup" && targetKey && targetKey !== key)
+        void onMoveProjectGroup(key, targetKey, after);
+    };
+    el.addEventListener("pointermove", move);
+    el.addEventListener("pointerup", end);
+    el.addEventListener("pointercancel", end);
+  };
   // Overlay scrollbars (macOS "Automatic") reserve no gutter, so the list
   // needs right padding of its own. Measured when the list mounts, which a
   // collapsed sidebar defers since it renders nothing.
@@ -1310,8 +1411,8 @@ export default function Sidebar({
   }, [groups, archivedShown, settledLimit, rowCount]);
   const more = archivedShown && rowCount > settledLimit;
   const runs = useMemo(
-    () => (draftsShown ? placeDrafts([], drafts, projects) : drawn),
-    [draftsShown, drawn, drafts, projects],
+    () => (draftsShown ? placeDrafts([], drafts, shownProjects) : drawn),
+    [draftsShown, drawn, drafts, shownProjects],
   );
 
   // A window the list does not overflow fires no scroll event, so scrolling
@@ -1368,11 +1469,19 @@ export default function Sidebar({
     return checkouts.length ? checkouts.every((p) => offline(p.path)) : offline(path);
   };
 
+  // A group's heading (#453): the reader's rename where one was made, else the
+  // folder name — including a repo nobody attached, whose rows still sit under
+  // something. No path at all is the No project group.
   const projectName = useMemo(() => {
-    const named = new Map(projects.map((p) => [p.path, p.name]));
-    return (path: string) =>
-      named.get(path) ?? basename(path);
+    const named = new Map(projects.map((p) => [p.path, displayNameOf(p)]));
+    return (path: string) => (path === "" ? "No project" : (named.get(path) ?? basename(path)));
   }, [projects]);
+  /// The group a heading acts on, for an attached project only: its key joins
+  /// every checkout's preferences, and an unattached path has none to write.
+  const groupKeyOf = (path: string): string | null => {
+    const first = checkoutsOf(projects, path)[0];
+    return first ? projectKey(first) : null;
+  };
 
   // A filtered list that comes up empty is a different fact from an empty app,
   // and saying "No tasks yet" over a filter reads as data loss. The query leads
@@ -1583,9 +1692,13 @@ export default function Sidebar({
           onScroll={more ? openMore : undefined}
           className="scrollbar-none flex min-h-40 flex-1 flex-col gap-px overflow-y-auto px-2 pt-1 pb-3"
         >
-          {runs.flatMap((group, index) => [
+          {runs.flatMap((group, index) => {
+            const folded = (group.kind === "project" || group.kind === "drafts") && group.collapsed;
+            return [
             index > 0 && <div key={`gap ${groupKeys[index]}`} aria-hidden className="h-4 shrink-0" />,
-            ...(group.kind === "drafts"
+            ...(folded
+              ? []
+              : group.kind === "drafts"
               ? group.drafts.map((draft) => (
                   <RailTask
                     key={draft.id}
@@ -1632,7 +1745,8 @@ export default function Sidebar({
                     />
                   );
                 })),
-          ])}
+            ];
+          })}
         </div>
       </> : <>
       {filterShown && <div data-rail-hide className="relative mt-4 flex items-start justify-between py-1 pr-2 pl-3">
@@ -1771,23 +1885,28 @@ export default function Sidebar({
           (filterShown || search.trim()) && <p className="px-2 py-6 text-ui text-muted-foreground">{emptyText}</p>
         ) : (
           runs.flatMap((group, index) => {
-            // A project heading is drawn only where the list spans projects:
-            // under a filter the label above already names the one project
-            // every row belongs to, and a heading repeating it would be a
-            // second copy of the same fact. Pinned is never dropped — it names
-            // a set the reader made themselves, which nothing else on screen
-            // says. Word only, no icon and no count, like the project headings
-            // it sits above. A stage names nothing: the break is the signal.
+            // A project heading is drawn wherever its group is (#453): under a
+            // filter it repeats the filter's label, but it is also the control
+            // that collapses and renames the group, which the filter label is
+            // not. Pinned is never dropped — it names a set the reader made
+            // themselves, which nothing else on screen says.
             const underProject = group.kind === "project" || group.kind === "drafts";
+            const folded = underProject && group.collapsed;
+            const gkey = underProject ? groupKeyOf(group.projectPath) : null;
+            const waiting =
+              group.kind === "drafts"
+                ? 0
+                : group.rows.filter((r) => askingSessions.has(r.item.sessionId)).length;
+            const total = group.kind === "drafts" ? group.drafts.length : group.rows.length;
 
             const heading =
               group.kind === "pinned"
                 ? "Pinned"
                 : group.kind === "group"
                   ? groupName(group)
-                  : underProject && projectFilter === null
-                  ? projectName(group.projectPath)
-                  : null;
+                  : underProject
+                    ? projectName(group.projectPath)
+                    : null;
 
             // One flat list of siblings rather than a fragment per run, so a
             // row keeps its key across runs: a session changing stage moves,
@@ -1803,10 +1922,16 @@ export default function Sidebar({
               // it exists for. Every row beside it is held up by its own `min-h`.
               index > 0 && <div key={`gap ${key}`} aria-hidden className="h-4 shrink-0" />,
 
+              // Where a dragged header would land (#453).
+              gkey !== null &&
+                groupDrag?.targetKey === gkey &&
+                !groupDrag.after && (
+                  <div key={`insert-before ${key}`} aria-hidden className="mx-2 my-0.5 h-0.5 shrink-0 rounded bg-accent-command/70" />
+                ),
+
               heading !== null && (
-                  // A project heading is a way in to that project: clicking it
-                  // opens the empty composer already pointed there. Pinned is
-                  // not — it spans projects, so there is nothing to point at.
+                  // A project heading folds on its name and opens the empty
+                  // composer from its plus. Pinned has neither to point at.
                   <HeadingRow
                     key={`heading ${key}`}
                     onClick={
@@ -1817,10 +1942,34 @@ export default function Sidebar({
                     label={heading}
                     server={underProject ? headingServer(group.projectPath) : null}
                     offline={underProject && headingOffline(group.projectPath)}
+                    projectPath={underProject && gkey ? group.projectPath : undefined}
+                    groupKey={gkey ?? undefined}
+                    collapsed={folded || undefined}
+                    waiting={waiting}
+                    total={total}
+                    onToggleCollapse={
+                      underProject && gkey
+                        ? () => void onSetProjectCollapsed?.(group.projectPath, !folded)
+                        : undefined
+                    }
+                    onRename={
+                      underProject && gkey
+                        ? (name) => void onRenameProject?.(group.projectPath, name)
+                        : undefined
+                    }
+                    onDragStart={gkey ? startGroupDrag(gkey) : undefined}
+                    dragging={gkey !== null && groupDrag?.key === gkey}
+                    dragDy={gkey !== null && groupDrag?.key === gkey ? groupDrag.dy : undefined}
                   />
                 ),
 
-                ...(group.kind === "drafts" ? group.drafts.map((draft) => (
+              gkey !== null &&
+                groupDrag?.targetKey === gkey &&
+                groupDrag.after && (
+                  <div key={`insert-after ${key}`} aria-hidden className="mx-2 my-0.5 h-0.5 shrink-0 rounded bg-accent-command/70" />
+                ),
+
+                ...(group.kind === "drafts" && !folded ? group.drafts.map((draft) => (
                   <DraftRow
                     key={draft.id}
                     draft={draft}
@@ -1830,7 +1979,7 @@ export default function Sidebar({
                   />
                 )) : []),
 
-                ...(group.kind !== "drafts" ? group.rows.map(({ item, depth, guides, opens }) => (
+                ...(group.kind !== "drafts" && !folded ? group.rows.map(({ item, depth, guides, opens, aside: rowAside }) => (
                   <SessionRow
                     key={item.sessionId}
                     item={item}
@@ -1853,7 +2002,7 @@ export default function Sidebar({
                     // pinned ancestor, where no aside run holds it.
                     aside={
                       !archivedShown &&
-                      ((group.kind === "stage" && group.state === "aside") || item.aside)
+                      ((group.kind === "stage" && group.state === "aside") || item.aside || rowAside)
                     }
                     // Nothing refreshes marks over here: the archived view asks for
                     // no repos, so its rows draw from a cache nothing will update.
@@ -2613,6 +2762,16 @@ function HeadingRow({
   label,
   server = null,
   offline = false,
+  projectPath,
+  groupKey,
+  collapsed = false,
+  waiting = 0,
+  total = 0,
+  onToggleCollapse,
+  onRename,
+  onDragStart,
+  dragging = false,
+  dragDy = 0,
 }: {
   onClick?: () => void;
   label: string;
@@ -2620,7 +2779,24 @@ function HeadingRow({
   /// hyphenated project still reads as two parts. Null for this Mac's.
   server?: string | null;
   offline?: boolean;
+  /// Present only for an attached project (#453): the chevron, grip and menu
+  /// act on it, and an unattached path has no record to write them to.
+  projectPath?: string;
+  groupKey?: string;
+  collapsed?: boolean;
+  /// Rows in the group held behind a question, said on a collapsed header so
+  /// work needing the reader stays findable while its group is shut.
+  waiting?: number;
+  total?: number;
+  onToggleCollapse?: () => void;
+  onRename?: (name: string | null) => void;
+  onDragStart?: (e: React.PointerEvent<HTMLElement>) => void;
+  dragging?: boolean;
+  dragDy?: number;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState("");
+  const cancelled = useRef(false);
   // `pr-0.5` is the session rows' own right inset, so the plus lands under their
   // timestamps rather than short of them.
   const shared = cn(
@@ -2635,31 +2811,145 @@ function HeadingRow({
   );
   const mark = offline && <span className="ml-2 shrink-0 text-muted-foreground/60">disconnected</span>;
 
-  if (!onClick) {
+  if (!projectPath) {
+    if (!onClick) {
+      return (
+        <div className={shared}>
+          {text}
+          {mark}
+        </div>
+      );
+    }
     return (
-      <div className={shared}>
+      <button
+        type="button"
+        onClick={onClick}
+        aria-label={`New task in ${label}`}
+        // Hover stops short of `--foreground`: at full strength the heading became
+        // the brightest text in the pane, louder than the sessions it labels.
+        className={cn(
+          shared,
+          "group/heading w-full cursor-pointer text-left transition-colors duration-150 hover:text-foreground/75",
+        )}
+      >
         {text}
         {mark}
-      </div>
+        <Plus className="ml-auto size-3.5 shrink-0 opacity-0 transition-opacity duration-150 group-hover/heading:opacity-100" />
+      </button>
     );
   }
 
+  const startEdit = () => {
+    cancelled.current = false;
+    setValue(label);
+    setEditing(true);
+  };
+  const commit = () => {
+    if (cancelled.current) return;
+    setEditing(false);
+    const name = value.trim() || null;
+    if (name !== label) onRename?.(name);
+  };
+
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={`New task in ${label}`}
-      // Hover stops short of `--foreground`: at full strength the heading became
-      // the brightest text in the pane, louder than the sessions it labels.
-      className={cn(
-        shared,
-        "group/heading w-full cursor-pointer text-left transition-colors duration-150 hover:text-foreground/75",
-      )}
-    >
-      {text}
-      {mark}
-      <Plus className="ml-auto size-3.5 shrink-0 opacity-0 transition-opacity duration-150 group-hover/heading:opacity-100" />
-    </button>
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <div
+          data-project-header={groupKey}
+          style={dragging ? { transform: `translateY(${dragDy}px)` } : undefined}
+          className={cn(
+            shared,
+            "group/heading relative w-full pl-0.5",
+            dragging && "z-10 rounded-md bg-popover shadow-(--shadow-button) backdrop-blur-xl",
+          )}
+        >
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            aria-expanded={!collapsed}
+            aria-label={`${collapsed ? "Expand" : "Collapse"} ${label} group`}
+            className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/70 transition-colors hover:text-foreground/75"
+          >
+            {collapsed ? <ChevronRight className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+          </button>
+          {editing ? (
+            <input
+              autoFocus
+              value={value}
+              aria-label={`Rename ${label} group`}
+              className="min-w-0 flex-1 rounded-md bg-sidebar-accent px-1.5 py-0.5 text-ui text-sidebar-foreground outline-none ring-1 ring-sidebar-ring"
+              onChange={(e) => setValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commit();
+                } else if (e.key === "Escape") {
+                  cancelled.current = true;
+                  setEditing(false);
+                }
+              }}
+              onBlur={commit}
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              aria-label={`${collapsed ? "Expand" : "Collapse"} ${label} group`}
+              title={label}
+              className="flex min-w-0 cursor-pointer items-baseline text-left transition-colors duration-150 hover:text-foreground/75"
+            >
+              {text}
+            </button>
+          )}
+          {collapsed && waiting > 0 && (
+            <span className="ml-2 flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span aria-hidden className="size-2 rounded-full bg-accent-command" />
+              {waiting} waiting
+            </span>
+          )}
+          {collapsed && waiting === 0 && total > 0 && (
+            <span className="ml-2 shrink-0 text-[11px] text-muted-foreground/70">
+              {total} {total === 1 ? "task" : "tasks"}
+            </span>
+          )}
+          {mark}
+          <span className="flex-1" />
+          {onClick && !editing && (
+            <button
+              type="button"
+              onClick={onClick}
+              aria-label={`New task in ${label}`}
+              className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/70 opacity-0 transition-opacity duration-150 group-hover/heading:opacity-100 hover:text-foreground/75"
+            >
+              <Plus className="size-3.5" />
+            </button>
+          )}
+          {onDragStart && (
+            <button
+              type="button"
+              data-grip
+              aria-label={`Drag to reorder ${label} group`}
+              onPointerDown={onDragStart}
+              className="flex size-5 shrink-0 cursor-grab touch-none items-center justify-center rounded-sm text-muted-foreground/70 opacity-0 transition-opacity duration-150 group-hover/heading:opacity-100 hover:text-foreground/75 active:cursor-grabbing"
+            >
+              <GripVertical className="size-3.5" />
+            </button>
+          )}
+        </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent className="w-44">
+        <ContextMenuItem className="text-ui" onSelect={() => onToggleCollapse?.()}>
+          {collapsed ? "Expand group" : "Collapse group"}
+        </ContextMenuItem>
+        <ContextMenuItem className="text-ui" onSelect={startEdit}>
+          Rename…
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem className="text-ui" onSelect={() => onClick?.()}>
+          New task in {label}
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }
 

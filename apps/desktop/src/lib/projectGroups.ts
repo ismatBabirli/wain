@@ -108,6 +108,39 @@ export function soleServer(checkouts: Project[]): ServerId | null {
   return servers.size === 1 ? serverOfPath(checkouts[0].path) : null;
 }
 
+/// The label a project's group reads under (#453): the reader's rename where
+/// one was made, else the folder name it attached under.
+export const displayNameOf = (project: Project): string => project.displayName ?? project.name;
+
+/// A group's label and collapsed state are filed per checkout (#453), so a copy
+/// attached after the rename has neither of its own. It takes the first label
+/// among its siblings and collapses if any sibling does; its own label wins.
+export function inheritGroupPrefs(projects: Project[]): Project[] {
+  const labels = new Map<string, string>();
+  const folded = new Set<string>();
+  for (const project of projects) {
+    const key = projectKey(project);
+    if (project.displayName && !labels.has(key)) labels.set(key, project.displayName);
+    if (project.collapsed) folded.add(key);
+  }
+  return projects.map((p) => {
+    const key = projectKey(p);
+    const displayName = p.displayName ?? labels.get(key);
+    const collapsed = folded.has(key) || undefined;
+    return displayName === p.displayName && collapsed === p.collapsed
+      ? p
+      : { ...p, displayName, collapsed };
+  });
+}
+
+/// Every group expanded, for a list narrowed to matching rows (#453): a
+/// collapsed group whose rows a search just matched would hide the very rows
+/// the reader asked for. Identity when nothing is collapsed.
+export function expandedProjects(projects: Project[], relax: boolean): Project[] {
+  if (!relax) return projects;
+  return projects.map((p) => (p.collapsed ? { ...p, collapsed: undefined } : p));
+}
+
 /// A space is filed per checkout, so a copy attached after the filing has no
 /// tag of its own. It takes the first tag among its siblings; its own wins.
 export function inheritSpaces(projects: Project[]): Project[] {

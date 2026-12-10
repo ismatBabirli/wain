@@ -6,6 +6,11 @@ import Foundation
 struct Project: Codable, Hashable {
     let path: String
     let name: String
+    /// The reader's label for this project's group (#453); absent from a server
+    /// too old to send one, where the group reads as `name`.
+    var displayName: String? = nil
+    /// Whether the group is collapsed (#453); `nil` reads expanded.
+    var collapsed: Bool? = nil
     var lastSelected: String
     /// The repository this checkout is of; `nil` from a server too old to say,
     /// or where it has no shared remote.

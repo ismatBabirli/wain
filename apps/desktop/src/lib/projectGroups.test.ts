@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  displayNameOf,
   groupProjects,
+  inheritGroupPrefs,
   inheritSpaces,
   isStandIn,
   keyOfPath,
@@ -104,6 +106,25 @@ describe("inheritSpaces", () => {
 
   it("leaves a project nobody filed unfiled", () => {
     expect(inheritSpaces([here])[0].space).toBeNull();
+  });
+});
+
+describe("inheritGroupPrefs", () => {
+  it("gives a later copy its sibling's label and collapsed state, leaving its own alone", () => {
+    const renamed = checkout("/code/wain", { remote: REMOTE, displayName: "Wain app", collapsed: true });
+    const own = checkout("/exp/wain", { remote: REMOTE, displayName: "Play" });
+    const [first, second, third] = inheritGroupPrefs([renamed, there, own]);
+    expect(first.displayName).toBe("Wain app");
+    expect(second.displayName).toBe("Wain app");
+    expect(second.collapsed).toBe(true);
+    expect(third.displayName).toBe("Play");
+    expect(third.collapsed).toBe(true);
+  });
+
+  it("leaves an unrenamed, expanded project as it was", () => {
+    expect(inheritGroupPrefs([here])[0]).toBe(here);
+    expect(displayNameOf(here)).toBe("wain");
+    expect(displayNameOf({ ...here, displayName: "Wain app" })).toBe("Wain app");
   });
 });
 

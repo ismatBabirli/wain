@@ -12,7 +12,17 @@ data class ProjectKey(val server: String, val path: String)
 
 data class Entry(val key: SessionKey, val item: SessionItem)
 
-data class ListRow(val key: SessionKey, val item: SessionItem, val depth: Int)
+data class ListRow(val key: SessionKey, val item: SessionItem, val depth: Int, val aside: Boolean = false)
+
+/** What a session's project group reads as (#453): identity, label, collapsed state. */
+data class GroupInfo(val key: String, val label: String, val collapsed: Boolean, val attached: Boolean)
+
+/**
+ * One project group in a list (#453). [key] is the project identity — its remote, or
+ * server|path — and "" for sessions with no project. A collapsed group keeps its rows;
+ * the view hides them by the flag.
+ */
+data class ProjectRun(val key: String, val label: String, val collapsed: Boolean, val attached: Boolean, val rows: List<ListRow>)
 
 /**
  * What a run of rows is waiting on, strongest first, which is also the order the runs are drawn
@@ -58,6 +68,42 @@ fun stageRuns(list: List<Entry>, now: Long = System.currentTimeMillis(), pins: B
     val rest = nests(aside).flatten()
     if (rest.isNotEmpty()) runs.getOrPut(Stage.Aside) { mutableListOf() } += rest
     return Stage.entries.mapNotNull { s -> runs[s]?.let { Run(s, it) } }
+}
+
+/**
+ * The desktop sidebar's project groups (`sessionGroups` in Sidebar.tsx): Pinned leads,
+ * then one run per project in [order], nests strongest-stage first inside it and
+ * set-aside nests last, flagged aside.
+ */
+fun projectRuns(
+    list: List<Entry>,
+    now: Long = System.currentTimeMillis(),
+    pins: Boolean = true,
+    stage: (Entry) -> Stage,
+    group: (Entry) -> GroupInfo,
+    order: List<String>,
+): List<ProjectRun> {
+    val (pinned, unpinned) = if (pins) splitPinned(list) else emptyList<Entry>() to list
+    val (aside, active) = splitAside(unpinned, now)
+    val out = mutableListOf<ProjectRun>()
+    val pinnedRows = nests(pinned).flatten()
+    if (pinnedRows.isNotEmpty()) out += ProjectRun("pinned", "Pinned", false, false, pinnedRows)
+    fun strongest(rows: List<ListRow>) = rows.minOf { stage(Entry(it.key, it.item)) }
+    val held = nests(active).sortedBy { strongest(it).ordinal }
+    val rest = nests(aside).map { nest -> nest.map { it.copy(aside = true) } }
+    val byKey = mutableMapOf<String, ProjectRun>()
+    val seen = mutableListOf<String>()
+    for (nest in held + rest) {
+        val g = group(Entry(nest[0].key, nest[0].item))
+        val run = byKey[g.key] ?: ProjectRun(g.key, g.label, g.collapsed, g.attached, emptyList()).also {
+            byKey[g.key] = it; seen += g.key
+        }
+        byKey[g.key] = run.copy(rows = run.rows + nest)
+    }
+    fun rank(k: String): Int =
+        if (k.isEmpty()) Int.MAX_VALUE else order.indexOf(k).takeIf { it >= 0 } ?: (order.size + seen.indexOf(k))
+    out += seen.sortedBy { rank(it) }.map { byKey.getValue(it) }
+    return out
 }
 
 /**

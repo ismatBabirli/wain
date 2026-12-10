@@ -40,6 +40,15 @@ struct SessionList: View {
     @State private var listPage: ListPage?
     /// The row whose Delete is waiting on its confirm.
     @State private var deleting: ListRow?
+    /// Project headers' frames, for judging where a dragged header lands (#453).
+    @State private var headerFrames: [String: CGRect] = [:]
+    @State private var dragKey: String?
+    @State private var dragDy: CGFloat = 0
+    @State private var dragTargetKey: String?
+    @State private var dragAfter = false
+    /// The group being renamed, and the name in the field.
+    @State private var renaming: SessionGroupRun?
+    @State private var renameText = ""
 
     private static let pageSize = 40
 
@@ -49,17 +58,39 @@ struct SessionList: View {
                 set: { key in if let key { nav.open(.session(key)) } })
     }
 
-    /// The runs cut to their first `limit` rows, a nest never split across the cut.
-    private func page(_ runs: [(stage: Stage, rows: [ListRow])], _ limit: Int) -> [(stage: Stage, rows: [ListRow])] {
+    /// The groups cut to their first `limit` visible rows, a nest never split
+    /// across the cut. A collapsed group's rows are not visible, so they do
+    /// not spend the page.
+    private func page(_ groups: [SessionGroupRun], _ limit: Int, relaxed: Bool) -> [SessionGroupRun] {
         var left = limit
-        var out: [(stage: Stage, rows: [ListRow])] = []
-        for run in runs where left > 0 {
-            var end = min(left, run.rows.count)
-            while end < run.rows.count && run.rows[end].depth > 0 { end += 1 }
-            out.append((run.stage, Array(run.rows[..<end])))
-            left -= end
+        var out: [SessionGroupRun] = []
+        for group in groups {
+            var g = group
+            let visible = relaxed || !group.collapsed
+            if visible {
+                if left <= 0 { break }
+                var end = min(left, group.rows.count)
+                while end < group.rows.count && group.rows[end].depth > 0 { end += 1 }
+                g.rows = Array(group.rows[..<end])
+                left -= end
+            }
+            out.append(g)
         }
         return out
+    }
+
+    /// Where a dragged header (#453) would land: beside the header its middle
+    /// has crossed, judged on the frames measured at rest.
+    private func dragPlace(_ key: String, translation: CGFloat) {
+        guard let mine = headerFrames[key] else { return }
+        let mid = mine.midY + translation
+        let others = headerFrames.filter { $0.key != key }.sorted { $0.value.midY < $1.value.midY }
+        let past = others.filter { mid > $0.value.midY }
+        if past.count >= others.count, let last = others.last {
+            dragTargetKey = last.key; dragAfter = true
+        } else if past.count < others.count {
+            dragTargetKey = others[past.count].key; dragAfter = false
+        }
     }
 
     var body: some View {
@@ -70,9 +101,12 @@ struct SessionList: View {
         // A picked project that left the list narrows nothing.
         let filter = only ?? (names.contains { $0 == project } ? project : nil)
         let all = mode == .drafts ? [] : store.runs(project: filter, settled: mode == .settled, servers: machines)
-        // Paged: only the first `shown` rows are drawn, more as the last one comes on screen.
-        let runs = page(all, shown)
-        let more = runs.reduce(0) { $0 + $1.rows.count } < all.reduce(0) { $0 + $1.rows.count }
+        // A picked filter relaxes every group open, as on the desktop (#453).
+        let relaxed = filter != nil
+        let visibleCount = { (g: SessionGroupRun) in (relaxed || !g.collapsed) ? g.rows.count : 0 }
+        // Paged: only the first `shown` visible rows are drawn, more as the last one comes on screen.
+        let runs = page(all, shown, relaxed: relaxed)
+        let more = runs.reduce(0) { $0 + visibleCount($1) } < all.reduce(0) { $0 + visibleCount($1) }
         // Nested where its parent is listed anywhere: a pinned child draws at depth 0 still holding the link.
         let listed = Set(all.flatMap { $0.rows.map(\.key) })
         let blank = mode == .live && runs.isEmpty
@@ -103,27 +137,39 @@ struct SessionList: View {
                     .padding(.leading, 14).frame(height: 44, alignment: .leading)
                     .plainRow()
             }
-            // One block per run: the gap between them is the whole signal, never a heading.
-            ForEach(Array(runs.enumerated()), id: \.element.stage) { i, run in
+            // One block per project group (#453): the header stays put while
+            // its rows hide, and the gap between blocks is the break.
+            ForEach(Array(runs.enumerated()), id: \.element.key) { i, run in
                 if i > 0 { Color.clear.frame(height: Theme.Space.l).plainRow() }
-                // The one run with a heading: nothing else on the rows says why they lead.
-                if run.stage == .pinned {
+                let folded = run.collapsed && !relaxed
+                let full = all.first { $0.key == run.key } ?? run
+                let waiting = full.rows.filter { store.isAsking($0.key) }.count
+                if dragTargetKey == run.key, dragKey != nil, !dragAfter {
+                    insertionLine
+                }
+                if run.key == "pinned" {
                     // In line with the titles: the rows' 6pt inset and 14pt rail, past this row's own 16.
                     Text("Pinned").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
                         .padding(.leading, Theme.Space.xs).padding(.bottom, Theme.Space.xs)
                         .plainRow()
+                } else {
+                    groupHeader(run, folded: folded, waiting: waiting, total: full.rows.count, machines: machines)
                 }
+                if dragTargetKey == run.key, dragKey != nil, dragAfter {
+                    insertionLine
+                }
+                if !folded {
                 ForEach(Array(run.rows.enumerated()), id: \.element.id) { j, row in
                     // Set aside fades as the desktop sidebar's does, back to full once it is the open one.
                     SessionRow(key: row.key, item: row.item, lines: elbows(run.rows, j),
-                               muted: run.stage == .aside && selection.wrappedValue != row.key)
+                               muted: row.aside && selection.wrappedValue != row.key)
                         .accessibilityAddTraits(.isButton)
                         .accessibilityAction { nav.open(.session(row.key)) }
                         .tag(row.key)
                         .sessionRow(selected: selection.wrappedValue == row.key)
                         .notifyMenu(store.chatSetting(row.key.server, row.key.id)) {
-                            RowMenu(row: row, aside: run.stage == .aside || row.item.aside == true,
-                                    inheritsPin: run.stage == .pinned && row.depth > 0 && row.item.pinned != true,
+                            RowMenu(row: row, aside: row.aside || row.item.aside == true,
+                                    inheritsPin: run.key == "pinned" && row.depth > 0 && row.item.pinned != true,
                                     nested: row.item.parentSessionId.map { listed.contains(SessionKey(server: row.key.server, id: $0)) } ?? false,
                                     opened: { nav.open(.session($0)) }, delete: { deleting = row })
                         } row: {
@@ -137,6 +183,7 @@ struct SessionList: View {
                             .listRowBackground(Color.clear)
                             .selectionDisabled()
                     }
+                }
                 }
             }
             if more {
@@ -191,6 +238,21 @@ struct SessionList: View {
                 }
             }
             .presentationBackground(Theme.page)
+        }
+        // Renaming a group is a display label only (#453); clearing the field
+        // restores the folder name.
+        .alert("Rename group", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $renameText)
+            Button("Save") {
+                let name = renameText.trimmingCharacters(in: .whitespaces)
+                if let g = renaming {
+                    Task { await store.renameProjectGroup(g.key, name: name.isEmpty ? nil : name, servers: nav.shownIds(store)) }
+                }
+                renaming = nil
+            }
+            Button("Cancel", role: .cancel) { renaming = nil }
+        } message: {
+            Text("A display label only. Clearing it restores the folder name.")
         }
         // Confirmed apart from the menu, which closes on any pick: the desktop asks in place.
         .confirmationDialog("Delete \u{201C}\(deleting?.item.title ?? "")\u{201D}?", isPresented: Binding(
@@ -255,6 +317,105 @@ struct SessionList: View {
             .buttonStyle(RowButtonStyle())
             .sessionRow(selected: false)
         }
+    }
+
+    /// Where a dragged header would land (#453).
+    private var insertionLine: some View {
+        Rectangle().fill(Theme.accent).frame(height: 2)
+            .padding(.horizontal, 14).padding(.vertical, 2)
+            .plainRow()
+    }
+
+    private var gripDots: some View {
+        HStack(spacing: 3) {
+            ForEach(0..<2) { _ in
+                VStack(spacing: 3) {
+                    ForEach(0..<3) { _ in Circle().fill(Theme.tertiary).frame(width: 3, height: 3) }
+                }
+            }
+        }
+        .frame(width: 20, height: 20)
+    }
+
+    private func dragGesture(_ key: String, machines: Set<UUID>) -> some Gesture {
+        DragGesture(minimumDistance: 6)
+            .onChanged { v in
+                dragKey = key
+                dragDy = v.translation.height
+                dragPlace(key, translation: v.translation.height)
+            }
+            .onEnded { _ in
+                if let t = dragTargetKey, t != key, dragKey == key {
+                    let after = dragAfter
+                    Task { await store.moveProjectGroup(key, beside: t, after: after, servers: machines) }
+                }
+                dragKey = nil; dragDy = 0; dragTargetKey = nil
+            }
+    }
+
+    /// A project group's header (#453): chevron, label, its waiting work when
+    /// shut, and the grip a reorder drags by. An unattached group's header is
+    /// a label only — there is no record to write a rename to.
+    @ViewBuilder
+    private func groupHeader(_ group: SessionGroupRun, folded: Bool, waiting: Int, total: Int, machines: Set<UUID>) -> some View {
+        let toggle = {
+            if group.attached { Task { await store.setProjectCollapsed(group.key, !group.collapsed, servers: machines) } }
+        }
+        HStack(spacing: 8) {
+            if group.attached {
+                Button { toggle() } label: {
+                    Image(systemName: folded ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(folded ? "Expand \(group.label) group" : "Collapse \(group.label) group")
+            }
+            if group.attached {
+                Button { toggle() } label: {
+                    Text(group.label).font(Theme.Font.footnoteStrong).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(folded ? "Expand \(group.label) group" : "Collapse \(group.label) group")
+            } else {
+                Text(group.label).font(Theme.Font.footnoteStrong).foregroundStyle(Theme.secondary).lineLimit(1)
+            }
+            if folded && waiting > 0 {
+                Circle().fill(Theme.accent).frame(width: 8, height: 8)
+                Text("\(waiting) waiting").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+            } else if folded && total > 0 {
+                Text(total == 1 ? "1 task" : "\(total) tasks").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+            }
+            Spacer(minLength: 0)
+            if group.attached {
+                gripDots
+                    .gesture(dragGesture(group.key, machines: machines))
+                    .accessibilityLabel("Drag to reorder \(group.label) group")
+            }
+        }
+        .padding(.leading, group.attached ? 6 : 14)
+        .padding(.trailing, Theme.Space.m)
+        .frame(minHeight: 32)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .offset(y: dragKey == group.key ? dragDy : 0)
+        .zIndex(dragKey == group.key ? 1 : 0)
+        .background {
+            ZStack {
+                if dragKey == group.key { Theme.card }
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { headerFrames[group.key] = geo.frame(in: .global) }
+                        .onChange(of: geo.frame(in: .global)) { _, f in headerFrames[group.key] = f }
+                }
+            }
+        }
+        .contextMenu {
+            if group.attached {
+                Button(group.collapsed ? "Expand group" : "Collapse group") { toggle() }
+                Button("Rename…") { renameText = group.label; renaming = group }
+            }
+        }
+        .plainRow()
     }
 
     /// Every connected server's drafts, newest first. A server whose read fails keeps what it last

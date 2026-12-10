@@ -237,6 +237,10 @@ data class PrListing(
 data class Project(
     val path: String,
     val name: String,
+    /** The reader's group label (#453); null from a server too old to send one. */
+    val displayName: String? = null,
+    /** Whether the group is collapsed (#453), absent where expanded. */
+    val collapsed: Boolean = false,
     val lastSelected: String = "",
     val remote: String? = null,
     val space: String? = null,

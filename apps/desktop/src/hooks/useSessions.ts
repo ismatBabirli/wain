@@ -1,6 +1,6 @@
 import { codexApprovalOptions, dispatchTaskPrompt, setCodexApproval, type ApprovalOptions } from "@/lib/codexApproval";
 import { CANCELLED, invoke, listen, LOCAL, noteSession, qualify, qualifyRecord, serverOfPath, serverOfSession, type ServerId } from "@/lib/transport";
-import { inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
+import { groupProjects, inheritGroupPrefs, inheritSpaces, keyOfPath, projectKey } from "@/lib/projectGroups";
 import { botsOf, botSpaceNames, botSpacesOf, isBotPath, keepBots, refreshBots, refreshBotSpaces, useBots } from "@/lib/bots";
 import { mergeFrom, remoteServers, serverConnected, serverName, subscribeServers, wokenBySend } from "@/lib/servers";
 import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network";
@@ -416,7 +416,7 @@ export function useSessions() {
     const [fastState, setFastState] = useState(() => prefs.fast);
     const [projects, setProjects] = useState<Project[]>([]);
     const [projectOrder, setProjectOrder] = useLocalStorage<string[]>(PROJECT_ORDER_KEY, []);
-    const orderedProjects = useMemo(() => inheritSpaces(orderProjects(projects, projectOrder)), [projects, projectOrder]);
+    const orderedProjects = useMemo(() => inheritGroupPrefs(inheritSpaces(orderProjects(projects, projectOrder))), [projects, projectOrder]);
     const [projectPath, setProjectPath] = useState<string | null>(null);
     // Derived from the selected project, not a preference — refetched on switch
     // and never persisted.
@@ -790,6 +790,67 @@ const moveProject = async (path: string, delta: number) => {
     setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
   } catch (e) {
     setError(String(e));
+  }
+};
+
+// A group's label and collapsed state are filed per checkout (#453), so a
+// write goes to every checkout the reader can reach — the moved path itself
+// first, then its siblings, one answer at a time like `setProjectSpace`. A
+// dropped machine keeps its old value and inherits the first sibling's.
+const forEachGroupCheckout = async (path: string, command: string, args: Record<string, unknown>) => {
+  const key = keyOfPath(projects, path);
+  const targets = projects.filter(
+    (p) => p.path === path || (projectKey(p) === key && serverConnected(serverOfPath(p.path))),
+  );
+  for (const target of targets) {
+    try {
+      const list = await invoke<Project[]>(command, { path: target.path, ...args });
+      setProjects((prev) => mergeFrom(prev, serverOfPath(target.path), list, pathOfProject));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+};
+
+const renameProjectGroup = (path: string, name: string | null) =>
+  forEachGroupCheckout(path, "rename_project", { name });
+
+const setProjectCollapsedGroup = (path: string, collapsed: boolean) =>
+  forEachGroupCheckout(path, "set_project_collapsed", { collapsed });
+
+// Dragging a group header to `targetKey` (#453): the local order takes the
+// group as one block, then each server's own list takes the same places, one
+// checkout at a time — measured against that server's share, which another
+// client may have arranged differently.
+const moveProjectGroup = async (key: string, targetKey: string, after: boolean) => {
+  const groups = groupProjects(orderedProjects);
+  const keys = groups.map((g) => g.key);
+  const from = keys.indexOf(key);
+  let to = keys.indexOf(targetKey);
+  if (from < 0 || to < 0) return;
+  if (after) to += 1;
+  if (to > from) to -= 1;
+  if (to === from) return;
+  const byKey = new Map(groups.map((g) => [g.key, g]));
+  const nextKeys = [...keys];
+  nextKeys.splice(to, 0, ...nextKeys.splice(from, 1));
+  const paths = nextKeys.flatMap((k) => byKey.get(k)!.checkouts.map((p) => p.path));
+  setProjectOrder(paths);
+  for (const server of new Set(paths.map(serverOfPath))) {
+    const target = paths.filter((p) => serverOfPath(p) === server);
+    let share = projects.filter((p) => serverOfPath(p.path) === server).map((p) => p.path);
+    for (let i = 0; i < target.length; i++) {
+      const path = target[i];
+      const cur = share.indexOf(path);
+      if (cur < 0 || cur === i) continue;
+      try {
+        const list = await invoke<Project[]>("move_project", { path, delta: i - cur });
+        setProjects((prev) => mergeFrom(prev, server, list, pathOfProject));
+        share.splice(i, 0, ...share.splice(cur, 1));
+      } catch (e) {
+        setError(String(e));
+      }
+    }
   }
 };
 
@@ -4817,6 +4878,6 @@ const turnStatsView = turnLive
     ? { settled: settledStats }
     : null;
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, renameProjectGroup, setProjectCollapsedGroup, moveProjectGroup, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

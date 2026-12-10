@@ -33,6 +33,18 @@ pub struct Project {
     /// Folder name as of attaching. Cached so a project whose directory was
     /// since renamed or removed still has a label.
     pub name: String,
+    /// The reader's label for this project's group (#453), or `None` to read as
+    /// [`Project::name`]. Display only: renaming never touches the path or repo,
+    /// and a blank rename clears back to the folder name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display_name: Option<String>,
+    /// Whether the project's group is collapsed in the session lists (#453).
+    /// `None` from files written before grouping existed, which read expanded;
+    /// collapsing back writes `None` again rather than a stored false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub collapsed: Option<bool>,
     /// Which space the project belongs to, or `None` for one nobody filed.
     /// The tag is the whole record of a space — there is no spaces file — so a
     /// space exists exactly while some project names it, and the last project
@@ -183,6 +195,8 @@ pub async fn add_project(path: &str) -> Result<Vec<Project>, Fail> {
         Some(existing) => existing.last_selected = now,
         None => projects.push(Project {
             name: basename(&path),
+            display_name: None,
+            collapsed: None,
             path,
             space: None,
             remote: None,
@@ -248,6 +262,63 @@ pub async fn set_project_space(path: &str, space: Option<String>) -> Result<Vec<
     write_projects(&projects).await?;
 
     Ok(with_remotes(projects))
+}
+
+/// Sets a project's group label (#453), or clears it back to the folder name
+/// with a blank one. One checkout at a time: a group spanning machines is
+/// renamed by the caller on every checkout it can reach, as a space is filed.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn rename_project(path: &str, name: Option<String>) -> Result<Vec<Project>, Fail> {
+    refresh_remotes().await;
+    let _guard = PROJECTS_LOCK.lock().await;
+    let _across = crate::store::lock_across_processes("projects.json").await;
+    let mut projects = read_projects().await?;
+
+    if rename_display(&mut projects, path, name) {
+        write_projects(&projects).await?;
+    }
+
+    Ok(with_remotes(projects))
+}
+
+/// Collapses or expands a project's group (#453), on this checkout alone.
+/// Collapsing hides rows only; sessions keep running.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn set_project_collapsed(path: &str, collapsed: bool) -> Result<Vec<Project>, Fail> {
+    refresh_remotes().await;
+    let _guard = PROJECTS_LOCK.lock().await;
+    let _across = crate::store::lock_across_processes("projects.json").await;
+    let mut projects = read_projects().await?;
+
+    if set_collapsed(&mut projects, path, collapsed) {
+        write_projects(&projects).await?;
+    }
+
+    Ok(with_remotes(projects))
+}
+
+/// The edits [`rename_project`] and [`set_project_collapsed`] make, split from
+/// the file so they can be tested. Each answers whether anything changed.
+fn rename_display(projects: &mut [Project], path: &str, name: Option<String>) -> bool {
+    let name = normalize_space(name);
+    match projects.iter_mut().find(|p| p.path == path) {
+        Some(project) if project.display_name != name => {
+            project.display_name = name;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn set_collapsed(projects: &mut [Project], path: &str, collapsed: bool) -> bool {
+    let collapsed = collapsed.then_some(true);
+    match projects.iter_mut().find(|p| p.path == path) {
+        Some(project) if project.collapsed != collapsed => {
+            project.collapsed = collapsed;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Steps a project `delta` places in the order every picker draws. Past either
@@ -627,10 +698,47 @@ mod tests {
         assert_eq!(project.space, None);
     }
 
+    #[test]
+    fn a_project_written_before_groups_existed_reads_expanded_and_unnamed() {
+        let project: Project = serde_json::from_str(
+            r#"{"path":"/a","name":"a","lastSelected":"2026-08-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(project.display_name, None);
+        assert_eq!(project.collapsed, None);
+    }
+
+    #[test]
+    fn renaming_a_group_trims_and_a_blank_clears_back_to_the_folder() {
+        let mut projects = vec![filed("/a", None), filed("/b", None)];
+
+        assert!(rename_display(&mut projects, "/a", Some(" Wain app ".into())));
+        assert_eq!(projects[0].display_name.as_deref(), Some("Wain app"));
+        assert!(!rename_display(&mut projects, "/a", Some("Wain app".into())));
+        assert!(rename_display(&mut projects, "/a", Some("  ".into())));
+        assert_eq!(projects[0].display_name, None);
+        assert!(!rename_display(&mut projects, "/missing", Some("x".into())));
+        assert_eq!(projects[1].display_name, None);
+    }
+
+    #[test]
+    fn collapsing_a_group_leaves_the_other_projects_alone() {
+        let mut projects = vec![filed("/a", None), filed("/b", None)];
+
+        assert!(set_collapsed(&mut projects, "/b", true));
+        assert_eq!(projects[0].collapsed, None);
+        assert_eq!(projects[1].collapsed, Some(true));
+        assert!(!set_collapsed(&mut projects, "/b", true));
+        assert!(!set_collapsed(&mut projects, "/missing", true));
+    }
+
     fn filed(path: &str, space: Option<&str>) -> Project {
         Project {
             path: path.into(),
             name: path.into(),
+            display_name: None,
+            collapsed: None,
             space: space.map(Into::into),
             remote: None,
             last_selected: "2026-08-01T00:00:00Z".into(),

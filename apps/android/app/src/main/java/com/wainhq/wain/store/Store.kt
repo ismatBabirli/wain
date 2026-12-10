@@ -9,13 +9,16 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.wainhq.wain.model.Entry
+import com.wainhq.wain.model.GroupInfo
 import com.wainhq.wain.model.Picks
+import com.wainhq.wain.model.ProjectRun
 import com.wainhq.wain.model.ProjectKey
 import com.wainhq.wain.model.Run
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.Stage
 import com.wainhq.wain.model.Transcript
 import com.wainhq.wain.model.pickMark
+import com.wainhq.wain.model.projectRuns
 import com.wainhq.wain.model.sessionBranch
 import com.wainhq.wain.model.stageRuns
 import com.wainhq.wain.model.toTurnStart
@@ -884,10 +887,11 @@ class Store(private val context: Context) {
     // Sessions
 
     /**
-     * What the list draws, in the desktop sidebar's runs: the live sessions or the settled ones,
-     * narrowed to one project by name — by name, so a repo on two machines is one project.
+     * What the list draws, in the desktop sidebar's project groups (#453): the live
+     * sessions or the settled ones, narrowed to one project by name — by name, so a
+     * repo on two machines is one project.
      */
-    fun runs(project: String?, settled: Boolean = false): List<Run> {
+    fun runs(project: String?, settled: Boolean = false): List<ProjectRun> {
         val chats = bots.mapValues { (_, list) -> list.map { it.path } }
         val hidden = covered
         val only = shownMachine
@@ -899,7 +903,77 @@ class Store(private val context: Context) {
                 // The index lands before the bots, and a bot's chat would draw as a task row until they do.
                 (settled || known(key.server))
         }.map { Entry(it.key, it.value) }
-        return stageRuns(list, pins = !settled) { stage(it.key, it.item) }
+        return projectRuns(list, pins = !settled, stage = { stage(it.key, it.item) },
+            group = { groupOf(it) }, order = projectGroupOrder())
+    }
+
+    /** A project's identity here, the desktop's `projectKey`: its remote, else this machine's path. */
+    private fun keyOf(p: Project, server: String) = p.remote ?: "$server|${p.path}"
+
+    /** Every checkout of the group [key], across every machine held. */
+    private fun checkouts(key: String): List<Pair<String, Project>> =
+        projects.entries.flatMap { (s, list) -> list.map { s to it } }.filter { (s, p) -> keyOf(p, s) == key }
+
+    /** The group a session belongs to, label and collapsed state inherited across checkouts. */
+    private fun groupOf(e: Entry): GroupInfo {
+        val path = e.item.projectPath
+        if (path.isEmpty()) return GroupInfo("", "No project", false, false)
+        val p = projects[e.key.server].orEmpty().firstOrNull { it.path == path }
+            ?: return GroupInfo("${e.key.server}|$path", path.trimEnd('/').substringAfterLast('/'), false, false)
+        val key = keyOf(p, e.key.server)
+        val sibs = checkouts(key).map { it.second }
+        return GroupInfo(key, sibs.firstNotNullOfOrNull { it.displayName } ?: p.name,
+            sibs.any { it.collapsed }, true)
+    }
+
+    /** Group keys in the order the shown machines' project lists first meet them. */
+    private fun projectGroupOrder(): List<String> {
+        val order = mutableListOf<String>()
+        for (s in shown) for (p in projects[s.id].orEmpty()) {
+            val k = keyOf(p, s.id)
+            if (k !in order) order += k
+        }
+        return order
+    }
+
+    /** Renames a group on every checkout it spans (#453); a blank name clears to the folder name. */
+    suspend fun renameProjectGroup(key: String, name: String?) {
+        for ((server, p) in checkouts(key)) {
+            runCatching { decodeList<Project>(call(server, "rename_project", jsonOf("path" to p.path, "name" to name))) }
+                .getOrNull()?.let { projects = projects + (server to it) }
+        }
+    }
+
+    /** Collapses or expands a group on every checkout it spans. Sessions keep running. */
+    suspend fun setProjectCollapsed(key: String, collapsed: Boolean) {
+        for ((server, p) in checkouts(key)) {
+            runCatching { decodeList<Project>(call(server, "set_project_collapsed", jsonOf("path" to p.path, "collapsed" to collapsed))) }
+                .getOrNull()?.let { projects = projects + (server to it) }
+        }
+    }
+
+    /** Moves a dragged group beside [target] (#453); each shown machine's list takes the same places. */
+    suspend fun moveProjectGroup(key: String, target: String, after: Boolean) {
+        val order = projectGroupOrder().toMutableList()
+        val from = order.indexOf(key); val t = order.indexOf(target)
+        if (from < 0 || t < 0) return
+        order.removeAt(from)
+        val at = if (after) (if (t > from) t else t + 1) else (if (t > from) t - 1 else t)
+        order.add(at.coerceIn(0, order.size), key)
+        for (s in shown) {
+            val server = s.id
+            val mine = projects[server].orEmpty()
+            if (mine.isEmpty()) continue
+            var share = mine.map { keyOf(it, server) to it.path }.toMutableList()
+            val wanted = order.flatMap { k -> share.filter { it.first == k }.map { it.second } }
+            for ((i, path) in wanted.withIndex()) {
+                val cur = share.indexOfFirst { it.second == path }
+                if (cur < 0 || cur == i) continue
+                runCatching { decodeList<Project>(call(server, "move_project", jsonOf("path" to path, "delta" to (i - cur)))) }
+                    .getOrNull()?.let { projects = projects + (server to it) }
+                share.add(i, share.removeAt(cur))
+            }
+        }
     }
 
     /** The desktop's `sessionState`: a merged PR holds its session whatever the turn says. */

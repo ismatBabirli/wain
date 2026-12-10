@@ -484,7 +484,7 @@ describe("sessionGroups", () => {
   });
 });
 
-describe("sessionGroups by stage", () => {
+describe("sessionGroups live, by project", () => {
   /// The live reading the sidebar hands in. A session named in `asking` is one
   /// holding a permission card or a question, whatever the backend calls it.
   /// `prs` marks a session's branch — every test item's branch is its own id.
@@ -512,7 +512,7 @@ describe("sessionGroups by stage", () => {
   const ready: Partial<PrMark> = { mergeStateStatus: "CLEAN" };
   const running: Partial<PrMark> = { checksState: "RUNNING" };
 
-  it("splits the list into stages, strongest first", () => {
+  it("orders a project's nests strongest state first, newest within a state", () => {
     const items = [
       item("idle", "2026-01-09T00:00:00Z"),
       item("busy", "2026-01-08T00:00:00Z"),
@@ -568,17 +568,30 @@ describe("sessionGroups by stage", () => {
         ),
       ),
     ).toEqual([
-      ["asking", ["ask", "ask2"]],
-      ["completed", ["done", "done2"]],
-      ["idle", ["idle", "busy"]],
-      ["unreadPr", ["donePr"]],
-      ["pr", ["pr", "ready", "busyPr"]],
-      ["checks", ["checks", "busyChecks"]],
-      ["merged", ["merged", "doneMerged", "busyMerged"]],
+      [
+        "/repo",
+        [
+          "ask",
+          "ask2",
+          "done",
+          "done2",
+          "idle",
+          "busy",
+          "donePr",
+          "pr",
+          "ready",
+          "busyPr",
+          "checks",
+          "busyChecks",
+          "merged",
+          "doneMerged",
+          "busyMerged",
+        ],
+      ],
     ]);
   });
 
-  it("stages a dismissed PR's session as if it had none (#451)", () => {
+  it("ranks a dismissed PR's session as if it had none (#451)", () => {
     const gone = (
       sessionId: string,
       modified: string,
@@ -605,16 +618,11 @@ describe("sessionGroups by stage", () => {
           }),
         ),
       ),
-    ).toEqual([
-      ["completed", ["goneMerged"]],
-      ["idle", ["gonePr"]],
-      ["merged", ["kept"]],
-    ]);
+    ).toEqual([["/repo", ["goneMerged", "gonePr", "kept"]]]);
   });
 
-  it("folds neighbouring single-row PR stages under one break", () => {
-    // `pr` holds two rows, so it keeps its own break and cuts the run; the lone
-    // stages either side of the empty one still touch on screen.
+  it("keeps neighbouring single-row states in rank order, unfused", () => {
+    // Inside one project there is no break to share: rank alone places them.
     const items = [
       item("donePr", "2026-01-06T00:00:00Z"),
       item("pr", "2026-01-05T00:00:00Z"),
@@ -632,22 +640,15 @@ describe("sessionGroups by stage", () => {
     });
 
     expect(shape(sessionGroups(items, [], reading))).toEqual([
-      ["idle", ["idle"]],
-      ["unreadPr", ["donePr"]],
-      ["pr", ["pr", "pr2"]],
-      ["checks", ["checks", "merged"]],
+      ["/repo", ["idle", "donePr", "pr", "pr2", "checks", "merged"]],
     ]);
 
-    // Without the middle stage the three lone ones run together.
     expect(
       shape(sessionGroups(items.filter((i) => !i.sessionId.startsWith("pr")), [], reading)),
-    ).toEqual([
-      ["idle", ["idle"]],
-      ["unreadPr", ["donePr", "checks", "merged"]],
-    ]);
+    ).toEqual([["/repo", ["idle", "donePr", "checks", "merged"]]]);
   });
 
-  it("shares one break where needs-you and unread are a single row each", () => {
+  it("leads a project with needs-you, then unread", () => {
     const items = [
       item("ask", "2026-01-04T00:00:00Z"),
       item("done", "2026-01-03T00:00:00Z"),
@@ -655,8 +656,7 @@ describe("sessionGroups by stage", () => {
     ];
 
     expect(shape(sessionGroups(items, [], live({ done: "completed" }, ["ask"])))).toEqual([
-      ["asking", ["ask", "done"]],
-      ["idle", ["idle"]],
+      ["/repo", ["ask", "done", "idle"]],
     ]);
   });
 
@@ -675,14 +675,10 @@ describe("sessionGroups by stage", () => {
           live({ b: "completed" }, ["a"], { a: ready, b: running, c: { isDraft: true } }),
         ),
       ),
-    ).toEqual([
-      ["asking", ["a"]],
-      // Two lone PR stages, so they share a break; `b` leads as the unread one.
-      ["unreadPr", ["b", "c"]],
-    ]);
+    ).toEqual([["/repo", ["a", "b", "c"]]]);
   });
 
-  it("puts every project's rows in one stage, under no project", () => {
+  it("puts each project's rows under its own heading, in project order", () => {
     const items = [
       item("a-idle", "2026-01-03T00:00:00Z", null, "/a"),
       item("b-ask", "2026-01-02T00:00:00Z", null, "/b"),
@@ -694,12 +690,12 @@ describe("sessionGroups by stage", () => {
         sessionGroups(items, [project("/a"), project("/b")], live({}, ["b-ask", "a-ask"])),
       ),
     ).toEqual([
-      ["asking", ["b-ask", "a-ask"]],
-      ["idle", ["a-idle"]],
+      ["/a", ["a-ask", "a-idle"]],
+      ["/b", ["b-ask"]],
     ]);
   });
 
-  it("sinks set-aside and stale rows to the end", () => {
+  it("closes each project with its set-aside and stale rows, flagged aside", () => {
     vi.setSystemTime(new Date("2026-01-10T00:00:00Z"));
     const items = [
       // Set aside by the reader: goes, and its fresh child stays behind.
@@ -717,9 +713,15 @@ describe("sessionGroups by stage", () => {
       item("leaf", "2026-01-09T00:00:00Z", "mid"),
     ];
     try {
-      expect(shape(sessionGroups(items, [], live({ parked: "completed" })))).toEqual([
-        ["idle", ["parkedKid", "leaf", "fresh", "old", "kid", "gran"]],
-        ["aside", ["parked", "mid", "stale", "oldKid"]],
+      const groups = sessionGroups(items, [], live({ parked: "completed" }));
+      expect(shape(groups)).toEqual([
+        ["/repo", ["parkedKid", "leaf", "fresh", "old", "kid", "gran", "parked", "mid", "stale", "oldKid"]],
+      ]);
+      expect(groups[0].rows.filter((r) => r.aside).map((r) => r.item.sessionId)).toEqual([
+        "parked",
+        "mid",
+        "stale",
+        "oldKid",
       ]);
       // The settled list is a history, and draws no stage at all.
       expect(sessionGroups(items, [], undefined, true).map((g) => g.kind)).not.toContain(
@@ -741,8 +743,7 @@ describe("sessionGroups by stage", () => {
     ];
 
     expect(shape(sessionGroups(items, [], live({}, ["child"])))).toEqual([
-      ["asking", ["parent", "child"]],
-      ["idle", ["other"]],
+      ["/repo", ["parent", "child", "other"]],
     ]);
   });
 
@@ -752,25 +753,24 @@ describe("sessionGroups by stage", () => {
       { ...item("unread", "2026-01-01T00:00:00Z"), status: "completed" },
     ] as SessionIndexItem[];
 
-    expect(shape(sessionGroups(items, [], live({})))).toEqual([["completed", ["unread"]]]);
+    expect(shape(sessionGroups(items, [], live({})))).toEqual([["/repo", ["unread"]]]);
   });
 
-  it("leaves a list under three rows as one run", () => {
-    // The split earns its break by making a long list quicker to scan, and
-    // there is nothing to scan in two rows.
+  it("orders a short list by state too", () => {
+    // Rank is cheap and the project is already its own run; there is no
+    // threshold left to earn.
     const items = [
       item("ask", "2026-01-02T00:00:00Z"),
       item("idle", "2026-01-01T00:00:00Z"),
     ];
 
     expect(shape(sessionGroups(items, [], live({}, ["ask"])))).toEqual([
-      ["asking", ["ask", "idle"]],
+      ["/repo", ["ask", "idle"]],
     ]);
   });
 
-  it("counts rows rather than nests against the threshold", () => {
-    // Two nests, three rows. The count is what the reader sees down the left
-    // edge, so a nest of two counts as the two rows it draws.
+  it("carries a nest whole into its rank within the project", () => {
+    // Two nests: the completed one leads, the idle nest follows whole.
     const items = [
       item("parent", "2026-01-03T00:00:00Z"),
       item("child", "2026-01-02T00:00:00Z", "parent"),
@@ -778,8 +778,7 @@ describe("sessionGroups by stage", () => {
     ];
 
     expect(shape(sessionGroups(items, [], live({ done: "completed" })))).toEqual([
-      ["completed", ["done"]],
-      ["idle", ["parent", "child"]],
+      ["/repo", ["done", "parent", "child"]],
     ]);
   });
 
@@ -804,6 +803,43 @@ describe("sessionGroups by stage", () => {
     ] as SessionIndexItem[];
 
     expect(shape(sessionGroups(items))).toEqual([["/repo", ["done", "plain"]]]);
+  });
+
+  it("keeps a collapsed project's rows in its run, flagged and unstepped", () => {
+    const items = [
+      item("a", "2026-01-02T00:00:00Z", null, "/a"),
+      item("b", "2026-01-01T00:00:00Z", null, "/b"),
+    ];
+    const projects = [
+      { path: "/a", collapsed: true } as unknown as Project,
+      project("/b"),
+    ];
+    const groups = sessionGroups(items, projects, live({}));
+    expect(
+      groups.map((g) => [
+        label(g),
+        g.kind === "project" ? g.collapsed : undefined,
+        g.rows.map((r) => r.item.sessionId),
+      ]),
+    ).toEqual([
+      ["/a", true, ["a"]],
+      ["/b", undefined, ["b"]],
+    ]);
+    expect(ids(sortSessions(items, projects, live({})))).toEqual(["b"]);
+    expect(sessionUnits(items, projects, live({})).map(ids)).toEqual([["b"]]);
+  });
+
+  it("puts sessions with no project last, under their own heading", () => {
+    const items = [
+      item("loose", "2026-01-03T00:00:00Z", null, ""),
+      item("a", "2026-01-02T00:00:00Z", null, "/a"),
+      item("gone", "2026-01-01T00:00:00Z", null, "/gone"),
+    ];
+    expect(shape(sessionGroups(items, [project("/a")], live({})))).toEqual([
+      ["/a", ["a"]],
+      ["/gone", ["gone"]],
+      ["", ["loose"]],
+    ]);
   });
 
   it("steps the same order it draws", () => {
@@ -986,7 +1022,7 @@ describe("sessionUnits", () => {
     ]);
   });
 
-  it("steps each stage, across projects", () => {
+  it("steps each project, its rows ranked within it", () => {
     const items = [
       item("idle", "2026-01-03T00:00:00Z"),
       item("done", "2026-01-02T00:00:00Z"),
@@ -995,8 +1031,8 @@ describe("sessionUnits", () => {
     ];
     const reading = live({ done: "completed", ask: "in_progress" }, ["ask"]);
     expect(unitIds(sessionUnits(items, [project("/repo"), project("/other")], reading))).toEqual([
-      ["ask", "done"],
-      ["elsewhere", "idle"],
+      ["ask", "done", "idle"],
+      ["elsewhere"],
     ]);
   });
 
