@@ -121,6 +121,14 @@ describe("inheritGroupPrefs", () => {
     expect(third.collapsed).toBe(true);
   });
 
+  it("lets the reachable checkout's expansion override a stale collapsed sibling", () => {
+    const stale = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, collapsed: true });
+    const live = checkout("/code/wain", { remote: REMOTE });
+    const [first, second] = inheritGroupPrefs([stale, live]);
+    expect(first.collapsed).toBeUndefined();
+    expect(second.collapsed).toBeUndefined();
+  });
+
   it("leaves an unrenamed, expanded project as it was", () => {
     expect(inheritGroupPrefs([here])[0]).toBe(here);
     expect(displayNameOf(here)).toBe("wain");

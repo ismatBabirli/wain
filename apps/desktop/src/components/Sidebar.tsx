@@ -648,10 +648,10 @@ export function sessionGroups(
   // group instead — strongest state first, newest within a state — so what
   // wants the reader still leads its project. Set-aside nests close their
   // project, dimmed by their row's own flag.
-  const asideNests = nestsOf(asideItems).map((nest) =>
+  const asideNests = projectSegments(nestsOf(asideItems), projects).map((nest) =>
     nest.map((row) => (row.aside ? row : { ...row, aside: true })),
   );
-  let activeNests = nestsOf(activeItems);
+  let activeNests = projectSegments(nestsOf(activeItems), projects);
   if (live) {
     const rank = (nest: SessionListRow[]) =>
       SESSION_STATES.indexOf(nestState(nest));
@@ -669,12 +669,48 @@ export function sessionGroups(
 /// and sessions with no project at all (`""`) close the list under their own
 /// heading.
 ///
-/// Grouped on the root rather than on the row: a spawned session hangs off its
-/// parent wherever its own `projectPath` points, and splitting one nest across
-/// two headings would draw a child under a parent that isn't there.
+/// Grouped on the nest segment's root: a child started explicitly in another
+/// project than its parent is split into its own segment first
+/// ([`projectSegments`]), so it draws under its own project at depth 0 rather
+/// than under a parent in a group it does not belong to.
 ///
 /// A collapsed group keeps its rows in the run — the header counts them — and
 /// the render, the walk and the rail each skip them by the flag.
+/// Each nest cut where a row's project changes (#453): a parent in one project
+/// can spawn a child explicitly in another, and grouping by the root alone
+/// would draw that child under the wrong heading — and hide it when that
+/// group collapses. Segments re-base to depth 0; rails reaching across the
+/// cut are dropped with the levels above the segment.
+function projectSegments(nests: SessionListRow[][], projects: Project[]): SessionListRow[][] {
+  const out: SessionListRow[][] = [];
+  for (const nest of nests) {
+    let seg: SessionListRow[] = [];
+    let segPath: string | null = null;
+    const flush = () => {
+      if (!seg.length) return;
+      const off = seg[0].depth;
+      out.push(
+        seg.map((row, i) => ({
+          ...row,
+          depth: row.depth - off,
+          guides: row.guides.slice(off),
+          opens: seg.slice(i + 1).some((r, j) => r.depth > row.depth && seg.slice(i + 1, i + 1 + j).every((x) => x.depth > row.depth)),
+        })),
+      );
+      seg = [];
+      segPath = null;
+    };
+    for (const row of nest) {
+      const path = leadPath(projects, row.item.projectPath);
+      if (seg.length && path !== segPath) flush();
+      segPath = path;
+      seg.push(row);
+    }
+    flush();
+  }
+  return out;
+}
+
 function projectRuns(nests: SessionListRow[][], projects: Project[]): SessionGroup[] {
   const byPath = new Map<string, SessionListRow[]>();
   for (const nest of nests) {
@@ -1482,6 +1518,7 @@ export default function Sidebar({
     const first = checkoutsOf(projects, path)[0];
     return first ? projectKey(first) : null;
   };
+  const groupKeysOrder = useMemo(() => groupProjects(projects).map((g) => g.key), [projects]);
 
   // A filtered list that comes up empty is a different fact from an empty app,
   // and saying "No tasks yet" over a filter reads as data loss. The query leads
@@ -1955,6 +1992,21 @@ export default function Sidebar({
                     onRename={
                       underProject && gkey
                         ? (name) => void onRenameProject?.(group.projectPath, name)
+                        : undefined
+                    }
+                    canMoveUp={gkey !== null && groupKeysOrder.indexOf(gkey) > 0}
+                    canMoveDown={
+                      gkey !== null &&
+                      groupKeysOrder.indexOf(gkey) >= 0 &&
+                      groupKeysOrder.indexOf(gkey) < groupKeysOrder.length - 1
+                    }
+                    onMoveStep={
+                      gkey
+                        ? (delta) => {
+                            const at = groupKeysOrder.indexOf(gkey);
+                            const target = groupKeysOrder[at + delta];
+                            if (target) void onMoveProjectGroup?.(gkey, target, delta > 0);
+                          }
                         : undefined
                     }
                     onDragStart={gkey ? startGroupDrag(gkey) : undefined}
@@ -2769,6 +2821,9 @@ function HeadingRow({
   total = 0,
   onToggleCollapse,
   onRename,
+  onMoveStep,
+  canMoveUp,
+  canMoveDown,
   onDragStart,
   dragging = false,
   dragDy = 0,
@@ -2790,6 +2845,11 @@ function HeadingRow({
   total?: number;
   onToggleCollapse?: () => void;
   onRename?: (name: string | null) => void;
+  /// The non-drag reorder (#453): one step in the project order, drawn where
+  /// the order has room for it.
+  onMoveStep?: (delta: 1 | -1) => void;
+  canMoveUp?: boolean;
+  canMoveDown?: boolean;
   onDragStart?: (e: React.PointerEvent<HTMLElement>) => void;
   dragging?: boolean;
   dragDy?: number;
@@ -2943,6 +3003,12 @@ function HeadingRow({
         </ContextMenuItem>
         <ContextMenuItem className="text-ui" onSelect={startEdit}>
           Rename…
+        </ContextMenuItem>
+        <ContextMenuItem className="text-ui" disabled={!canMoveUp} onSelect={() => onMoveStep?.(-1)}>
+          Move up
+        </ContextMenuItem>
+        <ContextMenuItem className="text-ui" disabled={!canMoveDown} onSelect={() => onMoveStep?.(1)}>
+          Move down
         </ContextMenuItem>
         <ContextMenuSeparator />
         <ContextMenuItem className="text-ui" onSelect={() => onClick?.()}>

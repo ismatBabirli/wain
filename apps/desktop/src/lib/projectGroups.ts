@@ -113,20 +113,30 @@ export function soleServer(checkouts: Project[]): ServerId | null {
 export const displayNameOf = (project: Project): string => project.displayName ?? project.name;
 
 /// A group's label and collapsed state are filed per checkout (#453), so a copy
-/// attached after the rename has neither of its own. It takes the first label
-/// among its siblings and collapses if any sibling does; its own label wins.
+/// attached after the rename has neither of its own. The first sibling on a
+/// reachable machine is authoritative, falling back to the first sibling at
+/// all: a write fans out to every reachable checkout, so an unreachable one's
+/// stale flag must not veto what the reachable ones now say.
 export function inheritGroupPrefs(projects: Project[]): Project[] {
-  const labels = new Map<string, string>();
-  const folded = new Set<string>();
-  for (const project of projects) {
-    const key = projectKey(project);
-    if (project.displayName && !labels.has(key)) labels.set(key, project.displayName);
-    if (project.collapsed) folded.add(key);
+  const byKey = new Map<string, Project[]>();
+  for (const p of projects) {
+    const key = projectKey(p);
+    byKey.set(key, [...(byKey.get(key) ?? []), p]);
+  }
+  const settled = new Map<string, { displayName?: string; collapsed?: boolean }>();
+  for (const [key, sibs] of byKey) {
+    const reachable = sibs.filter((s) => serverConnected(serverOfPath(s.path)));
+    const pool = reachable.length ? reachable : sibs;
+    settled.set(key, {
+      displayName: pool.find((s) => s.displayName)?.displayName ?? sibs.find((s) => s.displayName)?.displayName,
+      collapsed: pool[0].collapsed,
+    });
   }
   return projects.map((p) => {
-    const key = projectKey(p);
-    const displayName = p.displayName ?? labels.get(key);
-    const collapsed = folded.has(key) || undefined;
+    const pref = settled.get(projectKey(p))!;
+    const displayName =
+      serverConnected(serverOfPath(p.path)) && p.displayName ? p.displayName : pref.displayName;
+    const collapsed = pref.collapsed;
     return displayName === p.displayName && collapsed === p.collapsed
       ? p
       : { ...p, displayName, collapsed };

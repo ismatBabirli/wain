@@ -92,8 +92,31 @@ func projectRuns(_ list: [Entry], now: Date = .now, pins: Bool = true,
         out.append(SessionGroupRun(key: "pinned", label: "Pinned", collapsed: false, attached: false, lead: nil, rows: pinnedRows))
     }
     func strongest(_ rows: [ListRow]) -> Stage { rows.map { stage(($0.key, $0.item)) }.min()! }
-    let held = nests(active).sorted { strongest($0) < strongest($1) }
-    let rest = nests(aside).map { nest in nest.map { row in var r = row; r.aside = true; return r } }
+    // A nest cut where a row's project changes: a child spawned explicitly in
+    // another project draws under its own, at depth 0, not its parent's (#453 review).
+    func segments(_ list: [[ListRow]]) -> [[ListRow]] {
+        var out: [[ListRow]] = []
+        for nest in list {
+            var seg: [ListRow] = []
+            var segKey: String?
+            func flush() {
+                guard !seg.isEmpty else { return }
+                let off = seg[0].depth
+                out.append(seg.map { ListRow(key: $0.key, item: $0.item, depth: $0.depth - off, aside: $0.aside) })
+                seg = []; segKey = nil
+            }
+            for row in nest {
+                let k = group((row.key, row.item)).key
+                if !seg.isEmpty && k != segKey { flush() }
+                segKey = k
+                seg.append(row)
+            }
+            flush()
+        }
+        return out
+    }
+    let held = segments(nests(active)).sorted { strongest($0) < strongest($1) }
+    let rest = segments(nests(aside)).map { nest in nest.map { row in var r = row; r.aside = true; return r } }
     var byKey: [String: SessionGroupRun] = [:]
     var seen: [String] = []
     for nest in held + rest {

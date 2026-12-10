@@ -320,15 +320,21 @@ describe("sessionGroups", () => {
     expect(paths(sessionGroups(items, [project("/a")]))).toEqual(["/a", "/loose"]);
   });
 
-  it("keeps a spawned session under its parent's project", () => {
-    // A fork can run in another repo, and following its own path would file the
-    // child under a second heading with no parent above it.
+  it("draws a child spawned in another project under its own project", () => {
+    // Following the root alone filed the child under a heading it does not
+    // belong to, and hid it when that group collapsed (#453 review).
     const items = [
       item("parent", "2026-02-01T00:00:00Z", null, "/a"),
       item("child", "2026-01-01T00:00:00Z", "parent", "/b"),
+      item("grandchild", "2026-01-01T00:00:00Z", "child", "/b"),
     ];
 
-    expect(shape(sessionGroups(items))).toEqual([["/a", ["parent", "child"]]]);
+    const groups = sessionGroups(items);
+    expect(shape(groups)).toEqual([
+      ["/a", ["parent"]],
+      ["/b", ["child", "grandchild"]],
+    ]);
+    expect(groups[1].rows.map((r) => r.depth)).toEqual([0, 1]);
   });
 
   it("opens no group for a project with no session", () => {

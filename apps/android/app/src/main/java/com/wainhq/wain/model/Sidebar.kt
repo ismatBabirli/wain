@@ -89,8 +89,30 @@ fun projectRuns(
     val pinnedRows = nests(pinned).flatten()
     if (pinnedRows.isNotEmpty()) out += ProjectRun("pinned", "Pinned", false, false, pinnedRows)
     fun strongest(rows: List<ListRow>) = rows.minOf { stage(Entry(it.key, it.item)) }
-    val held = nests(active).sortedBy { strongest(it).ordinal }
-    val rest = nests(aside).map { nest -> nest.map { it.copy(aside = true) } }
+    // A nest cut where a row's project changes: a child spawned explicitly in
+    // another project draws under its own, at depth 0, not its parent's (#453 review).
+    fun segments(list: List<List<ListRow>>): List<List<ListRow>> {
+        val out = mutableListOf<List<ListRow>>()
+        for (nest in list) {
+            var seg = mutableListOf<ListRow>()
+            var segKey: String? = null
+            fun flush() {
+                if (seg.isEmpty()) return
+                val off = seg[0].depth
+                out += seg.map { if (off == 0) it else it.copy(depth = it.depth - off) }
+                seg = mutableListOf(); segKey = null
+            }
+            for (row in nest) {
+                val k = group(Entry(row.key, row.item)).key
+                if (seg.isNotEmpty() && k != segKey) flush()
+                segKey = k; seg += row
+            }
+            flush()
+        }
+        return out
+    }
+    val held = segments(nests(active)).sortedBy { strongest(it).ordinal }
+    val rest = segments(nests(aside)).map { nest -> nest.map { it.copy(aside = true) } }
     val byKey = mutableMapOf<String, ProjectRun>()
     val seen = mutableListOf<String>()
     for (nest in held + rest) {

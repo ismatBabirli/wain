@@ -255,9 +255,11 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                 }
                 var left = shown
                 runs.forEachIndexed { r, run ->
-                    if (left <= 0) return@forEachIndexed
-                    if (r > 0) item("gap-$r") { Spacer(Modifier.height(16.dp)) }
                     val folded = run.collapsed && filter == null
+                    // A collapsed header draws even past the page: it spends no
+                    // rows, and skipping it would strand it unexpandable (#453 review).
+                    if (left <= 0 && !folded) return@forEachIndexed
+                    if (r > 0) item("gap-$r") { Spacer(Modifier.height(16.dp)) }
                     val waiting = run.rows.count { store.isAsking(it.key) }
                     if (dragTarget == run.key && dragKey != null && !dragAfter) item("insert-before-${run.key}") {
                         Box(Modifier.padding(horizontal = 14.dp, vertical = 2.dp).height(2.dp).background(Wain.accent))
@@ -288,7 +290,11 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                                 val k = dragKey; val t = dragTarget; val a = dragAfter
                                 dragKey = null; dragDy = 0f; dragTarget = null
                                 if (k != null && t != null && t != k) scope.launch { store.moveProjectGroup(k, t, a) }
-                            })
+                            },
+                            onDragCancel = { dragKey = null; dragDy = 0f; dragTarget = null },
+                            onMoveStep = { scope.launch { store.moveGroupStep(run.key, it) } },
+                            canUp = store.projectGroupOrder().indexOf(run.key) > 0,
+                            canDown = store.projectGroupOrder().indexOf(run.key).let { at -> at >= 0 && at < store.projectGroupOrder().size - 1 })
                     }
                     if (dragTarget == run.key && dragKey != null && dragAfter) item("insert-after-${run.key}") {
                         Box(Modifier.padding(horizontal = 14.dp, vertical = 2.dp).height(2.dp).background(Wain.accent))
@@ -364,9 +370,17 @@ private fun ProjectHeader(
     onFrame: (Float) -> Unit,
     onDragChanged: (Float) -> Unit,
     onDragEnd: () -> Unit,
+    onDragCancel: () -> Unit,
+    onMoveStep: (Int) -> Unit,
+    canUp: Boolean,
+    canDown: Boolean,
 ) {
     var menu by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxWidth().onGloballyPositioned { onFrame(it.boundsInRoot().center.y) }) {
+    Box(
+        Modifier.fillMaxWidth().then(
+            if (run.attached) Modifier.onGloballyPositioned { onFrame(it.boundsInRoot().center.y) } else Modifier
+        )
+    ) {
         Row(
             Modifier.fillMaxWidth().height(36.dp)
                 .offset { IntOffset(0, if (dragging) dragDy.roundToInt() else 0) }
@@ -398,7 +412,7 @@ private fun ProjectHeader(
                         detectDragGesturesAfterLongPress(
                             onDragStart = { total = 0f },
                             onDragEnd = onDragEnd,
-                            onDragCancel = onDragEnd,
+                            onDragCancel = onDragCancel,
                         ) { change, amount ->
                             change.consume()
                             total += amount.y
@@ -426,6 +440,16 @@ private fun ProjectHeader(
                 DropdownMenuItem(
                     { Text("Rename…", style = Wain.Font.body) },
                     { menu = false; onRename() },
+                )
+                DropdownMenuItem(
+                    { Text("Move up", style = Wain.Font.body) },
+                    { menu = false; onMoveStep(-1) },
+                    enabled = canUp,
+                )
+                DropdownMenuItem(
+                    { Text("Move down", style = Wain.Font.body) },
+                    { menu = false; onMoveStep(1) },
+                    enabled = canDown,
                 )
             }
         }

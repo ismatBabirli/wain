@@ -1214,7 +1214,7 @@ final class Store {
                 && (servers?.contains(key.server) ?? true)
         }.map { (key: $0.key, item: $0.value) }
         return projectRuns(list, pins: !settled, stage: { stage($0.key, $0.item) },
-                           group: { groupOf($0) }, order: projectGroupOrder(servers))
+                           group: { groupOf($0, servers: servers) }, order: projectGroupOrder(servers))
     }
 
     /// A project's identity here, the desktop's `projectKey`: its remote where
@@ -1232,27 +1232,52 @@ final class Store {
     }
 
     /// The group a session belongs to: its project's label and collapsed state
-    /// inherited across its checkouts, the desktop's `inheritGroupPrefs`.
-    private func groupOf(_ e: Entry) -> (key: String, label: String, collapsed: Bool, attached: Bool, lead: ProjectKey?) {
+    /// inherited across its checkouts on the shown machines, the desktop's
+    /// `inheritGroupPrefs` — the first connected checkout is authoritative, so
+    /// an unreachable one's stale flag cannot veto an expansion.
+    private func groupOf(_ e: Entry, servers: Set<UUID>? = nil) -> (key: String, label: String, collapsed: Bool, attached: Bool, lead: ProjectKey?) {
         let path = e.item.projectPath
         if path.isEmpty { return ("", "No project", false, false, nil) }
         guard let p = (projects[e.key.server] ?? []).first(where: { $0.path == path }) else {
             return ("\(e.key.server.uuidString)|\(path)", (path as NSString).lastPathComponent, false, false, ProjectKey(server: e.key.server, path: path))
         }
         let key = keyOf(p, e.key.server)
-        let sibs = checkouts(of: key).map(\.project)
-        let label = sibs.compactMap { $0.displayName }.first ?? p.name
-        return (key, label, sibs.contains { $0.collapsed == true }, true, ProjectKey(server: e.key.server, path: path))
+        var sibs = checkouts(of: key, servers: servers)
+        if sibs.isEmpty { sibs = checkouts(of: key) }
+        let pool = sibs.filter { serverState[$0.server] == .connected }
+        let authority = (pool.isEmpty ? sibs : pool)
+        let connected = serverState[e.key.server] == .connected
+        let label = (connected ? p.displayName : nil)
+            ?? authority.lazy.compactMap(\.project.displayName).first
+            ?? sibs.lazy.compactMap(\.project.displayName).first
+            ?? p.name
+        return (key, label, authority.first?.project.collapsed == true, true, ProjectKey(server: e.key.server, path: path))
     }
 
-    /// Group keys in the order the shown machines' project lists first meet them.
-    private func projectGroupOrder(_ servers: Set<UUID>? = nil) -> [String] {
+    /// The merged group order as this device last arranged it (#453 review):
+    /// a per-host list cannot express A on one host ordered against B on
+    /// another, so the merged order persists here, as the desktop's does.
+    private var storedGroupOrder: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "wain.projectGroupOrder") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "wain.projectGroupOrder") }
+    }
+
+    /// Group keys: the stored merged order first, then any group the shown
+    /// machines' project lists first meet afterward.
+    func projectGroupOrder(_ servers: Set<UUID>? = nil) -> [String] {
         let shown = servers ?? Set(projects.keys)
-        var order: [String] = []
+        var order = storedGroupOrder.filter { !$0.isEmpty }
         for s in self.servers.map(\.id) where shown.contains(s) {
             for p in projects[s] ?? [] where !order.contains(keyOf(p, s)) { order.append(keyOf(p, s)) }
         }
         return order
+    }
+
+    /// One step in the merged order, for the header menu's Move up/down.
+    func moveGroupStep(_ key: String, _ delta: Int, servers: Set<UUID>? = nil) async {
+        let order = projectGroupOrder(servers)
+        guard let from = order.firstIndex(of: key), order.indices.contains(from + delta) else { return }
+        await moveProjectGroup(key, beside: order[from + delta], after: delta > 0, servers: servers)
     }
 
     /// Renames a group on every checkout it spans (#453); a blank name clears
@@ -1284,6 +1309,7 @@ final class Store {
         order.remove(at: from)
         let at = after ? (t > from ? t : t + 1) : (t > from ? t - 1 : t)
         order.insert(key, at: max(0, min(at, order.count)))
+        storedGroupOrder = order
         let shown = servers ?? Set(projects.keys)
         for s in self.servers.map(\.id) where shown.contains(s) {
             var share = (projects[s] ?? []).map { (keyOf($0, s), $0.path) }

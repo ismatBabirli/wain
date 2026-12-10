@@ -402,10 +402,12 @@ struct SessionList: View {
         .background {
             ZStack {
                 if dragKey == group.key { Theme.card }
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear { headerFrames[group.key] = geo.frame(in: .global) }
-                        .onChange(of: geo.frame(in: .global)) { _, f in headerFrames[group.key] = f }
+                if group.attached {
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { headerFrames[group.key] = geo.frame(in: .global) }
+                            .onChange(of: geo.frame(in: .global)) { _, f in headerFrames[group.key] = f }
+                    }
                 }
             }
         }
@@ -413,6 +415,12 @@ struct SessionList: View {
             if group.attached {
                 Button(group.collapsed ? "Expand group" : "Collapse group") { toggle() }
                 Button("Rename…") { renameText = group.label; renaming = group }
+                let order = store.projectGroupOrder(machines)
+                let at = order.firstIndex(of: group.key)
+                Button("Move up") { Task { await store.moveGroupStep(group.key, -1, servers: machines) } }
+                    .disabled(at == nil || at == 0)
+                Button("Move down") { Task { await store.moveGroupStep(group.key, 1, servers: machines) } }
+                    .disabled(at == nil || at == order.count - 1)
             }
         }
         .plainRow()

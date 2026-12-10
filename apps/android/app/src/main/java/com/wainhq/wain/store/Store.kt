@@ -910,9 +910,10 @@ class Store(private val context: Context) {
     /** A project's identity here, the desktop's `projectKey`: its remote, else this machine's path. */
     private fun keyOf(p: Project, server: String) = p.remote ?: "$server|${p.path}"
 
-    /** Every checkout of the group [key], across every machine held. */
-    private fun checkouts(key: String): List<Pair<String, Project>> =
-        projects.entries.flatMap { (s, list) -> list.map { s to it } }.filter { (s, p) -> keyOf(p, s) == key }
+    /** Every checkout of the group [key], across [servers] or every machine held. */
+    private fun checkouts(key: String, servers: Set<String>? = null): List<Pair<String, Project>> =
+        projects.entries.filter { servers == null || it.key in servers }
+            .flatMap { (s, list) -> list.map { s to it } }.filter { (s, p) -> keyOf(p, s) == key }
 
     /** The group a session belongs to, label and collapsed state inherited across checkouts. */
     private fun groupOf(e: Entry): GroupInfo {
@@ -921,19 +922,42 @@ class Store(private val context: Context) {
         val p = projects[e.key.server].orEmpty().firstOrNull { it.path == path }
             ?: return GroupInfo("${e.key.server}|$path", path.trimEnd('/').substringAfterLast('/'), false, false)
         val key = keyOf(p, e.key.server)
-        val sibs = checkouts(key).map { it.second }
-        return GroupInfo(key, sibs.firstNotNullOfOrNull { it.displayName } ?: p.name,
-            sibs.any { it.collapsed }, true)
+        // Scoped to the shown machines, first connected checkout authoritative —
+        // an unreachable stale flag cannot veto an expansion (#453 review).
+        var sibs = checkouts(key, shown.map { it.id }.toSet())
+        if (sibs.isEmpty()) sibs = checkouts(key)
+        val pool = sibs.filter { serverState[it.first] == ConnState.Connected }
+        val authority = pool.ifEmpty { sibs }
+        val own = if (serverState[e.key.server] == ConnState.Connected) p.displayName else null
+        val label = own ?: authority.firstNotNullOfOrNull { it.second.displayName }
+            ?: sibs.firstNotNullOfOrNull { it.second.displayName } ?: p.name
+        return GroupInfo(key, label, authority.firstOrNull()?.second?.collapsed == true, true)
     }
 
-    /** Group keys in the order the shown machines' project lists first meet them. */
-    private fun projectGroupOrder(): List<String> {
-        val order = mutableListOf<String>()
+    /** The merged group order as this device last arranged it (#453 review):
+     * a per-host list cannot express A on one host ordered against B on
+     * another, so the merged order persists here, as the desktop's does. */
+    private var storedGroupOrder: List<String>
+        get() = prefs.getString("projectGroupOrder", null)?.split("\u0001")?.filter { it.isNotEmpty() } ?: emptyList()
+        set(value) { prefs.edit().putString("projectGroupOrder", value.joinToString("\u0001")).apply() }
+
+    /** Group keys: the stored merged order first, then any group the shown
+     * machines' project lists first meet afterward. */
+    fun projectGroupOrder(): List<String> {
+        val order = storedGroupOrder.toMutableList()
         for (s in shown) for (p in projects[s.id].orEmpty()) {
             val k = keyOf(p, s.id)
             if (k !in order) order += k
         }
         return order
+    }
+
+    /** One step in the merged order, for the header menu's Move up/down. */
+    suspend fun moveGroupStep(key: String, delta: Int) {
+        val order = projectGroupOrder()
+        val from = order.indexOf(key)
+        if (from < 0 || from + delta !in order.indices) return
+        moveProjectGroup(key, order[from + delta], after = delta > 0)
     }
 
     /** Renames a group on every checkout it spans (#453); a blank name clears to the folder name. */
@@ -960,6 +984,7 @@ class Store(private val context: Context) {
         order.removeAt(from)
         val at = if (after) (if (t > from) t else t + 1) else (if (t > from) t - 1 else t)
         order.add(at.coerceIn(0, order.size), key)
+        storedGroupOrder = order
         for (s in shown) {
             val server = s.id
             val mine = projects[server].orEmpty()
