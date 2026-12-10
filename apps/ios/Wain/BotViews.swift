@@ -820,7 +820,12 @@ struct MergeCardView: View {
                 .overlay(RoundedRectangle(cornerRadius: Theme.Radius.group, style: .continuous).strokeBorder(Theme.hairline))
             }
         }
-        .task { await store.ensureMarks(server, card.prPath) }
+        .task {
+            await store.ensureMarks(server, card.prPath)
+            // A settled task is not loaded on a fresh launch, so its dismissal
+            // cannot be read until it is; loading settled rows fills it (#451).
+            if let task, store.items[task] == nil { await store.loadSettled() }
+        }
     }
 
     /// The task where the phone can reach it: the chat's server, or for a task on

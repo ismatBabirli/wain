@@ -335,6 +335,10 @@ export function useSessions() {
     const [sessions, setSessions] = useState<SessionSnapshot[]>([]);
     const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
     const [sessionIndexItems, setSessionIndexItems] = useState<SessionIndexItem[]>([]);
+    // Dismissed PR URLs by session, accumulated across both sidebar sides and
+    // every index write: the loaded list holds one side at a time, so a
+    // settled task's dismissal otherwise has nowhere to be read from (#451).
+    const [dismissedById, setDismissedById] = useState<ReadonlyMap<string, readonly string[]>>(new Map());
     // Which side of the archived split the sidebar is showing. Not persisted:
     // archived is the exception view, so every launch starts on the active list.
     const [showArchived, setShowArchived] = useState(false);
@@ -1925,9 +1929,30 @@ const attachSession = async (sessionId: string, bot: Bot) => {
 };
 
 /// Puts a session's index entry, as the store now holds it, into both copies.
+/// Records one session's dismissed PRs in the cross-side map, skipping the
+/// write when nothing changed so index events do not churn every reader.
+const noteDismissed = (sessionId: string, urls: readonly string[]) => {
+  setDismissedById((prev) => {
+    const cur = prev.get(sessionId);
+    if (cur && cur.length === urls.length && cur.every((u, i) => u === urls[i])) return prev;
+    const next = new Map(prev);
+    next.set(sessionId, urls);
+    return next;
+  });
+};
+
+/// A list read lands whole, on either side: fold it in so the map holds the
+/// side not loaded too, until its own writes take over.
+useEffect(() => {
+  for (const i of sessionIndexItems) noteDismissed(i.sessionId, (i.dismissedPrs ?? []).map((d) => d.url));
+}, [sessionIndexItems]);
+
 /// Shared by the sidebar's own writes and by `session_changed`, which carries
 /// the ones `wain session settle` and friends make.
 const applyIndexItem = (updated: SessionIndexItem) => {
+  // Every write counts here, including one for the side not loaded: that is
+  // the only place a settled task's dismissal from another client lands.
+  noteDismissed(updated.sessionId, (updated.dismissedPrs ?? []).map((d) => d.url));
   const { sessionId } = updated;
   // The row's own server sent it, so it says where the session lives, over
   // any note a card drawing it from elsewhere left.
@@ -2216,6 +2241,7 @@ const unlinkIssue = async (sessionId: string, key: string) => {
 // Applies what a dismissal write answered with to both copies, for `applyIssues`'
 // reason: the sidebar reads the index items and the open transcript its own copy.
 const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[]) => {
+  noteDismissed(sessionId, dismissedPrs.map((d) => d.url));
   setSessionIndexItems((prev) =>
     prev.map((i) => (i.sessionId === sessionId ? { ...i, dismissedPrs } : i)),
   );
@@ -4652,6 +4678,6 @@ const turnStatsView = turnLive
     ? { settled: settledStats }
     : null;
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

@@ -366,6 +366,7 @@ function App() {
     selectedSession,
     sessions,
     sessionIndexItems,
+    dismissedById,
     statusBySession,
     unreadWorking,
     askingSessions,
@@ -4443,29 +4444,27 @@ function App() {
     if (slug) await confirmMerge(server, serverName(server), slug, via, via === LOCAL ? "this machine" : serverName(via));
   };
 
-  // Dismissed PR URLs by task, kept across either sidebar side: the loaded
-  // list holds one side at a time, so a settled task's dismissal would leave
-  // its posted merge card drawn again. A task neither side has loaded this
-  // run is asked of its server once, then kept here (#451).
-  const dismissedByTask = useRef(new Map<string, string[]>());
-  useMemo(() => {
-    for (const i of sessionIndexItems) dismissedByTask.current.set(i.sessionId, (i.dismissedPrs ?? []).map((d) => d.url));
-  }, [sessionIndexItems]);
+  // A posted card's dismissal, answered from `dismissedById` (`useSessions`
+  // keeps it across both sidebar sides and every index write, settled tasks
+  // included). A task no write has reached yet is asked of each host in turn
+  // and never cached here: the next write from any client lands in the map,
+  // changes this callback, and posted cards ask again (#451).
   const askPutAway = useCallback(
-    (taskId: string, url: string): Promise<boolean> => {
-      const known = dismissedByTask.current.get(taskId);
-      if (known) return Promise.resolve(known.includes(url));
-      return invoke<SessionIndexItem | null>("session_index_item", { sessionId: taskId }, serverOfSession(taskId))
-        .then((item) => {
-          const urls = (item?.dismissedPrs ?? []).map((d) => d.url);
-          dismissedByTask.current.set(taskId, urls);
-          return urls.includes(url);
-        })
-        .catch(() => false);
+    async (taskId: string, url: string): Promise<boolean> => {
+      const known = dismissedById.get(taskId);
+      if (known) return known.includes(url);
+      const hosts = [...new Set([serverOfSession(taskId), LOCAL, ...allServers.map((s) => s.id)])];
+      for (const host of hosts) {
+        try {
+          const item = await invoke<SessionIndexItem | null>("session_index_item", { sessionId: taskId }, host);
+          if (item) return (item.dismissedPrs ?? []).some((d) => d.url === url);
+        } catch {
+          // That host cannot say; the next may.
+        }
+      }
+      return false;
     },
-    // sessionIndexItems is the memo above it: a dismissal or restore changes
-    // the answer, and a new callback is what makes posted cards ask again.
-    [sessionIndexItems],
+    [dismissedById, allServers],
   );
   const cardsReread = useRef(new Set<string>());
   const rereadQueued = useRef(false);

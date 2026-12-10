@@ -2937,6 +2937,11 @@ pub async fn auto_merge_card(
     // caches a chat answer as posted by URL, which would block the card
     // after a restore or for another task on this branch. None retries
     // later, and the app's own filter stops it calling again meanwhile (#451).
+    // Checked on a fresh find, not `task` above: `working()` awaited its own
+    // lookup and threw that row away, and a dismissal may have landed during it.
+    let Some(task) = CardTask::find(&task_id).await? else {
+        return Ok(None);
+    };
     if task.row.dismissed_prs.iter().any(|d| d.url == url) {
         return Ok(None);
     }
