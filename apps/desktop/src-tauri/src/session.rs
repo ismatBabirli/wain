@@ -2514,6 +2514,22 @@ impl SessionManager {
         )
         .await?;
 
+        // A harness may run a stance other than the one asked for (OpenCode
+        // 2 builds that ignore delivered config fall back to Auto, #420):
+        // record what it actually runs on, or the pick that sent it respawns
+        // the child on every send and the composer keeps naming the old one.
+        if session.permission_mode != permission_mode {
+            record_picks(
+                session_id,
+                session.model.clone(),
+                effort,
+                session.permission_mode,
+                fast,
+                app,
+            )
+            .await?;
+        }
+
         // After the spawn, so a child that fails to start leaves the instruction
         // standing and the next send forks again. Cleared before the prompt goes
         // out for the opposite reason: from here the CLI owns a session under
