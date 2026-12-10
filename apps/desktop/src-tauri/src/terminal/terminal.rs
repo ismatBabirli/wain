@@ -354,6 +354,10 @@ struct Sub {
     /// Inside a bracketed paste: newlines are text being edited, not lines
     /// submitted, so they stamp nothing until the closing marker.
     paste: bool,
+    /// Bytes typed since the last Enter, across frames: the line a later
+    /// Enter stamps, so CommandStart can match what the shell runs. Ordinary
+    /// typing sends text and Enter in separate frames.
+    line: Vec<u8>,
 }
 
 struct Running {
@@ -409,10 +413,11 @@ struct Inner {
     /// when lines are queued into a busy shell.
     submitted: std::collections::VecDeque<Submitted>,
     submitted_seq: u64,
-    /// When the last command finished: a delivered line's freshness window
-    /// runs from when the shell became able to consume it, not from when it
-    /// was written behind a running command.
-    became_idle_at: Option<Instant>,
+    /// When the shell last became ready to consume a line — its next prompt
+    /// drawn, not merely the previous command's exit (precmd hooks run
+    /// between the two): a delivered line's freshness window runs from
+    /// here, not from when it was written behind a running command.
+    ready_at: Option<Instant>,
     next_generation: u64,
     /// When this process made the terminal: a shell still starting echoes
     /// what is typed into it above its first prompt.
@@ -566,9 +571,10 @@ impl Inner {
         self.prompt.is_none() && self.opened.elapsed() < STARTUP
     }
 
-    /// Stamps one submitted line, returning its sequence. Bounded: the
-    /// oldest entries fall off rather than the queue growing without a shell
-    /// ever acknowledging them.
+    /// Stamps one submitted line, returning its sequence. No bound: queued
+    /// entries are exactly the frames already waiting in the input worker,
+    /// so evicting one would hide work its frame still holds — delivered
+    /// ones leave by acknowledgement or expiry in `busy_terminals`.
     fn stamp_submitted(&mut self, delivered: bool, conn: u64, generation: u64, text: &str) -> u64 {
         self.submitted_seq += 1;
         let seq = self.submitted_seq;
@@ -579,9 +585,6 @@ impl Inner {
             generation,
             text: text.chars().take(128).collect(),
         });
-        while self.submitted.len() > 128 {
-            self.submitted.pop_front();
-        }
         seq
     }
 
@@ -630,7 +633,7 @@ impl Inner {
                 }
             }
         }
-        self.became_idle_at = None;
+        self.ready_at = None;
         if by == Who::Agent {
             self.agent = Some(AgentActivity { state: AgentState::Running, command: Some(text.clone()) });
         }
@@ -656,7 +659,11 @@ impl Inner {
     /// Closes the running command, leaving what the caller must do outside the lock.
     fn finish_command(&mut self, id: &str, code: Option<i32>, fx: &mut Effects) {
         let Some(command) = self.command.take() else { return };
-        self.became_idle_at = Some(Instant::now());
+        // Unintegrated shells have no precmd hooks: the exit is the ready
+        // moment. Integrated ones redraw the prompt first (PromptEnd below).
+        if !self.integrated {
+            self.ready_at = Some(Instant::now());
+        }
         // A submission made while this command ran is the *next* line's: only
         // its own acknowledgement (start_command) retires it, never this
         // command's exit.
@@ -747,6 +754,7 @@ impl Inner {
                     let text = screen.rows(0, col).nth(row as usize).unwrap_or_default();
                     self.prompt = Some(Prompt { col, text });
                     self.at_prompt = true;
+                    self.ready_at = Some(Instant::now());
                     self.user_typed = false;
                 }
                 ShellMark::CommandLine(line) => self.next_line = Some(line),
@@ -1175,7 +1183,7 @@ impl Term {
                 user_typed: false,
                 submitted: Default::default(),
                 submitted_seq: 0,
-                became_idle_at: None,
+                ready_at: None,
                 next_generation: 0,
                 opened: Instant::now(),
                 agent_read: end,
@@ -1401,7 +1409,7 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
             // pruned here, so a stale blank line at the front can never
             // consume a later command's acknowledgement.
             let busy_command = inner.command.is_some();
-            let idle_fresh = inner.became_idle_at.is_some_and(|at| at.elapsed() < SUBMITTED_FRESH);
+            let idle_fresh = inner.ready_at.is_some_and(|at| at.elapsed() < SUBMITTED_FRESH);
             let flags: Vec<bool> = inner
                 .submitted
                 .iter()
@@ -1725,9 +1733,12 @@ fn queue_input(
         // paste. Paste newlines are text still being edited — the Enter
         // after the closing marker is the submission.
         let mut paste = inner.subs.get(&conn).is_some_and(|sub| sub.paste);
+        // The line being typed, across frames: ordinary typing sends text
+        // and Enter separately, so the Enter frame alone stamps empty. The
+        // accumulated bytes are what CommandStart will report.
+        let mut line: Vec<u8> = inner.subs.get(&conn).map_or_else(Vec::new, |sub| sub.line.clone());
         let mut seqs = Vec::new();
         let mut i = 0;
-        let mut line_start = 0usize;
         while i < data.len() {
             if data[i] == 0x1b && data.get(i + 1) == Some(&b'[') {
                 if data.get(i + 2..i + 5) == Some(b"200") && data.get(i + 5) == Some(&b'~') {
@@ -1743,26 +1754,50 @@ fn queue_input(
             }
             match data[i] {
                 b'\n' => {
-                    if !paste {
-                        let text = String::from_utf8_lossy(&data[line_start..i]);
+                    if paste {
+                        if line.len() < 512 {
+                            line.push(b'\n');
+                        }
+                    } else {
+                        let text = String::from_utf8_lossy(&line);
                         seqs.push(inner.stamp_submitted(false, conn, generation, &text));
+                        line.clear();
                     }
                     i += 1;
-                    line_start = i;
                 }
                 b'\r' => {
-                    if !paste {
-                        let text = String::from_utf8_lossy(&data[line_start..i]);
+                    let following = data.get(i + 1) == Some(&b'\n');
+                    if paste {
+                        if !following && line.len() < 512 {
+                            line.push(b'\n');
+                        }
+                    } else {
+                        let text = String::from_utf8_lossy(&line);
                         seqs.push(inner.stamp_submitted(false, conn, generation, &text));
+                        line.clear();
                     }
-                    i += if data.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
-                    line_start = i;
+                    i += if following { 2 } else { 1 };
+                }
+                0x03 => {
+                    line.clear();
+                    i += 1;
+                }
+                0x7f | 0x08 => {
+                    line.pop();
+                    i += 1;
+                }
+                b if b >= 0x20 || b >= 0x80 => {
+                    if line.len() < 512 {
+                        line.push(b);
+                    }
+                    i += 1;
                 }
                 _ => i += 1,
             }
         }
         if let Some(sub) = inner.subs.get_mut(&conn) {
             sub.paste = paste;
+            sub.line = line;
         }
         (generation, seqs)
     };
@@ -1861,16 +1896,16 @@ pub fn call(
                 // refresh landing inside a paste does not turn the paste's
                 // remaining newlines into submissions. Only a fresh
                 // attachment mints a generation.
-                let (generation, paste) = match inner.subs.get(&conn) {
-                    Some(sub) => (sub.generation, sub.paste),
+                let (generation, paste, line) = match inner.subs.get(&conn) {
+                    Some(sub) => (sub.generation, sub.paste, sub.line.clone()),
                     None => {
                         inner.next_generation += 1;
-                        (inner.next_generation, false)
+                        (inner.next_generation, false, Vec::new())
                     }
                 };
                 inner.subs.insert(
                     conn,
-                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste },
+                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste, line },
                 );
                 let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
                 let info = inner.info(&term.id);
