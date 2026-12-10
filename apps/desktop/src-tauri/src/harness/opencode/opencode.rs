@@ -341,9 +341,48 @@ struct UserDenies {
 }
 
 /// JSONC to JSON: comments and trailing commas out, strings untouched.
+/// Two passes so a comment between a trailing comma and its bracket cannot
+/// hide the bracket from the comma check.
 fn strip_jsonc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut cleaned = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            cleaned.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                cleaned.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                chars.by_ref().take_while(|&ch| ch != '\n').for_each(drop);
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = '\0';
+                for ch in chars.by_ref() {
+                    if prev == '*' && ch == '/' {
+                        break;
+                    }
+                    prev = ch;
+                }
+            }
+            _ => cleaned.push(c),
+        }
+    }
+    let mut out = String::with_capacity(cleaned.len());
+    let mut chars = cleaned.chars().peekable();
     let mut in_string = false;
     let mut escaped = false;
     while let Some(c) = chars.next() {
@@ -362,19 +401,6 @@ fn strip_jsonc(text: &str) -> String {
             '"' => {
                 in_string = true;
                 out.push(c);
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                chars.by_ref().take_while(|&ch| ch != '\n').for_each(drop);
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut prev = '\0';
-                for ch in chars.by_ref() {
-                    if prev == '*' && ch == '/' {
-                        break;
-                    }
-                    prev = ch;
-                }
             }
             ',' => {
                 let mut lookahead = chars.clone();
@@ -422,7 +448,7 @@ fn collect_denies(doc: &Value, out: &mut UserDenies) {
             _ => {}
         }
     }
-    if let Some(perm) = doc["permission"].as_object() {
+    fn from_permission_obj(out: &mut UserDenies, perm: &serde_json::Map<String, Value>) {
         for (action, eff) in perm {
             match eff {
                 Value::String(e) => note(out, action, e, None),
@@ -437,7 +463,7 @@ fn collect_denies(doc: &Value, out: &mut UserDenies) {
             }
         }
     }
-    if let Some(rules) = doc["permissions"].as_array() {
+    fn from_rules_array(out: &mut UserDenies, rules: &[Value]) {
         for rule in rules {
             note(
                 out,
@@ -447,11 +473,40 @@ fn collect_denies(doc: &Value, out: &mut UserDenies) {
             );
         }
     }
+    if let Some(perm) = doc["permission"].as_object() {
+        from_permission_obj(out, perm);
+    }
+    if let Some(rules) = doc["permissions"].as_array() {
+        from_rules_array(out, rules);
+    }
+    // Per-agent denials: Wain overlays the build agent's rules, so a deny
+    // written there counts exactly like a top-level one.
+    if let Some(agents) = doc["agent"].as_object() {
+        for agent in agents.values() {
+            if let Some(perm) = agent["permission"].as_object() {
+                from_permission_obj(out, perm);
+            }
+        }
+    }
+    if let Some(agents) = doc["agents"].as_object() {
+        for agent in agents.values() {
+            if let Some(rules) = agent["permissions"].as_array() {
+                from_rules_array(out, rules);
+            }
+        }
+    }
 }
 
 async fn user_denies(session_cwd: &str) -> UserDenies {
     let mut out = UserDenies::default();
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    // The inherited OPENCODE_CONFIG file loads before Wain's overlays, so
+    // its denials are exactly the ones an allow would replace.
+    if let Ok(inherited) = std::env::var("OPENCODE_CONFIG") {
+        if !inherited.is_empty() {
+            paths.push(std::path::PathBuf::from(inherited));
+        }
+    }
     if let Some(home) = std::env::home_dir() {
         let dir = home.join(".config/opencode");
         paths.push(dir.join("opencode.json"));
@@ -488,8 +543,18 @@ fn preserve_denies(rules: &mut Value, denies: &UserDenies) {
         }
     }
     if !denies.bash_patterns.is_empty() {
-        if let Some(current) = map.get("bash").cloned() {
-            if current != json!("deny") {
+        match map.get_mut("bash") {
+            // Already a pattern map (a second pass): merge denies in place
+            // rather than nesting the map under "*".
+            Some(Value::Object(obj)) => {
+                for pattern in &denies.bash_patterns {
+                    if !obj.contains_key(pattern.as_str()) {
+                        obj.insert(pattern.clone(), json!("deny"));
+                    }
+                }
+            }
+            Some(current) if *current != json!("deny") => {
+                let current = current.clone();
                 let mut obj = serde_json::Map::new();
                 obj.insert("*".into(), current);
                 for pattern in &denies.bash_patterns {
@@ -497,6 +562,7 @@ fn preserve_denies(rules: &mut Value, denies: &UserDenies) {
                 }
                 map.insert("bash".into(), Value::Object(obj));
             }
+            _ => {}
         }
     }
 }
@@ -950,10 +1016,13 @@ async fn read_stdout(
 ) -> Result<()> {
     let mut lines = BufReader::new(stdout).lines();
     let aggregate_usage = crate::binpath::opencode_v2().await;
-    // Builds before 2.2.0 ignore delivered config (#52284); an unread
-    // version warns too, visibility over silence.
-    let config_ignored =
-        aggregate_usage && crate::binpath::opencode_version_tuple().await < (2, 2, 0);
+    // Enforcement is verified only for the 2.4.x line (its ACP captures
+    // prompt through delivered config). Older builds ignore it (#52284),
+    // 2.5.x ignored every channel in our probes, and an unread version
+    // warns too — visibility over silence.
+    let version = crate::binpath::opencode_version_tuple().await;
+    let honoring = (2, 4, 0) <= version && version < (2, 5, 0);
+    let config_ignored = !honoring && (aggregate_usage || version == (0, 0, 0));
     let mut mapper = mapper::Mapper::new(
         handles.session_id.clone(),
         seq.clone(),
@@ -1463,7 +1532,15 @@ mod tests {
         ).as_bytes()).await.unwrap();
 
         let (permission, question, other, before, done, after) = timeout(WAKE_QUIET, async {
-            let permission = events.recv().await.unwrap();
+            // The unenforced-stance notice lands at readiness on builds
+            // that ignore delivered config (this machine's 2.5.1): drain
+            // it when it comes, without requiring it.
+            let first = events.recv().await.unwrap();
+            let permission = if first["payload"]["type"] == "notice" {
+                events.recv().await.unwrap()
+            } else {
+                first
+            };
             let question = events.recv().await.unwrap();
             let other = events.recv().await.unwrap();
             assert_eq!(pending.lock().unwrap().len(), 3);
@@ -1658,6 +1735,35 @@ mod tests {
         assert_eq!(rules["bash"]["rm *"], "deny");
         assert_eq!(rules["bash"]["sudo *"], "deny");
         assert_eq!(rules["external_directory"], "ask");
+    }
+
+    #[test]
+    fn denials_survive_comments_per_agent_and_repeated_preservation() {
+        // A comment after a trailing comma must not cost the whole file.
+        let doc: Value = serde_json::from_str(&strip_jsonc(
+            r#"{
+                "permission": {"bash": "deny", // keep shell shut
+                },
+                "agent": {"build": {"permission": {"bash": {"rm *": "deny"}}}},
+            }"#,
+        ))
+        .unwrap();
+        let mut denies = UserDenies::default();
+        collect_denies(&doc, &mut denies);
+        assert_eq!(denies.blanket, ["bash"]);
+        assert_eq!(denies.bash_patterns, ["rm *"]);
+
+        // Preserving twice (v1 pass, then v2 pass) must not nest the map.
+        let mut rules = permission_rules(ApprovalPolicy::Auto);
+        let pattern_denies = UserDenies {
+            blanket: Vec::new(),
+            bash_patterns: vec!["rm *".to_string()],
+        };
+        preserve_denies(&mut rules, &pattern_denies);
+        preserve_denies(&mut rules, &pattern_denies);
+        assert_eq!(rules["bash"]["*"], "allow");
+        assert_eq!(rules["bash"]["rm *"], "deny");
+        assert!(rules["bash"].as_object().unwrap().values().all(|v| v.is_string()));
     }
 
     /// `edit` is never global while OpenCode can name its agents: it puts the
