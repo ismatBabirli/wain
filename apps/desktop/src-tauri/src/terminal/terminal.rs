@@ -1109,6 +1109,9 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
     if item.archived {
         bail!("This session is settled. Unsettle it to open a terminal.");
     }
+    if item.sleeping {
+        bail!("This session is asleep. Wake it to open a terminal.");
+    }
     let mine = of_session(session_id);
     if mine.iter().filter(|t| lock(&t.inner).running.is_some()).count() >= PER_SESSION {
         bail!("This session already has {PER_SESSION} terminals running. End one first.");
@@ -1269,6 +1272,15 @@ async fn remove(term: &Arc<Term>) {
     })
     .await;
     emit(REMOVED, json!({ "id": term.id, "sessionId": term.session_id }));
+}
+
+/// How many of the session's terminals have a command running — sleep's
+/// blocker list asks before it ends them (#396).
+pub fn running_commands(session_id: &str) -> usize {
+    of_session(session_id)
+        .iter()
+        .filter(|term| lock(&term.inner).command.is_some())
+        .count()
 }
 
 /// Settling or deleting a session ends its terminals and what they started.

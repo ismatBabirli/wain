@@ -214,6 +214,7 @@ import BoatNotice from "@/components/composer/BoatNotice";
 import { BoatBaseNotice, BoatUnreachable, CloudBanner, CloudBaseNotice, SETUP_HINT, useCloudBaseDecision } from "@/components/composer/CloudNotice";
 import CloudMachineChip from "@/components/CloudMachineChip";
 import CloudSettleDialog from "@/components/CloudSettleDialog";
+import SleepConfirmDialog from "@/components/SleepConfirmDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
@@ -5959,6 +5960,7 @@ function App() {
     <SettingsReady onReady={setSettingsReady} />
     </MountOnce>
     <CloudSettleDialog />
+    <SleepConfirmDialog />
       <WorktreeDialog
       prompt={worktreePrompt}
       onConfirm={(sessionId) => removeWorktree(sessionId)}

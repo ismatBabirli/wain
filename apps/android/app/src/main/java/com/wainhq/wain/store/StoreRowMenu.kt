@@ -24,14 +24,24 @@ suspend fun Store.setFlags(key: SessionKey, flags: Map<String, Boolean>) {
 
 /**
  * Puts a session to sleep (#396): stop its turn, tasks, agent, terminals and what they started,
- * keeping the conversation. The answer's item replaces the row, and `stopped` is shown — nothing
- * sleep interrupts goes unannounced.
+ * keeping the conversation. With work live the server stops nothing and answers `blocked`; those
+ * lines are put to the reader first, and only then is the ask repeated confirmed. The answer's
+ * item replaces the row unless a newer write already landed, and `stopped` is shown — nothing
+ * interrupted goes unannounced.
  */
-suspend fun Store.sleep(key: SessionKey) {
+suspend fun Store.sleep(key: SessionKey, confirmed: Boolean = false) {
     try {
-        val outcome = decodeOrNull<SleepOutcome>(call(key.server, "sleep_session", jsonOf("sessionId" to key.id)))
-        outcome?.item?.let { setItem(key, merged(key, it)) }
-        outcome?.stopped?.takeIf { it.isNotEmpty() }?.let { sleepNote = it.joinToString(". ") + "." }
+        val extra = if (confirmed) mapOf("confirmed" to JsonPrimitive(true)) else emptyMap()
+        val args = JsonObject(extra + ("sessionId" to JsonPrimitive(key.id)))
+        val outcome = decodeOrNull<SleepOutcome>(call(key.server, "sleep_session", args))
+        if (!confirmed && outcome?.sleeping != true && !outcome?.blocked.isNullOrEmpty()) {
+            sleepAsk = key to outcome.blocked
+            return
+        }
+        applySleepOutcome(key, outcome)
+        if (outcome?.sleeping == true) {
+            outcome.stopped.takeIf { it.isNotEmpty() }?.let { sleepNote = it.joinToString(". ") + "." }
+        }
     } catch (e: Exception) {
         lastError = e.message
     }
@@ -40,11 +50,22 @@ suspend fun Store.sleep(key: SessionKey) {
 /** Wakes a sleeping session (#396). The next send resumes it. */
 suspend fun Store.wake(key: SessionKey) {
     try {
-        decodeOrNull<SleepOutcome>(call(key.server, "wake_session", jsonOf("sessionId" to key.id)))
-            ?.item?.let { setItem(key, merged(key, it)) }
+        val outcome = decodeOrNull<SleepOutcome>(call(key.server, "wake_session", jsonOf("sessionId" to key.id)))
+        applySleepOutcome(key, outcome)
     } catch (e: Exception) {
         lastError = e.message
     }
+}
+
+/**
+ * A sleep/wake answer's item, unless a newer write already landed: sleep and wake both move
+ * `modified`, so a delayed reply loses on it.
+ */
+private fun Store.applySleepOutcome(key: SessionKey, outcome: SleepOutcome?) {
+    val item = outcome?.item ?: return
+    val current = items[key]
+    if (current != null && item.modified < current.modified) return
+    setItem(key, merged(key, item))
 }
 
 /**

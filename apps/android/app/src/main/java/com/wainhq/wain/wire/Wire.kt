@@ -194,6 +194,11 @@ data class SleepOutcome(
     val sleeping: Boolean? = null,
     /** One line per thing sleep stopped, for the reader to see. */
     val stopped: List<String> = emptyList(),
+    /**
+     * What stands in sleep's way on an unconfirmed ask (#396): the client explains these and
+     * repeats the ask confirmed, or stops nothing.
+     */
+    val blocked: List<String> = emptyList(),
     val item: SessionItem? = null,
 )
 

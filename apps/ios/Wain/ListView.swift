@@ -214,6 +214,19 @@ struct SessionList: View {
         } message: {
             Text(store.sleepNote ?? "")
         }
+        // What sleep would stop, asked before anything is interrupted (#396).
+        .alert("Sleep this session?", isPresented: Binding(
+            get: { store.sleepAsk != nil }, set: { if !$0 { store.sleepAsk = nil } }
+        )) {
+            Button("Keep awake", role: .cancel) { store.sleepAsk = nil }
+            Button("Sleep anyway", role: .destructive) {
+                let ask = store.sleepAsk
+                store.sleepAsk = nil
+                if let ask { Task { await store.sleep(ask.key, confirmed: true) } }
+            }
+        } message: {
+            Text((store.sleepAsk?.blocked ?? []).joined(separator: "\n"))
+        }
         // Again once a server comes up: a view opened before it connected read nothing from it.
         // Drafts and settled are read whatever the view, and an empty live list counts what was settled today.
         .task(id: "\(mode) \(store.live.filter { store.serverState[$0.id] == .connected }.count) \(store.draftsRevision)") {

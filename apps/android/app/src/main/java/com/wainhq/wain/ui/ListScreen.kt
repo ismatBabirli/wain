@@ -5,6 +5,7 @@ import androidx.compose.material.icons.outlined.DarkMode
 import com.wainhq.wain.store.offline
 import com.wainhq.wain.store.cloudMachine
 import com.wainhq.wain.store.chatSetting
+import com.wainhq.wain.store.sleep
 import androidx.compose.material.icons.outlined.Circle
 import com.wainhq.wain.wire.decodeList
 import com.wainhq.wain.store.DraftItem
@@ -121,6 +122,22 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
             title = { Text("Session asleep", style = Wain.Font.headline) },
             text = { Text(note, style = Wain.Font.subhead.copy(color = Wain.secondary)) },
             confirmButton = { TextButton({ store.sleepNote = null }) { Text("OK", color = Wain.secondary) } },
+        )
+    }
+    // What sleep would stop, asked before anything is interrupted (#396).
+    store.sleepAsk?.let { (askKey, blocked) ->
+        AlertDialog(
+            onDismissRequest = { store.sleepAsk = null },
+            containerColor = Wain.card,
+            title = { Text("Sleep this session?", style = Wain.Font.headline) },
+            text = { Text(blocked.joinToString("\n"), style = Wain.Font.subhead.copy(color = Wain.secondary)) },
+            confirmButton = {
+                TextButton({
+                    store.sleepAsk = null
+                    store.scope.launch { store.sleep(askKey, confirmed = true) }
+                }) { Text("Sleep anyway", color = Wain.destructive) }
+            },
+            dismissButton = { TextButton({ store.sleepAsk = null }) { Text("Keep awake", color = Wain.secondary) } },
         )
     }
     val scope = rememberCoroutineScope()

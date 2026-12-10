@@ -339,16 +339,21 @@ pub async fn set_session_need(session_id: &str, text: Option<String>) -> Result<
 }
 
 /// Marks one session sleeping or awake (#396). Sleeping also idles its
-/// status: the unread mark a turn cut by sleep would otherwise leave is not
-/// sleep's to show. Waking moves `modified`, as bringing a set-aside row back
-/// does. `None` where the session is unknown.
+/// status — the unread mark a turn cut by sleep would otherwise leave is not
+/// sleep's to show — and drops any scheduled continue: a sleeping session
+/// must not spawn its agent on a timer nobody sent. Both ways move
+/// `modified`: it is what lets a client tell a delayed sleep reply from a
+/// newer wake (or the reverse) and refuse the stale one. `None` where the
+/// session is unknown.
 pub async fn set_sleeping(session_id: &str, sleeping: bool) -> Result<Option<SessionIndexItem>> {
     update_item(session_id, |item| {
         item.sleeping = sleeping;
+        item.modified = now_rfc3339();
         if sleeping {
             item.status = SessionStatus::Idle;
-        } else {
-            item.modified = now_rfc3339();
+            item.continue_at = None;
+            item.continue_off = false;
+            item.cut = None;
         }
         item.clone()
     })

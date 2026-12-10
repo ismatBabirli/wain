@@ -27,6 +27,7 @@ import {
   startOf,
 } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
+import { askSleep } from "@/lib/sleepConfirm";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { flushSync } from "react-dom";
 import { restoreAttachments } from "@/hooks/useAttachments";
@@ -2190,21 +2191,40 @@ const setSessionFlags = async (
   }
 };
 
-/// Puts a session to sleep (#396). The server answers what sleep stopped —
-/// an interrupted turn, ended terminals — and that is shown on the session's
-/// own notice, so nothing sleep interrupts goes unreported. The item it
-/// answers with lands like any other write's.
+/// Applies a sleep/wake answer's item, unless a newer write already landed:
+/// another client can wake after this client's sleep event, and this reply —
+/// in flight since before that wake — must not apply its older row over it.
+/// Sleep and wake both move `modified`, so the stale one loses on the string.
+const applySleepOutcome = (sessionId: string, outcome: SleepOutcome) => {
+  const item = outcome.item;
+  if (!item) return;
+  const current = sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
+  if (current && item.modified < current.modified) return;
+  applyIndexItem(item);
+};
+
+/// Puts a session to sleep (#396). With work live the server stops nothing
+/// and answers the blockers; those are put to the reader first, and only an
+/// accepted ask sleeps confirmed. What sleep stopped is shown on the
+/// session's own notice either way, so nothing goes unreported.
 const sleepSession = async (sessionId: string): Promise<boolean> => {
   const fail = failUnlessLeft();
   try {
-    const outcome = await invoke<SleepOutcome>("sleep_session", { sessionId });
-    if (outcome.item) applyIndexItem(outcome.item);
-    pushNotice({
-      sessionId,
-      kind: "sleep",
-      label: "Session asleep",
-      detail: outcome.stopped.length ? outcome.stopped.join(". ") + "." : undefined,
-    });
+    let outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, confirmed: false });
+    if (!outcome.sleeping && (outcome.blocked?.length ?? 0) > 0) {
+      const go = await askSleep(outcome.blocked);
+      if (!go) return false;
+      outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, confirmed: true });
+    }
+    applySleepOutcome(sessionId, outcome);
+    if (outcome.sleeping) {
+      pushNotice({
+        sessionId,
+        kind: "sleep",
+        label: "Session asleep",
+        detail: outcome.stopped.length ? outcome.stopped.join(". ") + "." : undefined,
+      });
+    }
     return true;
   } catch (e) {
     fail(e);
@@ -2218,7 +2238,7 @@ const wakeSession = async (sessionId: string): Promise<boolean> => {
   const fail = failUnlessLeft();
   try {
     const outcome = await invoke<SleepOutcome>("wake_session", { sessionId });
-    if (outcome.item) applyIndexItem(outcome.item);
+    applySleepOutcome(sessionId, outcome);
     return true;
   } catch (e) {
     fail(e);

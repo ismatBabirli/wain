@@ -105,6 +105,9 @@ final class Store {
     /// What a sleep stopped (#396), shown once and cleared: an interrupted
     /// turn must not vanish without a word.
     var sleepNote: String?
+    /// A sleep waiting on the reader's word (#396): what it would stop,
+    /// shown before anything is interrupted.
+    var sleepAsk: (key: SessionKey, blocked: [String])?
     /// False while the device reaches no network, which every server shares.
     private(set) var online = true { didSet { dropOffline() } }
     /// A server that connected and then failed to read its sessions, by server.
@@ -1252,14 +1255,22 @@ final class Store {
     }
 
     /// Puts a session to sleep (#396): stop its turn, tasks, agent, terminals
-    /// and what they started, keeping the conversation. The answer's item
-    /// replaces the row, and `stopped` is shown — nothing sleep interrupts
-    /// goes unannounced.
-    func sleep(_ key: SessionKey) async {
+    /// and what they started, keeping the conversation. With work live the
+    /// server stops nothing and answers `blocked`; those lines are put to
+    /// the reader first, and only then is the ask repeated confirmed. The
+    /// answer's item replaces the row unless a newer write already landed,
+    /// and `stopped` is shown — nothing interrupted goes unannounced.
+    func sleep(_ key: SessionKey, confirmed: Bool = false) async {
         do {
-            let outcome = try await call(key.server, "sleep_session", ["sessionId": .string(key.id)], as: SleepOutcome.self)
-            if let item = outcome.item { items[key] = merged(key, item) }
-            if let stopped = outcome.stopped, !stopped.isEmpty {
+            var args: [String: JSON] = ["sessionId": .string(key.id)]
+            if confirmed { args["confirmed"] = .bool(true) }
+            let outcome = try await call(key.server, "sleep_session", args, as: SleepOutcome.self)
+            if !confirmed, outcome.sleeping != true, let blocked = outcome.blocked, !blocked.isEmpty {
+                sleepAsk = (key, blocked)
+                return
+            }
+            applySleepOutcome(key, outcome)
+            if outcome.sleeping == true, let stopped = outcome.stopped, !stopped.isEmpty {
                 sleepNote = stopped.joined(separator: ". ") + "."
             }
         } catch { lastError = error.localizedDescription }
@@ -1269,8 +1280,16 @@ final class Store {
     func wake(_ key: SessionKey) async {
         do {
             let outcome = try await call(key.server, "wake_session", ["sessionId": .string(key.id)], as: SleepOutcome.self)
-            if let item = outcome.item { items[key] = merged(key, item) }
+            applySleepOutcome(key, outcome)
         } catch { lastError = error.localizedDescription }
+    }
+
+    /// A sleep/wake answer's item, unless a newer write already landed:
+    /// sleep and wake both move `modified`, so a delayed reply loses on it.
+    private func applySleepOutcome(_ key: SessionKey, _ outcome: SleepOutcome) {
+        guard let item = outcome.item else { return }
+        if let current = items[key], item.modified < current.modified { return }
+        items[key] = merged(key, item)
     }
 
     /// Takes a read, finished session's unread mark back. Set here at once, ahead of the server's

@@ -154,6 +154,8 @@ class Store(private val context: Context) {
         }
     /** What a sleep stopped (#396), shown once and cleared: an interrupted turn must not vanish without a word. */
     var sleepNote by mutableStateOf<String?>(null)
+    /** A sleep waiting on the reader's word (#396): what it would stop, shown before anything is interrupted. */
+    var sleepAsk by mutableStateOf<Pair<SessionKey, List<String>>?>(null)
     /** False while the phone reaches no internet, captive portal included, which every server shares. */
     var online by mutableStateOf(true)
         private set

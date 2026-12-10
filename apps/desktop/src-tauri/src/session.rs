@@ -347,6 +347,13 @@ fn put_back(session_id: &str, held: Vec<QueuedMessage>) {
     }
 }
 
+/// How many prompts a restart left queued for `session_id` and no child has
+/// taken yet — the restored half of a queue count, disjoint from the live
+/// one a child holds (taking it removes it here).
+fn restored_queue_len(session_id: &str) -> usize {
+    RESTORED.lock().unwrap().get(session_id).map_or(0, |held| held.len())
+}
+
 /// Forgets a deleted session's queue, file and all.
 pub fn forget_queue(session_id: &str) {
     RESTORED.lock().unwrap().remove(session_id);
@@ -397,6 +404,12 @@ pub struct SendOutcome {
 /// What a sleep or a wake did (#396): the entry as written, and one line per
 /// thing sleep stopped, for a client to show. `stopped` is empty on a wake,
 /// and on a sleep that found nothing running.
+///
+/// A sleep asked for while work is live and not confirmed answers with
+/// `blocked` instead — one line per thing sleep would stop — and stops
+/// nothing. The client explains those lines and only then repeats the ask
+/// with `confirmed`, so nothing is interrupted before the reader has seen
+/// what it costs.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "events.ts")]
 #[serde(rename_all = "camelCase")]
@@ -405,6 +418,8 @@ pub struct SleepOutcome {
     pub sleeping: bool,
     #[serde(default)]
     pub stopped: Vec<String>,
+    #[serde(default)]
+    pub blocked: Vec<String>,
     pub item: Option<SessionIndexItem>,
 }
 
@@ -415,8 +430,14 @@ impl SleepOutcome {
             session_id: item.session_id.clone(),
             sleeping: item.sleeping,
             stopped,
+            blocked: Vec::new(),
             item: Some(item.clone()),
         }
+    }
+
+    /// This outcome refusing an unconfirmed sleep: `blocked` lines, nothing stopped.
+    fn blocked(item: &SessionIndexItem, blocked: Vec<String>) -> Self {
+        Self { blocked, ..Self::new(item, Vec::new()) }
     }
 }
 
@@ -3159,7 +3180,12 @@ impl SessionManager {
     /// terminals. Conversation, worktree and settings stay. The mark is
     /// written only once the stopping is verified, so a failed cleanup reads
     /// as awake rather than asleep with things still running.
-    pub async fn sleep(&self, session_id: &str, app: &Sink) -> Result<SleepOutcome> {
+    ///
+    /// Unconfirmed, live work answers `blocked` lines and stops nothing: the
+    /// caller explains them and repeats the ask with `confirmed`, so the
+    /// interruption is the reader's instructed choice, made with its cost
+    /// on the table — never a surprise discovered from the outcome.
+    pub async fn sleep(&self, session_id: &str, confirmed: bool, app: &Sink) -> Result<SleepOutcome> {
         let _lifecycle = crate::session_processes::lock(session_id).await;
         let item = get_session_index_item(session_id)
             .await?
@@ -3173,6 +3199,9 @@ impl SessionManager {
 
         // What sleep is about to stop, read before anything is touched: the
         // outcome names it, and nothing here is interrupted unannounced.
+        // `queued` counts both halves — the live queue a child holds and the
+        // one a restart restored for the next child — which never overlap:
+        // taking the restored one removes it from the map.
         let (turn, tasks, queued, pending) = match self.existing(session_id).await {
             Some(slot) => {
                 let guard = slot.lock().await;
@@ -3191,6 +3220,59 @@ impl SessionManager {
             }
             None => (false, Vec::new(), 0, 0),
         };
+        let queued = queued + restored_queue_len(session_id);
+        let mut running_terms = 0;
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        {
+            running_terms = crate::terminal::running_commands(session_id);
+        }
+
+        // What stands in sleep's way, said before anything is stopped. An
+        // idle child is not a blocker — winding it down interrupts no work,
+        // and is the ordinary sleep. An unconfirmed ask with blockers stops
+        // here; the caller explains these lines and asks again confirmed.
+        let mut blocked: Vec<String> = Vec::new();
+        if turn {
+            blocked.push("Interrupt the running turn".into());
+        }
+        if !tasks.is_empty() {
+            blocked.push(format!("Stop {} background task{}", tasks.len(), if tasks.len() == 1 { "" } else { "s" }));
+        }
+        if queued > 0 {
+            blocked.push(format!("Drop {} queued prompt{}", queued, if queued == 1 { "" } else { "s" }));
+        }
+        if pending > 0 {
+            blocked.push(format!("Drop {} unanswered question{}", pending, if pending == 1 { "" } else { "s" }));
+        }
+        if running_terms > 0 {
+            blocked.push(format!(
+                "End what is running in {} terminal{} — fresh shells open on wake",
+                running_terms,
+                if running_terms == 1 { "" } else { "s" }
+            ));
+        }
+        if !confirmed && !blocked.is_empty() {
+            return Ok(SleepOutcome::blocked(&item, blocked));
+        }
+
+        // Empty both queues before interrupting: a turn ending into the
+        // interrupt would otherwise flush a queued prompt to the child being
+        // wound down, after sleep counted it dropped. The lifecycle lock
+        // held above is what keeps new prompts out meanwhile.
+        let drained = match self.existing(session_id).await {
+            Some(slot) => {
+                let guard = slot.lock().await;
+                match guard.as_ref() {
+                    Some(s) => std::mem::take(&mut *s.queued.lock().await).len(),
+                    None => 0,
+                }
+            }
+            None => 0,
+        };
+        let dropped_queue = drained + restored_queue_len(session_id);
+        if dropped_queue > 0 {
+            forget_queue(session_id);
+        }
 
         let mut stopped: Vec<String> = Vec::new();
         if turn {
@@ -3210,9 +3292,8 @@ impl SessionManager {
         if pending > 0 {
             stopped.push(format!("Dropped {pending} unanswered question{}", if pending == 1 { "" } else { "s" }));
         }
-        if queued > 0 {
-            stopped.push(format!("Dropped {queued} queued prompt{}", if queued == 1 { "" } else { "s" }));
-            forget_queue(session_id);
+        if dropped_queue > 0 {
+            stopped.push(format!("Dropped {dropped_queue} queued prompt{}", if dropped_queue == 1 { "" } else { "s" }));
         }
         // pi answers off its desk, which the slot below may not hold yet (its
         // first send, blocked as this one was) — stop it there too, as
@@ -3228,11 +3309,14 @@ impl SessionManager {
         };
 
         // Mark the recorded scopes before the child goes, as a settle does:
-        // after it exits its jobs are reparented and unfindable.
+        // after it exits its jobs are reparented and unfindable. A failed
+        // mark stops the sleep here: verification below only inspects scopes
+        // that were marked, so pressing on could call the session asleep
+        // with an unmarked scope's processes still running — and the
+        // terminals' shared scopes with them.
         #[cfg(unix)]
-        if let Err(e) = crate::session_processes::mark_pending(session_id).await {
-            eprintln!("[sleep] could not persist process cleanup for {session_id}: {e:#}");
-        }
+        crate::session_processes::mark_pending(session_id).await
+            .context("This session's processes could not be recorded for cleanup, so it is not marked asleep. Sleep it again to retry.")?;
         let running = self.take(session_id).await;
         let agent_stopped = running.is_some();
         #[cfg(unix)]

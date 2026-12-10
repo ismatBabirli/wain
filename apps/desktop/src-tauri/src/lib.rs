@@ -1435,14 +1435,16 @@ async fn interrupt_session(
 }
 
 /// Puts a session to sleep (#396): stops its turn, tasks, agent, terminals
-/// and what they started, keeping conversation and worktree. Answers what
-/// was stopped, so nothing is interrupted unannounced.
+/// and what they started, keeping conversation and worktree. Unconfirmed
+/// with work live it answers the blockers and stops nothing; the confirms
+/// repeat with `confirmed` set. Answers what was stopped either way.
 #[cfg_attr(feature = "desktop", tauri::command)]
 async fn sleep_session(
     session_id: &str,
+    confirmed: Option<bool>,
     sink: Sink,
 ) -> Result<session::SleepOutcome, Fail> {
-    Ok(manager().sleep(session_id, &sink).await?)
+    Ok(manager().sleep(session_id, confirmed.unwrap_or(false), &sink).await?)
 }
 
 /// Wakes a sleeping session (#396). Clears the mark; the next send resumes
