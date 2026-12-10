@@ -9,6 +9,7 @@ import {
   keyOfPath,
   lastUsedCheckout,
   nextCheckout,
+  nextGroupRevision,
   soleServer,
   taskMachines,
 } from "@/lib/projectGroups";
@@ -175,6 +176,13 @@ describe("inheritGroupPrefs", () => {
     const offset = checkout("/code/wain", { remote: REMOTE, collapsed: true, collapsedAt: "2026-01-01T05:30:00+05:00" });
     const expanded = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, collapsedAt: "2026-01-01T01:00:00Z" });
     expect(inheritGroupPrefs([offset, expanded])[0].collapsed).toBeUndefined();
+  });
+
+  it("generates the next revision past the newest valid stamp, however formatted", () => {
+    const malformed = checkout("/code/wain", { remote: REMOTE, labelAt: "garbage", collapsedAt: "2026-01-01T05:30:00+05:00" });
+    const valid = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, labelAt: "2026-01-01T01:00:00Z" });
+    const revision = nextGroupRevision([malformed, valid], REMOTE);
+    expect(Date.parse(revision)).toBe(Date.parse("2026-01-01T01:00:00Z") + 1);
   });
 
   it("leaves an unrenamed, expanded project as it was", () => {

@@ -129,21 +129,19 @@ export function byteCompare(a: string, b: string): number {
 /// out to stamp the same revision and no host's clock can let an older
 /// action win. The server advances past its own stamp again on receipt.
 export function nextGroupRevision(projects: Project[], key: string): string {
-  let newest: string | undefined;
+  // By parsed instant, malformed ignored: the largest raw string can be an
+  // offset-formatted or garbage stamp that ranks below a valid UTC one.
+  let newestMs = -Infinity;
   for (const p of projects) {
     if (projectKey(p) !== key) continue;
     for (const at of [p.labelAt, p.collapsedAt]) {
-      if (at && (!newest || at > newest)) newest = at;
+      if (!at) continue;
+      const ms = Date.parse(at);
+      if (!Number.isNaN(ms) && ms > newestMs) newestMs = ms;
     }
   }
-  const now = new Date();
-  if (newest) {
-    const seen = new Date(newest);
-    if (!Number.isNaN(seen.getTime()) && now.getTime() <= seen.getTime()) {
-      return new Date(seen.getTime() + 1).toISOString();
-    }
-  }
-  return now.toISOString();
+  const now = Date.now();
+  return new Date(newestMs >= now ? newestMs + 1 : now).toISOString();
 }
 
 /// A group's label and collapsed state are filed per checkout (#453), so a copy
