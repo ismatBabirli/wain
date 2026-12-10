@@ -179,7 +179,7 @@ pub async fn init(
     let denies = if permission_mode == ApprovalPolicy::BypassPermissions {
         UserDenies::default()
     } else {
-        user_denies(session_cwd).await
+        user_denies(session_cwd, v2).await
     };
     // OpenCode 2 no longer reads `OPENCODE_PERMISSION`; the config's own
     // `permission` is the global list, appended after each agent's. Its
@@ -626,14 +626,28 @@ fn project_disabled_from(newer: Option<&str>, older: Option<&str>) -> bool {
     }
 }
 
-fn project_config_disabled() -> bool {
-    project_disabled_from(
+/// Version-scoped reading: v1 reads only the older spelling; v2 prefers
+/// its own name and falls back to the older one.
+fn project_disabled_for(v2: bool, newer: Option<&str>, older: Option<&str>) -> bool {
+    fn truthy(value: &str) -> bool {
+        value == "1" || value.eq_ignore_ascii_case("true")
+    }
+    if v2 {
+        project_disabled_from(newer, older)
+    } else {
+        older.is_some_and(truthy)
+    }
+}
+
+fn project_config_disabled(v2: bool) -> bool {
+    project_disabled_for(
+        v2,
         std::env::var("OPENCODE_CONFIG_PROJECT_DISABLE").ok().as_deref(),
         std::env::var("OPENCODE_DISABLE_PROJECT_CONFIG").ok().as_deref(),
     )
 }
 
-async fn user_denies(session_cwd: &str) -> UserDenies {
+async fn user_denies(session_cwd: &str, v2: bool) -> UserDenies {
     let mut out = UserDenies::default();
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
     let mut push_dir = |paths: &mut Vec<std::path::PathBuf>, dir: &std::path::Path, with_config_json: bool| {
@@ -659,7 +673,7 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
     // then the custom config dir; later sources win per action. Both project
     // walks stop at the worktree root — a parent outside it is not loaded.
     // With project config disabled, neither project walk loads at all.
-    let project_disabled = project_config_disabled();
+    let project_disabled = project_config_disabled(v2);
     if !project_disabled {
         let mut chain: Vec<&std::path::Path> = Vec::new();
         for anc in std::path::Path::new(session_cwd).ancestors() {
@@ -2079,6 +2093,13 @@ mod tests {
         assert!(project_disabled_from(None, Some("true")));
         assert!(!project_disabled_from(None, Some("0")));
         assert!(!project_disabled_from(None, None));
+        // v1 scopes to the older spelling only: the v2 name is inert there.
+        assert!(!project_disabled_for(false, Some("true"), None));
+        assert!(project_disabled_for(false, Some("false"), Some("true")));
+        assert!(!project_disabled_for(false, Some("true"), Some("0")));
+        // v2 keeps its precedence either way.
+        assert!(project_disabled_for(true, Some("1"), None));
+        assert!(!project_disabled_for(true, Some("false"), Some("true")));
     }
 
     #[test]
