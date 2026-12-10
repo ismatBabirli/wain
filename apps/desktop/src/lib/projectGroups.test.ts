@@ -197,11 +197,12 @@ describe("inheritGroupPrefs", () => {
   });
 
   it("rejects impossible calendar dates Date.parse would roll over", () => {
-    const feb30 = checkout("/code/wain", { remote: REMOTE, displayName: "Bogus", labelAt: "2099-02-30T00:00:00Z" });
-    const valid = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, displayName: "Fresh", labelAt: "2099-01-01T01:00:00Z" });
+    const febKey = "github.com/a/feb30";
+    const feb30 = checkout("/code/wain", { remote: febKey, displayName: "Bogus", labelAt: "2099-02-30T00:00:00Z" });
+    const valid = checkout(qualify("/srv/wain", "box"), { remote: febKey, displayName: "Fresh", labelAt: "2099-01-01T01:00:00Z" });
     expect(inheritGroupPrefs([feb30, valid])[0].displayName).toBe("Fresh");
-    const revision = nextGroupRevision([feb30, valid], "github.com/a/feb30");
-    expect(Date.parse(revision)).toBeLessThan(Date.parse("2099-03-01T00:00:00Z"));
+    const revision = nextGroupRevision([feb30, valid], febKey);
+    expect(Date.parse(revision)).toBe(Date.parse("2099-01-01T01:00:00Z") + 1);
   });
 
   it("leaves an unrenamed, expanded project as it was", () => {
