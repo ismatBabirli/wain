@@ -3825,6 +3825,26 @@ pub async fn scan_forward(
     }
 }
 
+/// Find a matching event while retaining only the current chunk and line.
+pub async fn log_contains_event(session_id: &str, matches: impl Fn(&AgentEvent) -> bool) -> Result<bool> {
+    let Some((mut file, _)) = open_log(session_id).await? else { return Ok(false) };
+    contains_event(&mut file, 256 * 1024, matches).await
+}
+
+async fn contains_event(
+    file: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin),
+    chunk: usize,
+    matches: impl Fn(&AgentEvent) -> bool,
+) -> Result<bool> {
+    let mut found = false;
+    scan_forward(file, 0, chunk, |line| {
+        found = parse_line::<AgentEvent>(line).is_some_and(|event| matches(&event));
+        !found
+    })
+    .await?;
+    Ok(found)
+}
+
 /// One subagent a session ran, read off its log rather than off a transcript,
 /// so a bot's Tasks tab can list runs older than the chat has loaded.
 #[derive(Debug, Serialize, Deserialize, Clone, TS)]
@@ -6293,6 +6313,20 @@ mod page_tests {
 
     fn text(seq: u64, subagent: bool) -> String {
         line(seq, subagent, serde_json::json!({ "type": "assistant_text", "text": "x".repeat(40) }))
+    }
+
+    #[tokio::test]
+    async fn finds_main_reply_across_chunks_after_torn_line() {
+        let matches = |e: &AgentEvent| {
+            e.subagent.is_none() && matches!(e.payload, crate::events::AgentEventPayload::AssistantText { .. })
+        };
+        let mut log = std::io::Cursor::new(format!("{}{}", prompt(0, false), text(1, true)).into_bytes());
+        assert!(!contains_event(&mut log, 7, matches).await.unwrap());
+
+        let reply = text(2, false).replace("assistant_text", r"assistant_\u0074ext");
+        log.get_mut().extend_from_slice(br#"{"id":"interrupted"#);
+        log.get_mut().extend_from_slice(reply.trim_end().as_bytes());
+        assert!(contains_event(&mut log, 7, matches).await.unwrap());
     }
 
     /// A queued prompt and a subagent's prompt cut no turn, matching

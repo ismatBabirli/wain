@@ -2920,8 +2920,11 @@ pub async fn auto_merge_card(
         return Ok(None);
     };
     for session in &sessions {
-        let events = store::list_session_events(&session.session_id).await?;
-        if events.iter().any(|e| matches!(&e.payload, crate::events::AgentEventPayload::MergeCard { url: u, .. } if *u == url)) {
+        let posted = store::log_contains_event(&session.session_id, |event| {
+            matches!(&event.payload, crate::events::AgentEventPayload::MergeCard { url: posted, .. } if posted == &url)
+        })
+        .await?;
+        if posted {
             return Ok(Some(chat.session_id.clone()));
         }
     }
