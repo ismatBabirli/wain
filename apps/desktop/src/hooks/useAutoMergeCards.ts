@@ -74,6 +74,8 @@ export function useAutoMergeCards({ items, bots, prFor, readAt, statusBySession 
 
       const branch = sessionBranch(task);
       const mark = prFor(task.projectPath, branch);
+      // A PR this task put away gets no merge card either (#451).
+      if (mark && task.dismissedPrs?.some((d) => d.url === mark.url)) continue;
       const asked = readAt(task.projectPath);
       if (!branch || !mark || mark.state !== "OPEN" || asked === undefined) continue;
       const key = mark.url;
