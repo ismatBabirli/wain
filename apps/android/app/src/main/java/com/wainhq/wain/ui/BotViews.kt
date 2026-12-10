@@ -370,7 +370,7 @@ fun CloudBotLineRow(text: String, kind: String?) {
 @Composable
 fun BotChatRow(
     key: SessionKey, rows: List<BotRow>, i: Int, items: List<BotItem>, newFrom: String?, openTask: (SessionKey) -> Unit,
-    openSession: (SessionKey) -> Unit, openRoutines: () -> Unit = {},
+    openSession: (SessionKey) -> Unit, openRoutines: () -> Unit = {}, hiddenCards: Set<String> = emptySet(),
 ) {
     val row = rows[i]
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(28.dp)) {
@@ -378,7 +378,7 @@ fun BotChatRow(
         timeLabel(rows, i)?.let {
             Text(it, Modifier.fillMaxWidth().padding(top = 8.dp), style = Wain.Font.footnote.copy(color = Wain.tertiary), textAlign = TextAlign.Center)
         }
-        BotRowView(key, row, lateCard(items, row), row.id in hiddenCardIds(items, LocalStore.current, key.server), openTask, openSession, openRoutines)
+        BotRowView(key, row, lateCard(items, row), row.id in hiddenCards, openTask, openSession, openRoutines)
     }
 }
 

@@ -297,13 +297,14 @@ struct BotChatRows: View {
 
     var body: some View {
         let rows = botRows(items)
+        let hidden = hiddenCards(items)
         ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
             if row.id == newFrom { NewDivider() }
             if let label = timeLabel(rows, i) {
                 Text(label).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
                     .frame(maxWidth: .infinity).padding(.top, Theme.Space.s)
             }
-            BotRowView(key: key, row: row, late: late(items, row), hiddenCard: hiddenCards(items).contains(row.id))
+            BotRowView(key: key, row: row, late: late(items, row), hiddenCard: hidden.contains(row.id))
                 .heldRow(row.id)
         }
     }

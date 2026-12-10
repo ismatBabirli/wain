@@ -188,6 +188,10 @@ final class Store {
     @ObservationIgnored private var marking: Set<ProjectKey> = []
     /// Servers with a settled read in flight, so overlapping callers share one.
     @ObservationIgnored private var settlingHosts: Set<UUID> = []
+    /// Dismissal writes bump these: a list reply sampled before one carries
+    /// the same `modified`, so only an epoch tells it from the live row (#451).
+    @ObservationIgnored private var dismissalEpoch = 0
+    @ObservationIgnored private var dismissalEpochs: [SessionKey: Int] = [:]
     /// `dropTranscripts` calls so far, and the session the last one kept, so a read out across a drop knows.
     @ObservationIgnored private var drops = 0
     @ObservationIgnored private var kept: SessionKey?
@@ -1124,6 +1128,7 @@ final class Store {
 
     private func loadIndex(_ server: UUID) async {
         guard let c = connections[server] else { return }
+        let epoch = dismissalEpoch
         do {
             let list: [SessionItem] = try await c.call("list_session_index_items", ["archived": false])
             // Settled rows are the settled view's to replace; this read never holds them.
@@ -1131,7 +1136,7 @@ final class Store {
             var next = items.filter { $0.key.server != server || $0.value.archived == true }
             for item in list {
                 let key = SessionKey(server: server, id: item.sessionId)
-                if !deleted.contains(key) { next[key] = merged(key, item) }
+                if !deleted.contains(key) { next[key] = merged(key, item, epoch: epoch) }
             }
             items = next
             loadErrors[server] = nil
@@ -1154,6 +1159,7 @@ final class Store {
         guard settlingHosts.insert(server).inserted else { return }
         defer { settlingHosts.remove(server) }
         guard serverState[server] == .connected else { return }
+        let epoch = dismissalEpoch
         // Rows held before the read; one the reply leaves out was deleted, unless an event
         // moved it meanwhile. Unsettling leaves `modified` alone, so `archived` is read again too.
         let held = items.filter { $0.key.server == server && $0.value.archived == true }.mapValues(\.modified)
@@ -1162,21 +1168,25 @@ final class Store {
         for (key, modified) in held where !listed.contains(key.id) {
             if let now = items[key], now.archived == true, now.modified == modified { items[key] = nil }
         }
-        for item in list { store(SessionKey(server: server, id: item.sessionId), item) }
+        for item in list { store(SessionKey(server: server, id: item.sessionId), item, epoch: epoch) }
     }
 
     /// Writes an entry read off the index. A status event that arrived while
     /// the read was out is newer than it, so it wins.
-    private func store(_ key: SessionKey, _ read: SessionItem) {
-        if !deleted.contains(key) { items[key] = merged(key, read) }
+    private func store(_ key: SessionKey, _ read: SessionItem, epoch: Int? = nil) {
+        if !deleted.contains(key) { items[key] = merged(key, read, epoch: epoch) }
     }
 
-    private func merged(_ key: SessionKey, _ read: SessionItem) -> SessionItem {
+    private func merged(_ key: SessionKey, _ read: SessionItem, epoch: Int? = nil) -> SessionItem {
         dropStalePick(key, read)
         var item = read
         // A read sampled before a live dismissal holds older dismissals than
-        // the row an event installed since; `modified` says which is newer.
-        if let held = items[key], read.modified < held.modified { item.dismissedPrs = held.dismissedPrs }
+        // the row an event installed since. Dismissal writes leave `modified`
+        // unchanged, so the epoch is what tells them apart.
+        if let held = items[key],
+           read.modified < held.modified || (dismissalEpochs[key] ?? 0) > (epoch ?? dismissalEpoch) {
+            item.dismissedPrs = held.dismissedPrs
+        }
         if let s = statuses[key], let m = s.modified, m >= item.modified {
             item.status = s.status
             item.modified = m
@@ -1859,7 +1869,12 @@ final class Store {
             guard let item = try? decoder.decode(EventFrame<SessionItem>.self, from: data).payload,
                   !deleted.contains(SessionKey(server: server, id: item.sessionId)) else { return }
             dropStalePick(SessionKey(server: server, id: item.sessionId), item)
-            items[SessionKey(server: server, id: item.sessionId)] = item
+            let liveKey = SessionKey(server: server, id: item.sessionId)
+            if items[liveKey]?.dismissedPrs != item.dismissedPrs {
+                dismissalEpoch += 1
+                dismissalEpochs[liveKey] = dismissalEpoch
+            }
+            items[liveKey] = item
             Task { await loadMarks(server, force: false, only: [item.projectPath]) }
             // `bots_changed` comes from the CLI alone, and a bot the app made is first seen as its chat.
             if name == "session_created", !(bots[server] ?? []).contains(where: { $0.path == item.cwd }) {

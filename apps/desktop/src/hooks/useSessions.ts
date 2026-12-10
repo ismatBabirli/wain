@@ -1947,6 +1947,10 @@ const noteDismissed = (sessionId: string, urls: readonly string[]) => {
   });
 };
 
+/// The row as last applied, for spots that restore a kept list read taken
+/// before a later write: the kept copy is the stale one, this is not.
+const freshest = (i: SessionIndexItem): SessionIndexItem => latestIndexRef.current.get(i.sessionId) ?? i;
+
 /// A list read lands whole, on either side: fold it in so the map holds the
 /// side not loaded too, until its own writes take over.
 useEffect(() => {
@@ -2250,6 +2254,31 @@ const unlinkIssue = async (sessionId: string, key: string) => {
 
 // Applies what a dismissal write answered with to both copies, for `applyIssues`'
 // reason: the sidebar reads the index items and the open transcript its own copy.
+/// One task's dismissal answer for surfaces outside the loaded lists (a
+/// posted merge card): the accumulated map first, then each host that could
+/// hold the task, uncached on a miss — a found answer is folded into the map,
+/// so cards and the selector that hides superseded ones converge on it.
+const askDismissed = useCallback(
+  async (taskId: string, url: string): Promise<boolean> => {
+    const known = dismissedById.get(taskId);
+    if (known) return known.includes(url);
+    const hosts = [...new Set([serverOfSession(taskId), LOCAL, ...connectedRemotes()])];
+    for (const host of hosts) {
+      try {
+        const item = await invoke<SessionIndexItem | null>("session_index_item", { sessionId: taskId }, host);
+        if (item) {
+          noteDismissed(taskId, (item.dismissedPrs ?? []).map((d) => d.url));
+          return (item.dismissedPrs ?? []).some((d) => d.url === url);
+        }
+      } catch {
+        // That host cannot say; the next may.
+      }
+    }
+    return false;
+  },
+  [dismissedById],
+);
+
 const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[]) => {
   const held = latestIndexRef.current.get(sessionId);
   if (held) latestIndexRef.current.set(sessionId, { ...held, dismissedPrs });
@@ -2652,7 +2681,7 @@ useEffect(() => {
       lastIndex.set(`${s.id}:${!showArchived}`, left);
       const moved = new Set(left.map((i) => i.sessionId));
       const kept = lastIndex.get(`${s.id}:${showArchived}`) ?? [];
-      next = [...next, ...kept.filter((i) => !moved.has(i.sessionId))];
+      next = [...next, ...kept.filter((i) => !moved.has(i.sessionId)).map(freshest)];
     }
     return next;
   });
@@ -2820,7 +2849,7 @@ useEffect(() => {
     const absent = unreachable(list);
     const side = showArchivedRef.current;
     setProjects((prev) => withKept(prev, list, absent, (id) => lastProjects.get(id), pathOfProject));
-    setSessionIndexItems((prev) => withKept(prev, list, absent, (id) => lastIndex.get(`${id}:${side}`), (i) => i.cwd));
+    setSessionIndexItems((prev) => withKept(prev, list, absent, (id) => lastIndex.get(`${id}:${side}`), (i) => i.cwd).map(freshest));
   };
   const unsubscribe = subscribeServers(keep);
   void loadServerCaches().then((caches) => {
@@ -2873,11 +2902,11 @@ useEffect(() => {
       if (!answered.has(`${id}:sessions`) && !answered.has(`${id}:projects`)) continue;
       const sessions = lastIndex
         .get(`${id}:false`)
-        ?.map((row) => keptRow(row, keptPrMark, statusBySession[row.sessionId], keptBefore.get(row.sessionId)));
+        ?.map((row) => keptRow(freshest(row), keptPrMark, statusBySession[row.sessionId], keptBefore.get(row.sessionId)));
       for (const row of sessions ?? []) keptBefore.set(row.sessionId, row);
       saveServerCache(id, {
         sessions,
-        archived: lastIndex.get(`${id}:true`),
+        archived: (lastIndex.get(`${id}:true`) ?? []).map(freshest),
         projects: lastProjects.get(id),
         bots: botsOf(id),
         ghLogin: loginOf(id),
@@ -4714,6 +4743,6 @@ const turnStatsView = turnLive
     ? { settled: settledStats }
     : null;
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

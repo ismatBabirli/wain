@@ -262,6 +262,11 @@ class Store(private val context: Context) {
 
     /** Servers with a settled read in flight, so overlapping callers share one. */
     private val settlingHosts = mutableSetOf<String>()
+
+    /** Dismissal writes bump these: a list reply sampled before one carries
+     *  the same `modified`, so only an epoch tells it from the live row (#451). */
+    private var dismissalEpoch = 0
+    private val dismissalEpochs = mutableMapOf<SessionKey, Int>()
     private val downSince = mutableMapOf<String, Long>()
     private val reading = mutableSetOf<String>()
     /** Transcripts opened while their server was down, read once it connects. */
@@ -790,13 +795,14 @@ class Store(private val context: Context) {
             ?.takeUnless { m -> item.dismissedPrs.any { it.url == m.url } }
 
     private suspend fun loadIndex(server: String) {
+        val epoch = dismissalEpoch
         try {
             val list = decodeList<SessionItem>(call(server, "list_session_index_items", jsonOf("archived" to false)))
             // Settled rows are the settled view's to replace; built apart and written once, so the list redraws once.
             val next = items.filter { it.key.server != server || it.value.archived == true }.toMutableMap()
             for (item in list) {
                 val key = SessionKey(server, item.sessionId)
-                next[key] = merged(key, item)
+                next[key] = merged(key, item, epoch)
             }
             putItems(next)
             loadErrors.remove(server)
@@ -821,6 +827,7 @@ class Store(private val context: Context) {
         if (!settlingHosts.add(server)) return null
         try {
             if (serverState[server] != ConnState.Connected) return null
+            val epoch = dismissalEpoch
             val held = items.filter { it.key.server == server && it.value.archived == true }.mapValues { it.value.modified }
             val read = runCatching { decodeList<SessionItem>(call(server, "list_session_index_items", jsonOf("archived" to true))) }
             val list = read.getOrNull() ?: return read.exceptionOrNull()?.message ?: "The server didn't answer."
@@ -831,7 +838,7 @@ class Store(private val context: Context) {
                 val now = next[key]
                 if (now != null && now.archived == true && now.modified == modified) next.remove(key)
             }
-            for (item in list) next[SessionKey(server, item.sessionId)] = merged(SessionKey(server, item.sessionId), item)
+            for (item in list) next[SessionKey(server, item.sessionId)] = merged(SessionKey(server, item.sessionId), item, epoch)
             putItems(next)
             return null
         } finally {
@@ -849,11 +856,12 @@ class Store(private val context: Context) {
         private set
 
     /** A status event that arrived while a read was out is newer than the read, so it wins. */
-    internal fun merged(key: SessionKey, read: SessionItem): SessionItem {
+    internal fun merged(key: SessionKey, read: SessionItem, epoch: Int = dismissalEpoch): SessionItem {
         dropStalePick(key, read)
         // A read sampled before a live dismissal holds older dismissals than
-        // the row an event installed since; `modified` says which is newer.
-        val held = items[key]?.takeIf { read.modified < it.modified }
+        // the row an event installed since. Dismissal writes leave `modified`
+        // unchanged, so the epoch is what tells them apart.
+        val held = items[key]?.takeIf { read.modified < it.modified || (dismissalEpochs[key] ?: 0) > epoch }
         val base = if (held != null) read.copy(dismissedPrs = held.dismissedPrs) else read
         val s = statuses[key] ?: return base
         val m = s.modified ?: return base
@@ -1288,7 +1296,12 @@ class Store(private val context: Context) {
             "session_created", "session_changed" -> decodeOrNull<SessionItem>(payload)?.let { item ->
                 SessionKey(server, item.sessionId).let { announced[it] = (announced[it] ?: 0) + 1 }
                 dropStalePick(SessionKey(server, item.sessionId), item)
-                setItem(SessionKey(server, item.sessionId), item)
+                val liveKey = SessionKey(server, item.sessionId)
+                if (items[liveKey]?.dismissedPrs != item.dismissedPrs) {
+                    dismissalEpoch += 1
+                    dismissalEpochs[liveKey] = dismissalEpoch
+                }
+                setItem(liveKey, item)
                 scope.launch { loadMarks(server, force = false, only = setOf(item.projectPath)) }
                 // `bots_changed` comes from the CLI alone, and a bot the app made is first seen as its chat.
                 if (name == "session_created" && bots[server].orEmpty().none { it.path == item.cwd }) scope.launch { loadBots(server) }
