@@ -89,6 +89,9 @@ pub struct Mapper {
     /// waiting, not generation, so it leaves the span beside tool time.
     retry_from: Option<std::time::Instant>,
     retry_spans: Vec<(std::time::Instant, std::time::Instant)>,
+    /// A retry this turn sent no `delayMs`, so its backoff cannot be
+    /// separated from generation: TPS hides for the turn, cache stays.
+    retry_unmeasured: bool,
     /// The running model's context window, the ring's denominator. `0` until
     /// the handshake fills it, and forever on a pi that answered `get_state`
     /// with no window on its model.
@@ -180,6 +183,7 @@ impl Mapper {
             tool_spans: Vec::new(),
             retry_from: None,
             retry_spans: Vec::new(),
+            retry_unmeasured: false,
             context_window,
             compacted_since_usage: false,
         }
@@ -272,7 +276,12 @@ impl Mapper {
                 if let Some(last) = self.last_msg_ts {
                     self.gen_ms += now_ms.saturating_sub(last).saturating_sub(self.excluded_ms());
                 }
-                let api_duration_ms = (self.gen_ms > 0).then_some(self.gen_ms);
+                let api_duration_ms = if self.retry_unmeasured {
+                    None
+                } else {
+                    (self.gen_ms > 0).then_some(self.gen_ms)
+                };
+                self.retry_unmeasured = false;
                 self.gen_ms = 0;
                 self.last_msg_ts = None;
                 self.tool_starts.clear();
@@ -424,6 +433,7 @@ impl Mapper {
                         }
                     }
                     None => {
+                        self.retry_unmeasured = true;
                         self.retry_from.get_or_insert_with(std::time::Instant::now);
                     }
                 }
@@ -572,7 +582,11 @@ impl Mapper {
             // land keeps numerator and denominator on the same calls; the
             // settled sum below still counts every message (#424 review).
             let mut snapshot = self.turn_usage.clone().unwrap_or_default();
-            snapshot.api_duration_ms = (self.gen_ms > 0).then_some(self.gen_ms);
+            snapshot.api_duration_ms = if self.retry_unmeasured {
+                None
+            } else {
+                (self.gen_ms > 0).then_some(self.gen_ms)
+            };
             live = Some(snapshot);
             // Sum every committed message this turn (#424); `usage` alone is
             // the newest call and undercounts multi-call turns.
