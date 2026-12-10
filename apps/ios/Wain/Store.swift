@@ -1301,19 +1301,22 @@ final class Store {
     /// Revisions already handed out this session, per group (#453 review):
     /// two edits in flight must not share one, or the tie-break would let
     /// the earlier intent win over the later.
-    private var issuedGroupRevisions: [String: Date] = [:]
+    private var issuedGroupRevisions: [String: Int64] = [:]
 
     private func nextGroupRevision(_ key: String) -> String {
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var d = Date()
-        let newest = checkouts(of: key)
+        // Integer epoch milliseconds, as the server stores them: holding
+        // raw Dates could land two revisions inside one truncated stamp.
+        var ms = Int64(Date().timeIntervalSince1970 * 1000)
+        let newestMs = checkouts(of: key)
             .flatMap { [$0.project.labelAt, $0.project.collapsedAt] }
-            .compactMap { $0 }.compactMap { fmt.date(from: $0) }.max()
-        if let newest, d <= newest { d = newest.addingTimeInterval(0.001) }
-        if let issued = issuedGroupRevisions[key], d <= issued { d = issued.addingTimeInterval(0.001) }
-        issuedGroupRevisions[key] = d
-        return fmt.string(from: d)
+            .compactMap { $0 }.compactMap { fmt.date(from: $0) }
+            .map { Int64($0.timeIntervalSince1970 * 1000) }.max()
+        if let newestMs, ms <= newestMs { ms = newestMs + 1 }
+        if let issued = issuedGroupRevisions[key], ms <= issued { ms = issued + 1 }
+        issuedGroupRevisions[key] = ms
+        return fmt.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
     }
 
     /// Renames a group on every checkout it spans (#453); a blank name clears

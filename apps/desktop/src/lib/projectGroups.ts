@@ -128,7 +128,14 @@ export function byteCompare(a: string, b: string): number {
 /// only format the server accepts. Date.parse alone also takes bare years
 /// and other shapes a malformed cache entry could carry.
 export function parseStamp(at: string | undefined): number {
-  if (!at || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(at)) return NaN;
+  if (!at) return NaN;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|([+-]\d{2}):(\d{2}))$/.exec(at);
+  if (!m) return NaN;
+  const [yr, mo, dy, hh, mi, ss] = [m[1], m[2], m[3], m[4], m[5], m[6]].map(Number);
+  const leap = (yr % 4 === 0 && yr % 100 !== 0) || yr % 400 === 0;
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  if (mo < 1 || mo > 12 || dy < 1 || dy > days || hh > 23 || mi > 59 || ss > 59) return NaN;
+  if (m[8] !== "Z" && (Number(m[9]) > 23 || Number(m[10]) > 59)) return NaN;
   return Date.parse(at);
 }
 

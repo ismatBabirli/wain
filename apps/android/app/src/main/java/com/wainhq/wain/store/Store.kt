@@ -983,16 +983,18 @@ class Store(private val context: Context) {
     /** Revisions already handed out this session, per group (#453 review):
      * two edits in flight must not share one, or the tie-break would let
      * the earlier intent win over the later. */
-    private val issuedGroupRevisions = mutableMapOf<String, Instant>()
+    private val issuedGroupRevisions = mutableMapOf<String, Long>()
 
     private fun nextGroupRevision(key: String): String {
-        var now = Instant.now()
-        val newest = checkouts(key).flatMap { listOf(it.second.labelAt, it.second.collapsedAt) }
-            .filterNotNull().mapNotNull { runCatching { Instant.parse(it) }.getOrNull() }.maxOrNull()
-        if (newest != null && !now.isAfter(newest)) now = newest.plusMillis(1)
-        issuedGroupRevisions[key]?.let { if (!now.isAfter(it)) now = it.plusMillis(1) }
-        issuedGroupRevisions[key] = now
-        return now.toString()
+        // Integer epoch milliseconds, as the server stores them: holding
+        // finer Instants could land two revisions inside one truncated stamp.
+        var ms = System.currentTimeMillis()
+        val newestMs = checkouts(key).flatMap { listOf(it.second.labelAt, it.second.collapsedAt) }
+            .filterNotNull().mapNotNull { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }.maxOrNull()
+        if (newestMs != null && ms <= newestMs) ms = newestMs + 1
+        issuedGroupRevisions[key]?.let { if (ms <= it) ms = it + 1 }
+        issuedGroupRevisions[key] = ms
+        return Instant.ofEpochMilli(ms).toString()
     }
 
     /** Renames a group on every checkout it spans (#453); a blank name clears to the folder name. */
