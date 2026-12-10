@@ -832,7 +832,7 @@ mod tests {
             "s".into(),
             Arc::new(AtomicU64::new(0)),
             false,
-            
+
         ), fixture)
     }
 
@@ -1043,7 +1043,7 @@ mod tests {
             "s".into(),
             Arc::new(AtomicU64::new(0)),
             false,
-            
+
         );
         let first = replay_into(&mut mapper, include_str!("fixtures/child_permission_v2.jsonl"));
         assert!(matches!(first.last().unwrap().payload, P::TurnCompleted { status: TurnStatus::Success, .. }));
@@ -1100,7 +1100,7 @@ mod tests {
             "s".into(),
             Arc::new(AtomicU64::new(0)),
             false,
-            
+
         );
         let mut map = |update: Value| {
             let note = super::super::parser::parse_notification(
@@ -1266,7 +1266,7 @@ mod tests {
             "s".into(),
             Arc::new(AtomicU64::new(0)),
             false,
-            
+
         );
         feed(&mut mapper, json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "read",
                                  "kind": "read", "status": "pending", "locations": [], "rawInput": {}}));
