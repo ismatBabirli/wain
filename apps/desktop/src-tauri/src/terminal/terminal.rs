@@ -397,6 +397,20 @@ struct Submitted {
     /// The line as submitted (capped), matched against the command the shell
     /// acknowledges: a blank Enter's entry must never retire a real line's.
     text: String,
+    /// The pending agent command id this submission was stamped under
+    /// (agent typing only): how a start knows the submission it matched is
+    /// the pending command's own, whatever text the shell reported.
+    agent_id: Option<String>,
+}
+
+/// Whether `head` is the first simple command of the compound line `full`:
+/// bash's history fallback reports only that much for a command kept out of
+/// history, so equality alone would orphan the agent's own start.
+fn is_prefix_command(full: &str, head: &str) -> bool {
+    full == head
+        || full
+            .strip_prefix(head)
+            .is_some_and(|rest| rest.starts_with([' ', ';', '|', '&', '\t']))
 }
 
 struct Inner {
@@ -592,7 +606,7 @@ impl Inner {
     /// entries are exactly the frames already waiting in the input worker,
     /// so evicting one would hide work its frame still holds — delivered
     /// ones leave by acknowledgement or expiry in `busy_terminals`.
-    fn stamp_submitted(&mut self, delivered: bool, conn: u64, generation: u64, text: &str, unknown: bool) -> u64 {
+    fn stamp_submitted(&mut self, delivered: bool, conn: u64, generation: u64, text: &str, unknown: bool, agent_id: Option<String>) -> u64 {
         self.submitted_seq += 1;
         let seq = self.submitted_seq;
         self.submitted.push_back(Submitted {
@@ -601,6 +615,7 @@ impl Inner {
             conn,
             generation,
             unknown,
+            agent_id,
             text: text.chars().take(128).collect(),
         });
         seq
@@ -670,26 +685,7 @@ impl Inner {
             return;
         }
         let supplied = text.filter(|t| !t.is_empty());
-        // Pending attaches to its own start only: an integrated shell that
-        // reports a different line than the agent's pending text started
-        // somebody else's submission (a reader's, typed after the agent's
-        // idle gate) — taking pending here would label that process the
-        // agent command, hand it the agent's id for wait_exit, and strand
-        // the real agent command with no pending request.
-        let take_pending = match (&self.pending, &supplied) {
-            (Some(pending), Some(line)) if self.integrated && *line != pending.text => false,
-            _ => true,
-        };
-        let pending = if take_pending { self.pending.take() } else { None };
-        let from_pending = pending.is_some();
-        let by = if from_pending { Who::Agent } else { Who::User };
-        // The agent's own words first for the record: without integration
-        // `supplied` is only a process name.
-        let text = pending
-            .as_ref()
-            .map(|p| p.text.clone())
-            .or_else(|| supplied.clone())
-            .unwrap_or_else(|| "command".to_string());
+        let pending_peek = self.pending.as_ref().map(|p| (p.id.clone(), p.text.clone()));
         // This start acknowledges one submitted line: the oldest delivered
         // entry whose text it is. A blank Enter ahead of it submitted no
         // command and retires nothing here — it expires on its own in
@@ -707,11 +703,9 @@ impl Inner {
         // later "tool" submission ahead of the "tool --flag" actually
         // starting — there, FIFO below.
         let ack_text = if self.integrated {
-            supplied.clone().or_else(|| pending.as_ref().map(|p| p.text.clone()))
-        } else if from_pending {
-            pending.as_ref().map(|p| p.text.clone())
+            supplied.clone().or_else(|| pending_peek.as_ref().map(|p| p.1.clone()))
         } else {
-            None
+            pending_peek.as_ref().map(|p| p.1.clone())
         };
         let matched = ack_text.as_ref().and_then(|ack| {
             self.submitted.iter().position(|entry| {
@@ -720,6 +714,34 @@ impl Inner {
                     && (entry.text == *ack || (entry.text.len() >= 128 && ack.starts_with(&entry.text)))
             })
         });
+        let matched_agent = matched.and_then(|pos| self.submitted[pos].agent_id.clone());
+        // Pending attaches to its own start only, correlated through the
+        // matched submission's stamp: the agent's submission carries the
+        // pending id (type_in stamps it), so a reader's identical line ahead
+        // of it matches first with no agent id and leaves pending attached.
+        // No match at all takes pending only when this start is recognisably
+        // its head — bash's history fallback reports just the first simple
+        // command of a compound line — or on the unintegrated poll path,
+        // where the start carries a process name and no pending exists to
+        // contradict.
+        let take_pending = match (&pending_peek, &matched_agent, matched) {
+            (Some((pid, _)), Some(aid), _) => pid == aid,
+            (Some((_, ptext)), None, None) => {
+                ack_text.as_ref().is_some_and(|ack| is_prefix_command(ptext, ack))
+                    || (!self.integrated && ack_text.is_none())
+            }
+            _ => false,
+        };
+        let pending = if take_pending { self.pending.take() } else { None };
+        let from_pending = pending.is_some();
+        let by = if from_pending { Who::Agent } else { Who::User };
+        // The agent's own words first for the record: without integration
+        // `supplied` is only a process name.
+        let text = pending
+            .as_ref()
+            .map(|p| p.text.clone())
+            .or_else(|| supplied.clone())
+            .unwrap_or_else(|| "command".to_string());
         match matched {
             Some(pos) => {
                 self.submitted.remove(pos);
@@ -730,10 +752,10 @@ impl Inner {
                 // recalled line, say): retire nothing — the next start
                 // matching a known line must not lose its identity to a
                 // guess, and the unknown entry leaves by expiry. On an
-                // unintegrated shell the start carries only a process name,
-                // never the line, so FIFO order is all there is: the oldest
-                // delivered entry is the one that started.
-                if !self.integrated {
+                // unintegrated shell with no pending text to match, the
+                // start carries only a process name, so FIFO order is all
+                // there is: the oldest delivered entry is the one that started.
+                if !self.integrated && ack_text.is_none() {
                     if let Some(pos) = self.submitted.iter().position(|entry| entry.delivered.is_some()) {
                         self.submitted.remove(pos);
                     }
@@ -854,6 +876,10 @@ impl Inner {
             match mark {
                 ShellMark::PromptStart => {
                     self.at_prompt = false;
+                    // Prompt drawing began: for integrations that never emit
+                    // PromptEnd (fish), this is the ready moment there is;
+                    // zsh's PromptEnd overwrites it when precmd finishes.
+                    self.ready_at = Some(Instant::now());
                 }
                 ShellMark::PromptEnd => {
                     let screen = self.screen.screen();
@@ -1864,11 +1890,31 @@ fn queue_input(
     // this worker (however long the lock wait ahead of it takes), not only
     // work already written. A multi-line paste stamps every line: each is
     // acknowledged, and can be stopped, separately.
-    let (generation, seqs) = {
+    // Admission, stamping and enqueue are one operation under this lock:
+    // two attached clients cannot both spend the same free line slots, and
+    // the stamps' order is the worker FIFO's order by construction. A
+    // refusal stamps and enqueues nothing, answers one error, and says so
+    // in the terminal itself — the shipped clients drop terminal_input
+    // error replies, so the reply alone would vanish silently.
+    {
         let mut inner = lock(&term.inner);
-        // Admission already happened whole in the call arm: this frame's
-        // bytes and lines were counted (paste-aware) and booked here
-        // before anything was stamped, so nothing below can refuse.
+        let frame_lines = count_submissions(&data, inner.subs.get(&conn).is_some_and(|sub| sub.paste));
+        let queued_lines = inner.submitted.iter().filter(|entry| entry.delivered.is_none()).count();
+        if queued_lines + frame_lines > MAX_QUEUED_LINES
+            || inner.queued_bytes + data.len() > MAX_QUEUED_BYTES
+        {
+            let mut fx = Effects::default();
+            inner.ingest(
+                &term.id,
+                b"\r\n[Wain] Input refused: too much is queued for this terminal. None of it reached the shell.\r\n",
+                &mut fx,
+            );
+            drop(inner);
+            term.apply(fx);
+            let _ = replies.send(reply(Err("Too much input is queued for this terminal. Try again in a moment.".into())));
+            return;
+        }
+        inner.queued_bytes += data.len();
         let generation = inner.subs.get(&conn).map_or(0, |sub| sub.generation);
         // One stamp per submitted line: a line ending outside a bracketed
         // paste. Paste newlines are text still being edited — the Enter
@@ -1904,7 +1950,7 @@ fn queue_input(
                         }
                     } else {
                         let text = String::from_utf8_lossy(&line);
-                        seqs.push(inner.stamp_submitted(false, conn, generation, &text, unknown));
+                        seqs.push(inner.stamp_submitted(false, conn, generation, &text, unknown, None));
                         line.clear();
                         unknown = false;
                     }
@@ -1920,7 +1966,7 @@ fn queue_input(
                         }
                     } else {
                         let text = String::from_utf8_lossy(&line);
-                        seqs.push(inner.stamp_submitted(false, conn, generation, &text, unknown));
+                        seqs.push(inner.stamp_submitted(false, conn, generation, &text, unknown, None));
                         line.clear();
                         unknown = false;
                     }
@@ -1970,9 +2016,11 @@ fn queue_input(
             sub.line = line;
             sub.line_unknown = unknown;
         }
-        (generation, seqs)
+        // Enqueued inside the same lock hold that stamped: submission order
+        // and worker FIFO order cannot diverge between two clients.
+        let _ = sender.send(InputFrame { term: term.clone(), conn, generation, seqs, data, replies: replies.clone(), reply });
+        return;
     };
-    let _ = sender.send(InputFrame { term, conn, generation, seqs, data, replies: replies.clone(), reply });
 }
 
 /// Answers one terminal command for connection `conn`. `reply` builds the
@@ -2128,28 +2176,11 @@ pub fn call(
                 Ok(t) => t,
                 Err(e) => return send!(Err(e)),
             };
-            // Admission is atomic over the whole logical write: counted with
-            // the paste-aware scan, booked before enqueue, refused whole
-            // with one error — never admitted in part with a later chunk
-            // refused into a reply nobody reads. One queue item carries the
-            // whole write, so its bytes stay contiguous in the terminal's
-            // FIFO even against another attached client's keys.
-            let admitted = {
-                let mut inner = lock(&term.inner);
-                let lines = count_submissions(a.data.as_bytes(), inner.subs.get(&conn).is_some_and(|sub| sub.paste));
-                let queued = inner.submitted.iter().filter(|entry| entry.delivered.is_none()).count();
-                if queued + lines > MAX_QUEUED_LINES || inner.queued_bytes + a.data.len() > MAX_QUEUED_BYTES {
-                    false
-                } else {
-                    inner.queued_bytes += a.data.len();
-                    true
-                }
-            };
-            if admitted {
-                queue_input(conn, term, a.data.into_bytes(), replies, Box::new(reply));
-            } else {
-                send!(Err("Too much input is queued for this terminal. Try again in a moment.".into()));
-            }
+            // One queue item carries the whole write, admitted, stamped and
+            // enqueued atomically inside queue_input: its bytes stay
+            // contiguous in the terminal's FIFO even against another
+            // attached client's keys.
+            queue_input(conn, term, a.data.into_bytes(), replies, Box::new(reply));
         }
         "terminal_resize" => {
             #[derive(Deserialize)]
@@ -2545,7 +2576,11 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
             {
                 // Delivered on stamp: type_in holds the lifecycle lock to the
                 // write below, so no queued-wait precedes it.
-                lock(&term.inner).stamp_submitted(true, 0, 0, line, false);
+                {
+                    let mut inner = lock(&term.inner);
+                    let agent_id = inner.pending.as_ref().map(|pending| pending.id.clone());
+                    inner.stamp_submitted(true, 0, 0, line, false, agent_id);
+                }
             }
             term.write(b"\r")?;
         }
