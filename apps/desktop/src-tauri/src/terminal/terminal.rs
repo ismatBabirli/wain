@@ -366,7 +366,7 @@ struct Sub {
 
 struct Running {
     master: Box<dyn portable_pty::MasterPty + Send>,
-    input: std::sync::mpsc::Sender<Vec<u8>>,
+    input: std::sync::mpsc::Sender<(Vec<u64>, Vec<u8>)>,
     pid: Option<u32>,
 }
 
@@ -992,9 +992,21 @@ impl Inner {
         Some(Sent { at: to, mark: last_mark })
     }
 
-    fn write(&self, bytes: &[u8]) -> Result<()> {
+    fn write_seqs(&self, bytes: &[u8], seqs: &[u64]) -> Result<()> {
         let running = self.running.as_ref().context("this terminal has ended")?;
-        running.input.send(bytes.to_vec()).ok().context("this terminal has ended")
+        running.input.send((seqs.to_vec(), bytes.to_vec())).ok().context("this terminal has ended")
+    }
+
+    /// Marks submitted lines delivered when the PTY writer actually writes
+    /// them — the channel send in `input` is not delivery: the writer can
+    /// still be blocked behind an earlier write, and a line's visibility
+    /// window must not run while it sits in that backlog.
+    fn mark_delivered(&mut self, seqs: &[u64]) {
+        for entry in self.submitted.iter_mut().filter(|entry| seqs.contains(&entry.seq)) {
+            if entry.delivered.is_none() {
+                entry.delivered = Some(Instant::now());
+            }
+        }
     }
 
     /// Makes `driver` the size-setter and applies its size.
@@ -1187,8 +1199,16 @@ impl Term {
         }
     }
 
-    fn write(&self, bytes: &[u8]) -> Result<()> {
-        lock(&self.inner).write(bytes)
+    fn write(&self, bytes: &[u8], seqs: &[u64]) -> Result<()> {
+        lock(&self.inner).write_seqs(bytes, seqs)
+    }
+
+    /// Marks delivered lines whose bytes the PTY writer just wrote, and
+    /// releases their queued-byte budget at the same moment.
+    fn writer_delivered(&self, seqs: &[u64], len: usize) {
+        let mut inner = lock(&self.inner);
+        inner.mark_delivered(seqs);
+        inner.queued_bytes = inner.queued_bytes.saturating_sub(len);
     }
 }
 
@@ -1441,14 +1461,14 @@ fn launch(session_id: &str, by: Who, name: Option<String>, cwd: String, (cols, r
         private,
     };
     let pty::Spawned { master, reader, writer, child, pid } = spawned;
-    let (input, inputs) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (input, inputs) = std::sync::mpsc::channel::<(Vec<u64>, Vec<u8>)>();
     let term = Arc::new(Term::new(meta, Vec::new(), 0, Some(Running { master, input, pid })));
     term.save();
     lock(&TERMS).insert(id.clone(), term.clone());
 
     // Keys in order, off every async thread: a program not reading its input
     // blocks the write, and must never block a connection's loop.
-    pty::write_loop(writer, inputs);
+    pty::write_loop(writer, inputs, term.clone());
     let (chunks_tx, chunks) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     pty::read_loop(reader, chunks_tx);
     tokio::spawn(pump(term.clone(), chunks));
@@ -1653,7 +1673,7 @@ async fn stop(term: &Arc<Term>, by: Stopper, typed: bool) -> Result<String> {
         inner.add_mark(&id, MarkKind::Stopped, Some(&by), None, None);
         inner.stop = Some(Stop { command_id, by, pids });
         if !typed {
-            inner.write(b"\x03")?;
+            inner.write_seqs(b"\x03", &[])?;
         }
         fx.changed = true;
         fx.meta = true;
@@ -1897,10 +1917,8 @@ fn queue_input(
                         if answer.is_err() {
                             lock(&frame.term.inner).drop_submitted(&frame.seqs);
                         }
-                        {
-                            let mut inner = lock(&frame.term.inner);
-                            inner.queued_bytes = inner.queued_bytes.saturating_sub(frame.data.len());
-                        }
+                        // queued_bytes is released by the PTY writer when the
+                        // bytes are actually written, not here at channel send.
                         let _ = frame.replies.send((frame.reply)(answer));
                     }
                 });
@@ -2355,18 +2373,13 @@ async fn input(term: &Arc<Term>, conn: u64, generation: u64, seqs: &[u64], bytes
         }
         // Stamped at enqueue (queue_input), not here: a frame still queued
         // behind this one is already visible to sleep's blocker snapshot.
-        // Delivery is marked here, at the write: from this moment the
-        // acknowledgement timeout runs, never from enqueue.
+        // Delivery is marked by the PTY writer when these bytes are actually
+        // written, not at this channel send: the grace clock starts there.
         let stop_by = (bytes.contains(&0x03)
             && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent)
             && inner.stop.is_none())
         .then(|| inner.subs.get(&conn).and_then(|s| s.name.clone()));
-        inner.write(bytes).map_err(|e| e.to_string())?;
-        for entry in inner.submitted.iter_mut().filter(|entry| seqs.contains(&entry.seq)) {
-            if entry.delivered.is_none() {
-                entry.delivered = Some(Instant::now());
-            }
-        }
+        inner.write_seqs(bytes, seqs).map_err(|e| e.to_string())?;
         (moved, stop_by)
     };
     crate::idle::touch(crate::idle::Kind::Terminal);
@@ -2593,21 +2606,19 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
         let step = chars.len().div_ceil(TYPE_STEPS).max(1);
         for chunk in chars.chunks(step) {
             not_a_password(term)?;
-            term.write(chunk.iter().collect::<String>().as_bytes())?;
+            term.write(chunk.iter().collect::<String>().as_bytes(), &[])?;
             tokio::time::sleep(TYPE_STEP).await;
         }
         if i + 1 < lines.len() || enter {
             not_a_password(term)?;
-            {
-                // Delivered on stamp: type_in holds the lifecycle lock to the
-                // write below, so no queued-wait precedes it.
-                {
-                    let mut inner = lock(&term.inner);
-                    let agent_id = inner.pending.as_ref().map(|pending| pending.id.clone());
-                    inner.stamp_submitted(true, 0, 0, line, false, agent_id);
-                }
-            }
-            term.write(b"\r")?;
+            // Stamped queued, delivered by the writer at the Enter write:
+            // the grace clock starts when the PTY actually receives it.
+            let seq = {
+                let mut inner = lock(&term.inner);
+                let agent_id = inner.pending.as_ref().map(|pending| pending.id.clone());
+                inner.stamp_submitted(false, 0, 0, line, false, agent_id)
+            };
+            term.write(b"\r", &[seq])?;
         }
     }
     Ok(())
@@ -2933,10 +2944,17 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             // blocker) or waits for the sleep and fails on the ended
             // terminal — never submits a line nobody was shown.
             let _lifecycle = crate::session_processes::lock(&term.session_id).await;
-            if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
-                lock(&term.inner).stamp_submitted(true, 0, 0, "", true, None);
-            }
-            term.write(&bytes)?;
+            // Rechecked under the lock: the gate above validated ownership
+            // and password state before this wait, and either can have
+            // changed while it was queued (a reader command started, a
+            // prompt appeared). The write below must not use the stale pass.
+            check(&term)?;
+            let seqs: Vec<u64> = if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+                vec![lock(&term.inner).stamp_submitted(false, 0, 0, "", true, None)]
+            } else {
+                Vec::new()
+            };
+            term.write(&bytes, &seqs)?;
             let keep = lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent);
             if !keep {
                 term.set_agent(None);

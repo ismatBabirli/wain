@@ -231,12 +231,19 @@ async fn failed_registration_stops_and_reaps_the_pty_child() {
     assert!(!crate::platform::pid_alive(pid.lock().unwrap().unwrap()));
 }
 
-pub(super) fn write_loop(mut writer: Box<dyn Write + Send>, inputs: std::sync::mpsc::Receiver<Vec<u8>>) {
+pub(super) fn write_loop(
+    mut writer: Box<dyn Write + Send>,
+    inputs: std::sync::mpsc::Receiver<(Vec<u64>, Vec<u8>)>,
+    term: std::sync::Arc<super::Term>,
+) {
     std::thread::spawn(move || {
-        while let Ok(bytes) = inputs.recv() {
+        while let Ok((seqs, bytes)) = inputs.recv() {
             if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
                 break;
             }
+            // Delivery is here, not at the channel send: the line becomes
+            // visible to sleep's grace clock only once its bytes are written.
+            term.writer_delivered(&seqs, bytes.len());
         }
     });
 }
