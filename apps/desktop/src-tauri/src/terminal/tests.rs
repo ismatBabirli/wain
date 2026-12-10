@@ -217,15 +217,15 @@ fn a_client_left_behind_the_ring_is_told_to_attach_again() {
     assert!(lock(&term.inner).ring.len() <= RING);
 }
 
-#[tokio::test]
-async fn attach_replies_with_the_scrollback_then_streams() {
+#[test]
+fn attach_replies_with_the_scrollback_then_streams() {
     let term = term();
     ingest(&term, b"before");
     lock(&term.inner).add_mark(&term.id, MarkKind::Agent, None, None, None);
     let outbox = Arc::new(Outbox::default());
     let (replies, mut answers) = tokio::sync::mpsc::unbounded_channel();
     let args = json!({ "id": term.id, "cols": 100, "rows": 30, "client": "phone", "label": "iPhone", "show": false });
-    call(7, &outbox, &replies, "terminal_attach", args, |answer| serde_json::to_string(&answer.unwrap()).unwrap()).await;
+    call(7, &outbox, &replies, "terminal_attach", args, |answer| serde_json::to_string(&answer.unwrap()).unwrap());
     assert!(answers.try_recv().is_err(), "the attach reply went around the outbox");
     // Output landing before the writer runs still comes after the snapshot.
     ingest(&term, b" after");
@@ -245,14 +245,14 @@ async fn attach_replies_with_the_scrollback_then_streams() {
     assert!(take(&outbox).is_empty());
 }
 
-#[tokio::test]
-async fn a_shown_attach_takes_the_size() {
+#[test]
+fn a_shown_attach_takes_the_size() {
     let term = term();
     let _keys = live(&term);
     let outbox = Arc::new(Outbox::default());
     let (replies, _answers) = tokio::sync::mpsc::unbounded_channel();
     let args = json!({ "id": term.id, "cols": 100, "rows": 30, "client": "phone", "label": "iPhone", "show": true });
-    call(8, &outbox, &replies, "terminal_attach", args, |_| String::new()).await;
+    call(8, &outbox, &replies, "terminal_attach", args, |_| String::new());
     let info = term.info();
     assert_eq!((info.cols, info.rows), (100, 30));
     assert_eq!(info.driver.map(|d| d.label).as_deref(), Some("iPhone"));

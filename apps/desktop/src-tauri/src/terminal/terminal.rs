@@ -375,6 +375,11 @@ struct Inner {
     agent: Option<AgentActivity>,
     user_key_at: Option<Instant>,
     user_typed: bool,
+    /// A line handed to the shell whose command the poll has not acknowledged
+    /// yet (no foreground process seen): started work sleep's blocker list
+    /// must still count (#396). Cleared when the command starts or finishes.
+    submitted: Option<(Instant, u64)>,
+    submitted_seq: u64,
     /// When this process made the terminal: a shell still starting echoes
     /// what is typed into it above its first prompt.
     opened: Instant,
@@ -535,6 +540,7 @@ impl Inner {
         if self.command.is_some() {
             return;
         }
+        self.submitted = None;
         let pending = self.pending.take();
         let by = if pending.is_some() { Who::Agent } else { Who::User };
         // The agent's own words first: without integration `text` is only a
@@ -569,6 +575,7 @@ impl Inner {
     /// Closes the running command, leaving what the caller must do outside the lock.
     fn finish_command(&mut self, id: &str, code: Option<i32>, fx: &mut Effects) {
         let Some(command) = self.command.take() else { return };
+        self.submitted = None;
         let stopped = self.stop.take().filter(|s| s.command_id == command.id);
         let ran = command.since.0.elapsed();
         if ran >= LONG_RUN && stopped.is_none() {
@@ -1082,6 +1089,8 @@ impl Term {
                 agent: None,
                 user_key_at: None,
                 user_typed: false,
+                submitted: None,
+                submitted_seq: 0,
                 opened: Instant::now(),
                 agent_read: end,
                 agent_seen: None,
@@ -1285,12 +1294,22 @@ async fn remove(term: &Arc<Term>) {
 /// (`read` at a prompt) carry no pid to tell them apart — their command ids
 /// are what differs, so both ride along.
 pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) {
-    let shells: Vec<(Option<String>, Option<u32>)> = of_session(session_id)
+    // A submitted line the poll has not acknowledged yet counts while it is
+    // fresh: the poll runs twice a second, and an instant command can be
+    // over before it ever shows a foreground — five seconds of doubt is
+    // cheaper than killing work the blocker list never showed.
+    const SUBMITTED_FRESH: Duration = Duration::from_secs(5);
+    let shells: Vec<(Option<String>, Option<String>, Option<u64>, Option<u32>)> = of_session(session_id)
         .iter()
         .map(|term| {
             let inner = lock(&term.inner);
             (
                 inner.command.as_ref().map(|command| command.id.clone()),
+                inner.pending.as_ref().map(|pending| pending.id.clone()),
+                inner
+                    .submitted
+                    .filter(|(at, _)| at.elapsed() < SUBMITTED_FRESH)
+                    .map(|(_, seq)| seq),
                 inner.running.as_ref().and_then(|running| running.pid),
             )
         })
@@ -1302,7 +1321,7 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
         let mut busy = 0;
         let mut pids: Vec<u32> = Vec::new();
         let mut commands: Vec<String> = Vec::new();
-        for (command, pid) in &shells {
+        for (command, pending, submitted, pid) in &shells {
             let mut under: Vec<u32> = pid
                 .map(|root| {
                     crate::local_servers::descendants(root)
@@ -1311,10 +1330,16 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
                         .collect()
                 })
                 .unwrap_or_default();
-            if command.is_some() || !under.is_empty() {
+            if command.is_some() || pending.is_some() || submitted.is_some() || !under.is_empty() {
                 busy += 1;
                 if let Some(id) = command {
                     commands.push(id.clone());
+                }
+                if let Some(id) = pending {
+                    commands.push(format!("pending:{id}"));
+                }
+                if let Some(seq) = submitted {
+                    commands.push(format!("submitted:{seq}"));
                 }
                 pids.append(&mut under);
             }
@@ -1517,10 +1542,55 @@ fn term_arg(id: &str) -> Result<Arc<Term>, String> {
     get(id).ok_or_else(|| "This terminal is gone.".to_string())
 }
 
+/// One queued key frame for a connection's input worker.
+struct InputFrame {
+    term: Arc<Term>,
+    conn: u64,
+    data: Vec<u8>,
+    reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send>,
+}
+
+/// Per-connection FIFO workers for reader keys. Input takes the session's
+/// lifecycle lock, which a send can hold for as long as an extension answer
+/// takes — awaiting it in the serve read loop would park every later command
+/// on that socket behind one key, including the answer being waited on.
+/// One worker per connection keeps the keys' own order (later Enter cannot
+/// overtake earlier bytes) while the socket keeps dispatching.
+static INPUT_WORKERS: std::sync::LazyLock<Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<InputFrame>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn queue_input(
+    conn: u64,
+    term: Arc<Term>,
+    data: Vec<u8>,
+    replies: &tokio::sync::mpsc::UnboundedSender<String>,
+    reply: impl FnOnce(Result<Value, String>) -> String + Send + 'static,
+) {
+    let sender = {
+        let mut workers = lock(&INPUT_WORKERS);
+        match workers.get(&conn) {
+            Some(sender) => sender.clone(),
+            None => {
+                let (sender, mut frames) = tokio::sync::mpsc::unbounded_channel::<InputFrame>();
+                let replies = replies.clone();
+                tokio::spawn(async move {
+                    while let Some(frame) = frames.recv().await {
+                        let answer = input(&frame.term, frame.conn, &frame.data).await.map(|()| Value::Null);
+                        let _ = replies.send((frame.reply)(answer));
+                    }
+                });
+                workers.insert(conn, sender.clone());
+                sender
+            }
+        }
+    };
+    let _ = sender.send(InputFrame { term, conn, data, reply: Box::new(reply) });
+}
+
 /// Answers one terminal command for connection `conn`. `reply` builds the
 /// reply frame; an attach queues it before it registers, under the
 /// terminal's lock, so no output can overtake the snapshot it describes.
-pub async fn call(
+pub fn call(
     conn: u64,
     outbox: &Arc<Outbox>,
     replies: &tokio::sync::mpsc::UnboundedSender<String>,
@@ -1658,9 +1728,7 @@ pub async fn call(
                 Ok(t) => t,
                 Err(e) => return send!(Err(e)),
             };
-            // Inline, as the serve loop dispatches: keys reach the shell in
-            // the order typed, lifecycle lock wait included.
-            send!(input(&term, conn, a.data.as_bytes()).await.map(|()| Value::Null));
+            queue_input(conn, term, a.data.into_bytes(), replies, reply);
         }
         "terminal_resize" => {
             #[derive(Deserialize)]
@@ -1800,6 +1868,10 @@ async fn input(term: &Arc<Term>, conn: u64, bytes: &[u8]) -> Result<(), String> 
                 _ => inner.user_typed = true,
             }
         }
+        if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+            inner.submitted_seq += 1;
+            inner.submitted = Some((Instant::now(), inner.submitted_seq));
+        }
         let stop_by = (bytes.contains(&0x03)
             && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent)
             && inner.stop.is_none())
@@ -1851,8 +1923,11 @@ pub fn take(outbox: &Outbox) -> Vec<String> {
     frames
 }
 
-/// A connection closed: it no longer drives or receives anything.
+/// A connection closed: it no longer drives or receives anything. Its input
+/// worker is dropped from the registry; frames already queued still run, in
+/// order, with nowhere left to answer.
 pub fn connection_closed(conn: u64) {
+    lock(&INPUT_WORKERS).remove(&conn);
     for term in lock(&TERMS).values() {
         lock(&term.inner).subs.remove(&conn);
     }
@@ -2033,6 +2108,11 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
         }
         if i + 1 < lines.len() || enter {
             not_a_password(term)?;
+            {
+                let mut inner = lock(&term.inner);
+                inner.submitted_seq += 1;
+                inner.submitted = Some((Instant::now(), inner.submitted_seq));
+            }
             term.write(b"\r")?;
         }
     }

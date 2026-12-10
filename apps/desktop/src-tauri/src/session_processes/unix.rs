@@ -303,7 +303,19 @@ fn scopes(dir: &Path) -> Inventory {
 }
 
 fn read_scope(path: &Path) -> Result<Scope> {
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    let bytes = std::fs::read(path)?;
+    let mut scope: Scope = serde_json::from_slice(&bytes)?;
+    // Records from before `owed` existed: pending then meant a settle or
+    // delete owed the cleanup, the only marks there were. An explicit
+    // false — a sleep's tentative mark — stays false.
+    if scope.pending
+        && !scope.owed
+        && serde_json::from_slice::<serde_json::Value>(&bytes)
+            .is_ok_and(|value| value.get("owed").is_none())
+    {
+        scope.owed = true;
+    }
+    Ok(scope)
 }
 
 // Check twice because a scope's last visible parent can fork during a scan.

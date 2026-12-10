@@ -2060,7 +2060,7 @@ async fn connection(
             let id = call.id.clone();
             crate::terminal::call(connection, &terminals, &replies, &call.cmd, call.args, move |answer| {
                 reply(&id, answer.into_reply())
-            }).await;
+            });
             continue;
         }
         // Concurrently, as Tauri runs async commands: a send that spawns a
