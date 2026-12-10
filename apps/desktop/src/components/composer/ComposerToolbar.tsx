@@ -7,6 +7,7 @@ import BranchSelector from "@/components/composer/BranchSelector";
 import WorktreeBranchSelector from "@/components/composer/WorktreeBranchSelector";
 import BranchSwitchDialog from "@/components/composer/BranchSwitchDialog";
 import ContextMeter from "@/components/composer/ContextMeter";
+import TurnStats, { type TurnStatsView } from "@/components/composer/TurnStats";
 import MachineSelector from "@/components/composer/MachineSelector";
 import ModelSelector from "@/components/composer/ModelSelector";
 import PermissionSelector, {
@@ -95,6 +96,8 @@ type ComposerToolbarProps = {
   /// it. Sits at the far end of the row rather than among the pickers: it
   /// reports rather than sets, and nothing here changes it.
   contextUsage: { used: number; max: number } | null;
+  /// Speed/cache caption (#424), drawn left of the context meter.
+  turnStats?: TurnStatsView | null;
   /// A bot chat's tasks, drawn where the context ring sits elsewhere.
   tasks?: { counts: TaskCounts; onOpen: () => void };
 
@@ -157,6 +160,7 @@ export default function ComposerToolbar({
   onToggleWorktree,
   onAttach,
   contextUsage,
+  turnStats,
   tasks,
   isNewSession,
   agentSwitch = false,
@@ -299,9 +303,12 @@ export default function ComposerToolbar({
 
       {/* `ml-auto` rather than a spacer, so a long branch name still gets the
           whole middle of the row and this stays pinned to the right edge. */}
-      {contextUsage && !(bot || agentSwitch) && (
-        <div className="ml-auto">
-          <ContextMeter used={contextUsage.used} max={contextUsage.max} />
+      {(turnStats || (contextUsage && !(bot || agentSwitch))) && (
+        <div className="ml-auto flex items-center gap-2">
+          {turnStats && <TurnStats view={turnStats} />}
+          {contextUsage && !(bot || agentSwitch) && (
+            <ContextMeter used={contextUsage.used} max={contextUsage.max} />
+          )}
         </div>
       )}
       {tasks && (

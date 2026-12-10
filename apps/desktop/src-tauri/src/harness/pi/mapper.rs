@@ -70,6 +70,28 @@ pub struct Mapper {
     /// `message_update` and is **all zeros on a real provider** for the whole
     /// run. Reading those would draw a ring that never fills.
     usage: Option<Usage>,
+    /// Every committed message's counts summed (#424): `usage` above is the
+    /// newest message alone, which undercounts a multi-call turn.
+    turn_usage: Option<Usage>,
+    /// Active generation time this turn: between message starts, minus tool
+    /// durations. `last_msg_ts` is the newest committed message's start.
+    gen_ms: u64,
+    last_msg_ts: Option<u64>,
+    /// When each running tool started here. A tool reporting no duration —
+    /// approval waits included — still leaves the generation span by the
+    /// measured gap instead of charging its wait to the model.
+    tool_starts: std::collections::HashMap<String, std::time::Instant>,
+    /// Completed tool spans since the last message, unioned into
+    /// `tool_ms_since`: parallel tools overlap, and summing spans would
+    /// subtract the overlap twice.
+    tool_spans: Vec<(std::time::Instant, std::time::Instant)>,
+    /// Open retry backoff window and completed ones this span. Backoff is
+    /// waiting, not generation, so it leaves the span beside tool time.
+    retry_from: Option<std::time::Instant>,
+    retry_spans: Vec<(std::time::Instant, std::time::Instant)>,
+    /// A retry this turn sent no `delayMs`, so its backoff cannot be
+    /// separated from generation: TPS hides for the turn, cache stays.
+    retry_unmeasured: bool,
     /// The running model's context window, the ring's denominator. `0` until
     /// the handshake fills it, and forever on a pi that answered `get_state`
     /// with no window on its model.
@@ -107,7 +129,46 @@ struct Outcome {
     error_message: Option<String>,
 }
 
+/// Total length of `spans` merged where they overlap: parallel tools run
+/// concurrently, and summing their spans would subtract the overlap twice.
+fn union_ms(spans: &[(std::time::Instant, std::time::Instant)]) -> u64 {
+    let mut sorted: Vec<_> = spans.iter().copied().collect();
+    sorted.sort_by_key(|(start, _)| *start);
+    let mut total = 0u64;
+    let mut open: Option<(std::time::Instant, std::time::Instant)> = None;
+    for (start, end) in sorted {
+        match open {
+            Some((s, e)) if start <= e => open = Some((s, e.max(end))),
+            Some((s, e)) => {
+                total += e.duration_since(s).as_millis() as u64;
+                open = Some((start, end));
+            }
+            None => open = Some((start, end)),
+        }
+    }
+    if let Some((s, e)) = open {
+        total += e.duration_since(s).as_millis() as u64;
+    }
+    total
+}
+
 impl Mapper {
+    /// Closes an open retry backoff window now, if one is running.
+    fn close_retry(&mut self) {
+        if let Some(at) = self.retry_from.take() {
+            self.retry_spans.push((at, std::time::Instant::now()));
+        }
+    }
+
+    /// Tool and retry time since the last span boundary, unioned and
+    /// drained: both are waits inside a start-to-start span, never
+    /// generation.
+    fn excluded_ms(&mut self) -> u64 {
+        let mut spans = std::mem::take(&mut self.tool_spans);
+        spans.append(&mut self.retry_spans);
+        union_ms(&spans)
+    }
+
     pub fn new(session_id: String, seq: Arc<AtomicU64>, context_window: Arc<AtomicU64>) -> Self {
         Self {
             session_id,
@@ -115,6 +176,14 @@ impl Mapper {
             message_id: None,
             outcome: None,
             usage: None,
+            turn_usage: None,
+            gen_ms: 0,
+            last_msg_ts: None,
+            tool_starts: std::collections::HashMap::new(),
+            tool_spans: Vec::new(),
+            retry_from: None,
+            retry_spans: Vec::new(),
+            retry_unmeasured: false,
             context_window,
             compacted_since_usage: false,
         }
@@ -191,8 +260,42 @@ impl Mapper {
                 };
 
                 // Read after the verdict, since a failed turn's counts describe
-                // a model call that did not land.
-                let usage = self.usage.take().map(|u| self.with_occupancy(u, status));
+                // a model call that did not land. Final counts are the turn's
+                // summed messages (#424); occupancy still comes from the last.
+                let window = self
+                    .usage
+                    .take()
+                    .map(|u| self.with_occupancy(u, status))
+                    .and_then(|u| u.context_window);
+                let summed = self.turn_usage.take();
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.close_retry();
+                if let Some(last) = self.last_msg_ts {
+                    self.gen_ms += now_ms.saturating_sub(last).saturating_sub(self.excluded_ms());
+                }
+                let api_duration_ms = if self.retry_unmeasured {
+                    None
+                } else {
+                    (self.gen_ms > 0).then_some(self.gen_ms)
+                };
+                self.retry_unmeasured = false;
+                self.gen_ms = 0;
+                self.last_msg_ts = None;
+                self.tool_starts.clear();
+                // Unconditional: a run with no timestamped message never
+                // drains spans above, and leftovers would subtract from the
+                // next run's first span.
+                self.tool_spans.clear();
+                self.retry_spans.clear();
+                self.retry_from = None;
+                let usage = summed.map(|mut u| {
+                    u.context_window = window;
+                    u.api_duration_ms = api_duration_ms;
+                    u
+                });
 
                 vec![self.event(AgentEventPayload::TurnCompleted {
                     status,
@@ -255,18 +358,22 @@ impl Mapper {
                 tool_name,
                 args,
                 ..
-            } => vec![self.event(AgentEventPayload::ToolCallStarted {
-                call_id: tool_call_id,
-                tool_type: tool_type(&tool_name),
-                name: tool_name,
-                input: if args.is_object() {
-                    args
-                } else {
-                    Value::Object(Default::default())
-                },
-                raw_input: None,
-                title: None,
-            })],
+            } => {
+                self.tool_starts
+                    .insert(tool_call_id.clone(), std::time::Instant::now());
+                vec![self.event(AgentEventPayload::ToolCallStarted {
+                    call_id: tool_call_id,
+                    tool_type: tool_type(&tool_name),
+                    name: tool_name,
+                    input: if args.is_object() {
+                        args
+                    } else {
+                        Value::Object(Default::default())
+                    },
+                    raw_input: None,
+                    title: None,
+                })]
+            }
 
             PiEvent::ToolExecutionEnd {
                 tool_call_id,
@@ -274,7 +381,24 @@ impl Mapper {
                 is_error,
                 duration_ms,
                 ..
-            } => vec![self.event(AgentEventPayload::ToolCallCompleted {
+            } => {
+                // Measured span wins over the wire duration: the wire counts
+                // execution only, so an approval wait inside the local span
+                // would otherwise charge to generation.
+                match self.tool_starts.remove(&tool_call_id) {
+                    Some(at) => self.tool_spans.push((at, std::time::Instant::now())),
+                    None => {
+                        if let Some(ms) = duration_ms {
+                            let end = std::time::Instant::now();
+                            if let Some(start) =
+                                end.checked_sub(std::time::Duration::from_millis(ms))
+                            {
+                                self.tool_spans.push((start, end));
+                            }
+                        }
+                    }
+                }
+                vec![self.event(AgentEventPayload::ToolCallCompleted {
                 call_id: tool_call_id,
                 result: ToolResult {
                     text: flatten_content(&result),
@@ -284,7 +408,8 @@ impl Mapper {
                     duration_ms,
                     images: Vec::new(),
                 },
-            })],
+                })]
+            }
 
             // A failed model request being tried again. It drives the retry
             // indicator, which takes the working one's place — the turn is
@@ -294,20 +419,55 @@ impl Mapper {
                 attempt,
                 max_attempts,
                 error_message,
-            } => vec![self.event(AgentEventPayload::ApiRetry {
-                // Defaulted rather than dropped: the indicator's whole message
-                // is "attempt N of M", so a retry that arrives without them
-                // still has to draw something, and `1` is the honest floor for
-                // a count nobody sent.
-                attempt: attempt.unwrap_or(1),
-                max_retries: max_attempts.unwrap_or(1),
-                // pi reports no HTTP status, and a cause it could not name is
-                // one absence rather than two spellings of it — the same reading
-                // that drops Claude Code's literal `unknown` on the way in.
-                status: None,
-                reason: error_message.filter(|m| !m.trim().is_empty()),
-                message: None,
-            })],
+                delay_ms,
+            } => {
+                // Pi reports the backoff itself (`delayMs`): window it exactly
+                // rather than closing at `auto_retry_end`, which arrives only
+                // when the recovered message finishes and would swallow the
+                // recovery call into the wait.
+                match delay_ms {
+                    Some(ms) => {
+                        let at = std::time::Instant::now();
+                        if let Some(end) = at.checked_add(std::time::Duration::from_millis(ms)) {
+                            self.retry_spans.push((at, end));
+                        }
+                    }
+                    None => {
+                        self.retry_unmeasured = true;
+                        self.retry_from.get_or_insert_with(std::time::Instant::now);
+                    }
+                }
+                let mut out = vec![self.event(AgentEventPayload::ApiRetry {
+                    // Defaulted rather than dropped: the indicator's whole
+                    // message is "attempt N of M", so a retry that arrives
+                    // without them still has to draw something, and `1` is
+                    // the honest floor for a count nobody sent.
+                    attempt: attempt.unwrap_or(1),
+                    max_retries: max_attempts.unwrap_or(1),
+                    // pi reports no HTTP status, and a cause it could not
+                    // name is one absence rather than two spellings of it —
+                    // the same reading that drops Claude Code's literal
+                    // `unknown` on the way in.
+                    status: None,
+                    reason: error_message.filter(|m| !m.trim().is_empty()),
+                    message: None,
+                })];
+                if delay_ms.is_none() {
+                    // Invalidate live TPS at the retry itself, not at the
+                    // next snapshot: a zero denominator reads as hidden, so
+                    // no stale rate survives into the recovered reply.
+                    out.push(self.event(AgentEventPayload::UsageUpdate(Usage {
+                        api_duration_ms: Some(0),
+                        ..Default::default()
+                    })));
+                }
+                out
+            }
+
+            PiEvent::AutoRetryEnd => {
+                self.close_retry();
+                Vec::new()
+            }
 
             PiEvent::CompactionStart => {
                 vec![self.event(AgentEventPayload::ContextCompactionStarted)]
@@ -387,6 +547,7 @@ impl Mapper {
             stop_reason,
             error_message,
             usage,
+            timestamp,
             ..
         } = message
         else {
@@ -401,6 +562,18 @@ impl Mapper {
             stop_reason,
             error_message,
         });
+        // Generation span of the call that just landed: since the previous
+        // message started, minus the tool time in between (#424).
+        if let Some(t) = timestamp {
+            self.close_retry();
+            if let Some(last) = self.last_msg_ts {
+                self.gen_ms += t.saturating_sub(last).saturating_sub(self.excluded_ms());
+            } else {
+                self.excluded_ms();
+            }
+            self.last_msg_ts = Some(t);
+        }
+        let mut live: Option<Usage> = None;
         if let Some(u) = usage {
             // This reading is newer than any compaction before it, so the
             // suppression that one armed is spent.
@@ -414,10 +587,37 @@ impl Mapper {
                 total_tokens: Some(u.total_tokens),
                 ..Usage::default()
             });
+            // The live snapshot pairs tokens with completed spans only: the
+            // span just added ends at this message's start, so it belongs to
+            // the previous call. Snapshotting before this message's tokens
+            // land keeps numerator and denominator on the same calls; the
+            // settled sum below still counts every message (#424 review).
+            let mut snapshot = self.turn_usage.clone().unwrap_or_default();
+            snapshot.api_duration_ms = if self.retry_unmeasured {
+                None
+            } else {
+                (self.gen_ms > 0).then_some(self.gen_ms)
+            };
+            live = Some(snapshot);
+            // Sum every committed message this turn (#424); `usage` alone is
+            // the newest call and undercounts multi-call turns.
+            let add = |slot: &mut Option<u64>, v: u64| {
+                *slot = Some(slot.unwrap_or(0) + v);
+            };
+            let acc = self.turn_usage.get_or_insert_with(Usage::default);
+            add(&mut acc.input_tokens, u.input);
+            add(&mut acc.output_tokens, u.output);
+            add(&mut acc.cached_input_tokens, u.cache_read);
+            add(&mut acc.cache_write_tokens, u.cache_write);
+            add(&mut acc.reasoning_tokens, u.reasoning);
+            add(&mut acc.total_tokens, u.total_tokens);
         }
 
         let message_id = self.message_id.clone();
         let mut out = Vec::new();
+        if let Some(u) = live {
+            out.push(self.event(AgentEventPayload::UsageUpdate(u)));
+        }
 
         for (index, block) in content.into_iter().enumerate() {
             let block_ref = message_id.as_ref().map(|id| BlockRef {

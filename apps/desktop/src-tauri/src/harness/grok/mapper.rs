@@ -33,6 +33,37 @@ const LOGIN_NEEDLES: &[&str] = &["authentication required", "not authenticated",
 /// on `subagent_spawned` (`general-purpose`), so this is the fallback alone.
 const SUBAGENT_LABEL: &str = "Subagent";
 
+/// One cumulative counter's chain. A delta is this turn's figure only when
+/// both readings exist back to back: a missing reading breaks the chain, and
+/// the next present one only re-bases it — spanning the gap would attribute
+/// two turns' counts to one.
+#[derive(Default)]
+struct CumTrack {
+    prev: Option<u64>,
+    broken: bool,
+}
+
+impl CumTrack {
+    fn delta(&mut self, now: Option<u64>) -> Option<u64> {
+        match now {
+            Some(n) => {
+                let d = if self.broken {
+                    None
+                } else {
+                    self.prev.map_or(Some(n), |p| n.checked_sub(p))
+                };
+                self.prev = Some(n);
+                self.broken = false;
+                d
+            }
+            None => {
+                self.broken = true;
+                None
+            }
+        }
+    }
+}
+
 /// Per-session state the mapping needs across lines.
 pub struct Mapper {
     /// Wain's own id, which for grok is also grok's: `_meta.sessionId` on
@@ -48,6 +79,14 @@ pub struct Mapper {
     /// The newest occupancy reading, folded onto the turn's own `TurnCompleted`
     /// — the composer's ring reads it back out of the log.
     occupancy: Option<ContextWindow>,
+    /// Cumulative chains from the nested session usage (#424): per-turn API
+    /// time, cache writes and token sums are deltas along each chain.
+    cum_api: CumTrack,
+    cum_cache_creation: CumTrack,
+    cum_input: CumTrack,
+    cum_output: CumTrack,
+    cum_cached_read: CumTrack,
+    cum_reasoning: CumTrack,
     /// The context window of the model this session is on, learned from the
     /// handshake. `_meta.totalTokens` is a count with no denominator on it.
     window: u64,
@@ -78,6 +117,12 @@ impl Mapper {
             open: None,
             blocks: 0,
             occupancy: None,
+            cum_api: CumTrack::default(),
+            cum_cache_creation: CumTrack::default(),
+            cum_input: CumTrack::default(),
+            cum_output: CumTrack::default(),
+            cum_cached_read: CumTrack::default(),
+            cum_reasoning: CumTrack::default(),
             window,
             outputs: HashMap::new(),
             pending_spawns: Vec::new(),
@@ -408,16 +453,58 @@ impl Mapper {
         };
 
         let meta = response.meta.clone();
+        // Nested usage is session-cumulative: this turn's API time, cache
+        // writes and token sums are the deltas (#424). The top-level counts
+        // are the final call's alone, so pairing them with the whole turn's
+        // time understates speed and miscounts multi-call turns. A reset or
+        // absent reading yields none, never a negative.
+        let (api_duration_ms, cache_write_tokens, cum_input, cum_output, cum_cached, cum_reasoning) =
+            match meta.usage {
+                Some(cum) => {
+                    let api = self.cum_api.delta(cum.api_duration_ms).filter(|ms| *ms > 0);
+                    let write = self.cum_cache_creation.delta(cum.cache_creation_tokens);
+                    let input = self.cum_input.delta(cum.input_tokens);
+                    let output = self.cum_output.delta(cum.output_tokens);
+                    let cached = self.cum_cached_read.delta(cum.cached_read_tokens);
+                    let reasoning = self.cum_reasoning.delta(cum.reasoning_tokens);
+                    (api, write, input, output, cached, reasoning)
+                }
+                None => {
+                    self.cum_api.delta(None);
+                    self.cum_cache_creation.delta(None);
+                    self.cum_input.delta(None);
+                    self.cum_output.delta(None);
+                    self.cum_cached_read.delta(None);
+                    self.cum_reasoning.delta(None);
+                    (None, None, None, None, None, None)
+                }
+            };
+        // Scope-matched or absent: with nested usage present, a missing or
+        // reset delta hides that figure rather than borrowing the final
+        // call's count to divide by the whole turn's time.
+        let (input_tokens, output_tokens, cached_input_tokens, reasoning_tokens) =
+            if meta.usage.is_some() {
+                (cum_input, cum_output, cum_cached, cum_reasoning)
+            } else {
+                (
+                    meta.input_tokens,
+                    meta.output_tokens,
+                    meta.cached_read_tokens,
+                    meta.reasoning_tokens,
+                )
+            };
         out.push(self.turn_completed(
             status,
             Some(response.stop_reason),
             final_text,
             false,
             Some(Usage {
-                input_tokens: meta.input_tokens,
-                output_tokens: meta.output_tokens,
-                cached_input_tokens: meta.cached_read_tokens,
-                reasoning_tokens: meta.reasoning_tokens,
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
+                api_duration_ms,
                 context_window: self.occupancy,
                 ..Default::default()
             }),

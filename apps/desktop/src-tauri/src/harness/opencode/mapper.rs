@@ -89,10 +89,22 @@ pub struct Mapper {
     /// The input of every drawn call still running, for a permission ask
     /// that names none of its own — see [`Mapper::running_input`].
     running: HashMap<String, Value>,
+    /// Active generation time (#424), summed over ModelRequestStarted spans.
+    gen_start: Option<std::time::Instant>,
+    api_ms: u64,
+    /// The newest closed span's length. The prompt answer's counts are the
+    /// final call's alone, so its speed pairs with this span, not the turn's
+    /// summed generation time (#424 review).
+    last_span_ms: Option<u64>,
+    /// OpenCode 2 aggregates every step's counts into the prompt answer, so
+    /// its speed pairs with the whole turn's generation time instead.
+    aggregate_usage: bool,
+    /// A retry closed the span and generation has not resumed yet.
+    retry_open: bool,
 }
 
 impl Mapper {
-    pub fn new(session_id: String, seq: Arc<AtomicU64>) -> Self {
+    pub fn new(session_id: String, seq: Arc<AtomicU64>, aggregate_usage: bool) -> Self {
         Self {
             session_id,
             seq,
@@ -105,6 +117,11 @@ impl Mapper {
             running: HashMap::new(),
             background: HashMap::new(),
             message: None,
+            gen_start: None,
+            api_ms: 0,
+            last_span_ms: None,
+            aggregate_usage,
+            retry_open: false,
         }
     }
 
@@ -124,7 +141,7 @@ impl Mapper {
     }
 
     pub fn map(&mut self, event: OpenCodeEvent) -> Vec<AgentEvent> {
-        match event {
+        let mut out = match event {
             OpenCodeEvent::Update(update) => self.update(update),
             OpenCodeEvent::ChildUpdate { child, update } => {
                 self.child_update(&child, update);
@@ -132,6 +149,70 @@ impl Mapper {
             }
             OpenCodeEvent::PromptDone(response) => self.prompt_done(*response),
             OpenCodeEvent::PromptFailed { message } => self.prompt_failed(message),
+        };
+        self.account_generation(&mut out);
+        out
+    }
+
+    /// Folds just-minted events into the generation-time sum (#424) and
+    /// stamps it onto a closing turn's usage.
+    fn account_generation(&mut self, out: &mut [AgentEvent]) {
+        for ev in out.iter_mut() {
+            match &mut ev.payload {
+                AgentEventPayload::ModelRequestStarted => {
+                    self.retry_open = false;
+                    if self.gen_start.is_none() {
+                        self.gen_start = Some(std::time::Instant::now());
+                    }
+                }
+                // Backoff is not generation: close the span here. The retry
+                // clearing reopens it — by its marker, or by the first delta
+                // of the recovered reply when no marker arrives.
+                AgentEventPayload::ApiRetry { .. } => {
+                    self.retry_open = true;
+                    if let Some(start) = self.gen_start.take() {
+                        let ms = start.elapsed().as_millis() as u64;
+                        self.api_ms += ms;
+                        self.last_span_ms = Some(ms);
+                    }
+                }
+                AgentEventPayload::Delta(_) => {
+                    if self.retry_open && self.gen_start.is_none() {
+                        self.gen_start = Some(std::time::Instant::now());
+                        self.retry_open = false;
+                    }
+                }
+                AgentEventPayload::ToolCallStarted { .. } => {
+                    if let Some(start) = self.gen_start.take() {
+                        let ms = start.elapsed().as_millis() as u64;
+                        self.api_ms += ms;
+                        self.last_span_ms = Some(ms);
+                    }
+                }
+                AgentEventPayload::TurnCompleted { usage, .. } => {
+                    if let Some(start) = self.gen_start.take() {
+                        let ms = start.elapsed().as_millis() as u64;
+                        self.api_ms += ms;
+                        self.last_span_ms = Some(ms);
+                    }
+                    if let Some(u) = usage {
+                        // OpenCode 1's answer counts are the final call's
+                        // (see `last_span_ms`), so its speed pairs with that
+                        // span alone. OpenCode 2 aggregates every step, so
+                        // its counts pair with the whole turn instead.
+                        let span = if self.aggregate_usage {
+                            self.api_ms
+                        } else {
+                            self.last_span_ms.unwrap_or(self.api_ms)
+                        };
+                        u.api_duration_ms = (span > 0).then_some(span);
+                    }
+                    self.api_ms = 0;
+                    self.last_span_ms = None;
+                    self.retry_open = false;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -359,6 +440,16 @@ impl Mapper {
                 }));
                 out
             }
+            // The retry cleared (its null marker): generation resumes here,
+            // so reopen the span the ApiRetry closed.
+            Some(_) => {
+                let was_open = self.turn_open;
+                let mut out = self.ensure_turn();
+                if was_open {
+                    out.push(self.event(AgentEventPayload::ModelRequestStarted));
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }
@@ -465,6 +556,7 @@ impl Mapper {
                 input_tokens: usage.input_tokens,
                 output_tokens: usage.output_tokens,
                 cached_input_tokens: usage.cached_read_tokens,
+                cache_write_tokens: usage.cached_write_tokens,
                 reasoning_tokens: usage.thought_tokens,
                 context_window: self.occupancy,
                 ..Default::default()
@@ -736,7 +828,7 @@ mod tests {
     /// Replays a capture the way the read loop does: updates for the session
     /// the capture opened, then the answer to the last prompt sent.
     fn replay(fixture: &str) -> Vec<AgentEvent> {
-        replay_into(&mut Mapper::new("s".into(), Arc::new(AtomicU64::new(0))), fixture)
+        replay_into(&mut Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false), fixture)
     }
 
     fn replay_into(mapper: &mut Mapper, fixture: &str) -> Vec<AgentEvent> {
@@ -942,7 +1034,7 @@ mod tests {
                 _ => None,
             })
         };
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)));
+        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false);
         let first = replay_into(&mut mapper, include_str!("fixtures/child_permission_v2.jsonl"));
         assert!(matches!(first.last().unwrap().payload, P::TurnCompleted { status: TurnStatus::Success, .. }));
         assert_eq!(closed(&first), None, "the child is still running");
@@ -994,7 +1086,7 @@ mod tests {
     /// session; the retry is the shape its `translate.ts` sends.
     #[test]
     fn opencode_2_compaction_and_retry_markers_draw() {
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)));
+        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false);
         let mut map = |update: Value| {
             let note = super::super::parser::parse_notification(
                 "session/update",
@@ -1025,8 +1117,11 @@ mod tests {
             "error": {"type": "api", "message": "Overloaded", "status": 529}}}}));
         assert!(matches!(&retry[0].payload,
             P::ApiRetry { attempt: 2, status: Some(529), message: Some(m), .. } if m == "Overloaded"));
+        // Cleared reopens generation: the span the retry closed starts again
+        // here, or the recovered reply would be timed against the attempt
+        // that failed (#424 review).
         let cleared = map(json!({"sessionUpdate": "session_info_update", "_meta": {"opencode/retry": null}}));
-        assert!(cleared.is_empty());
+        assert!(cleared.iter().any(|e| matches!(e.payload, P::ModelRequestStarted)));
     }
 
     /// Stop answers `cancelled`, a success, and the killed shell closes on its
@@ -1152,7 +1247,7 @@ mod tests {
             };
             mapper.map(OpenCodeEvent::Update(note.update));
         }
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)));
+        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false);
         feed(&mut mapper, json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "read",
                                  "kind": "read", "status": "pending", "locations": [], "rawInput": {}}));
         feed(&mut mapper, json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1",

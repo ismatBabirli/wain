@@ -401,6 +401,7 @@ function App() {
     backgroundTasks,
     liveTaskIds,
     contextUsage,
+    turnStatsView,
     error,
     setError,
     handleModelChange,
@@ -5606,6 +5607,7 @@ function App() {
               onOpenWorktreeBranches={refreshBranches}
               onAttach={() => void pickAttachments(attachmentKey(composerKey, composerCwd))}
               contextUsage={contextUsage}
+              turnStats={turnStatsView}
               tasks={selectedBot ? { counts: taskCount, onOpen: () => showPanel("tasks") } : undefined}
               isNewSession={!selectedSessionId}
               agentSwitch={!!selectedBot}

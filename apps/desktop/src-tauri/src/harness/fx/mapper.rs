@@ -87,6 +87,10 @@ pub struct Mapper {
     /// it began. fx's answer to that prompt is not the agent talking, so its
     /// text is dropped and the turn closes on `ContextCompacted`.
     compaction: Option<(Option<u64>, std::time::Instant)>,
+    /// Active generation time (#424): from each minted `ModelRequestStarted`
+    /// to the next tool call or the turn's end, summed. fx sends no durations.
+    gen_start: Option<std::time::Instant>,
+    api_ms: u64,
 }
 
 /// An open delegated run, by its spawning call.
@@ -116,6 +120,8 @@ impl Mapper {
             stops: HashMap::new(),
             shells: HashSet::new(),
             compaction: None,
+            gen_start: None,
+            api_ms: 0,
         }
     }
 
@@ -151,11 +157,49 @@ impl Mapper {
     }
 
     pub fn map(&mut self, event: FxEvent) -> Vec<AgentEvent> {
-        match event {
+        let mut out = match event {
             FxEvent::Update(update) => self.update(update),
             FxEvent::PromptDone(response) => self.prompt_done(response),
             FxEvent::PromptFailed { message } => self.prompt_failed(message),
             FxEvent::Unknown => Vec::new(),
+        };
+        self.account_generation(&mut out);
+        out
+    }
+
+    /// Folds the events just minted into the generation-time sum (#424) and
+    /// stamps it onto a closing turn's usage.
+    fn account_generation(&mut self, out: &mut [AgentEvent]) {
+        for ev in out.iter_mut() {
+            match &mut ev.payload {
+                AgentEventPayload::ModelRequestStarted => {
+                    if self.gen_start.is_none() {
+                        self.gen_start = Some(std::time::Instant::now());
+                    }
+                }
+                // Backoff is not generation: close the span here, and the
+                // recovery's own ModelRequestStarted opens the next one.
+                AgentEventPayload::ApiRetry { .. } => {
+                    if let Some(start) = self.gen_start.take() {
+                        self.api_ms += start.elapsed().as_millis() as u64;
+                    }
+                }
+                AgentEventPayload::ToolCallStarted { .. } => {
+                    if let Some(start) = self.gen_start.take() {
+                        self.api_ms += start.elapsed().as_millis() as u64;
+                    }
+                }
+                AgentEventPayload::TurnCompleted { usage, .. } => {
+                    if let Some(start) = self.gen_start.take() {
+                        self.api_ms += start.elapsed().as_millis() as u64;
+                    }
+                    if let Some(u) = usage {
+                        u.api_duration_ms = (self.api_ms > 0).then_some(self.api_ms);
+                    }
+                    self.api_ms = 0;
+                }
+                _ => {}
+            }
         }
     }
 

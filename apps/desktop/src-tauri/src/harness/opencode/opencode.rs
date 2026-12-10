@@ -687,7 +687,8 @@ async fn read_stdout(
     seq: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut lines = BufReader::new(stdout).lines();
-    let mut mapper = mapper::Mapper::new(handles.session_id.clone(), seq.clone());
+    let aggregate_usage = crate::binpath::opencode_v2().await;
+    let mut mapper = mapper::Mapper::new(handles.session_id.clone(), seq.clone(), aggregate_usage);
     let mut ready = Some(ready);
     let mut transport: Option<Transport> = None;
     // Set once OpenCode's own title has been read back, so later turns ask
