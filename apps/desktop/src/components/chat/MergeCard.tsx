@@ -51,7 +51,12 @@ export const MergeCardHostContext = createContext<MergeCardHost | null>(null);
 
 /// What the chat a card sits in says about it: how many of the reader's
 /// messages followed each card, and whether this is a bot's chat.
-export const MergeCardChatContext = createContext<{ after: Map<string, number>; bot: boolean }>({
+export const MergeCardChatContext = createContext<{
+  after: Map<string, number>;
+  bot: boolean;
+  /// Cards superseded by a newer visible card for the same PR in this chat.
+  hiddenCards?: ReadonlySet<string>;
+}>({
   after: new Map(),
   bot: false,
 });
@@ -122,7 +127,8 @@ export default function MergeCard({ event }: { event: AgentEvent }) {
   const warm = { onPointerEnter, onPointerLeave, onPointerDown };
   if (!payload) return null;
   // Put away by its task since it was posted: the card leaves with the mark.
-  if (putAway) return null;
+  // Superseded here too: a newer visible card for this PR stands in the chat.
+  if (putAway || chat.hiddenCards?.has(event.id)) return null;
   const card = { ...payload, projectPath: repo };
   // Without `machine`, the task lives where the chat does, even where no list
   // has told us yet.

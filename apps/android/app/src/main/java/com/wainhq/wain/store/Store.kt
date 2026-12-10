@@ -259,6 +259,9 @@ class Store(private val context: Context) {
     private val statuses = mutableMapOf<SessionKey, StatusEvent>()
     private val marksAt = mutableMapOf<ProjectKey, Long>()
     private val marking = mutableSetOf<ProjectKey>()
+
+    /** Servers with a settled read in flight, so overlapping callers share one. */
+    private val settlingHosts = mutableSetOf<String>()
     private val downSince = mutableMapOf<String, Long>()
     private val reading = mutableSetOf<String>()
     /** Transcripts opened while their server was down, read once it connects. */
@@ -701,7 +704,7 @@ class Store(private val context: Context) {
         // row this read just dropped may have settled under the same write.
         // Launched, not awaited: `loadSettled` reads every server serially,
         // and missed transcripts below must not wait on a slow host (#451).
-        scope.launch { loadSettled() }
+        scope.launch { loadSettled(server) }
         val opened = waiting.filter { it.server == server }
         waiting.removeAll(opened.toSet())
         for (key in (transcripts.keys + transcriptErrors.keys + opened).toSet()) if (key.server == server) reload(key)
@@ -808,12 +811,19 @@ class Store(private val context: Context) {
     suspend fun loadSettled() {
         var failed: String? = null
         for (s in servers.filter { serverState[it.id] == ConnState.Connected }) {
-            val held = items.filter { it.key.server == s.id && it.value.archived == true }.mapValues { it.value.modified }
-            val read = runCatching { decodeList<SessionItem>(call(s.id, "list_session_index_items", jsonOf("archived" to true))) }
-            val list = read.getOrNull() ?: run {
-                failed = read.exceptionOrNull()?.message ?: "The server didn't answer."
-                null
-            } ?: continue
+            failed = loadSettled(s.id) ?: failed
+        }
+        settledError = failed
+    }
+
+    /** One server's settled sessions; a host already being read is shared, not re-asked. */
+    suspend fun loadSettled(server: String): String? {
+        if (!settlingHosts.add(server)) return null
+        try {
+            if (serverState[server] != ConnState.Connected) return null
+            val held = items.filter { it.key.server == server && it.value.archived == true }.mapValues { it.value.modified }
+            val read = runCatching { decodeList<SessionItem>(call(server, "list_session_index_items", jsonOf("archived" to true))) }
+            val list = read.getOrNull() ?: return read.exceptionOrNull()?.message ?: "The server didn't answer."
             val listedIds = list.map { it.sessionId }.toSet()
             val next = items.toMutableMap()
             // A row the reply leaves out was deleted, unless an event moved it meanwhile.
@@ -821,10 +831,12 @@ class Store(private val context: Context) {
                 val now = next[key]
                 if (now != null && now.archived == true && now.modified == modified) next.remove(key)
             }
-            for (item in list) next[SessionKey(s.id, item.sessionId)] = merged(SessionKey(s.id, item.sessionId), item)
+            for (item in list) next[SessionKey(server, item.sessionId)] = merged(SessionKey(server, item.sessionId), item)
             putItems(next)
+            return null
+        } finally {
+            settlingHosts.remove(server)
         }
-        settledError = failed
     }
 
     /** Why the last settled read failed on a server, so the settled view offers Retry rather than "Nothing settled." */
@@ -839,9 +851,13 @@ class Store(private val context: Context) {
     /** A status event that arrived while a read was out is newer than the read, so it wins. */
     internal fun merged(key: SessionKey, read: SessionItem): SessionItem {
         dropStalePick(key, read)
-        val s = statuses[key] ?: return read
-        val m = s.modified ?: return read
-        return if (m >= read.modified) read.copy(status = s.status, modified = m, finished = s.finished ?: read.finished) else read
+        // A read sampled before a live dismissal holds older dismissals than
+        // the row an event installed since; `modified` says which is newer.
+        val held = items[key]?.takeIf { read.modified < it.modified }
+        val base = if (held != null) read.copy(dismissedPrs = held.dismissedPrs) else read
+        val s = statuses[key] ?: return base
+        val m = s.modified ?: return base
+        return if (m >= base.modified) base.copy(status = s.status, modified = m, finished = s.finished ?: base.finished) else base
     }
 
     // Sessions

@@ -186,6 +186,8 @@ final class Store {
     @ObservationIgnored private var resharing = false
     @ObservationIgnored private var marksAt: [ProjectKey: Date] = [:]
     @ObservationIgnored private var marking: Set<ProjectKey> = []
+    /// Servers with a settled read in flight, so overlapping callers share one.
+    @ObservationIgnored private var settlingHosts: Set<UUID> = []
     /// `dropTranscripts` calls so far, and the session the last one kept, so a read out across a drop knows.
     @ObservationIgnored private var drops = 0
     @ObservationIgnored private var kept: SessionKey?
@@ -751,7 +753,7 @@ final class Store {
         // row this read just dropped may have settled under the same write.
         // Detached: `loadSettled` reads every server serially, and missed
         // transcripts below must not wait on an unrelated slow host (#451).
-        Task { await loadSettled() }
+        Task { await loadSettled(server) }
         Task { await loadPreviews(server) }
         // A failed first read holds no transcript, so its error is what remembers it.
         let opened = waiting.filter { $0.server == server }
@@ -1143,17 +1145,24 @@ final class Store {
     /// Settled sessions, read only when the settled view asks: the live read
     /// leaves them out, and its next pass clears them again.
     func loadSettled() async {
-        for s in servers where serverState[s.id] == .connected {
-            // Rows held before the read; one the reply leaves out was deleted, unless an event
-            // moved it meanwhile. Unsettling leaves `modified` alone, so `archived` is read again too.
-            let held = items.filter { $0.key.server == s.id && $0.value.archived == true }.mapValues(\.modified)
-            guard let list: [SessionItem] = try? await call(s.id, "list_session_index_items", ["archived": true]) else { continue }
-            let listed = Set(list.map(\.sessionId))
-            for (key, modified) in held where !listed.contains(key.id) {
-                if let now = items[key], now.archived == true, now.modified == modified { items[key] = nil }
-            }
-            for item in list { store(SessionKey(server: s.id, id: item.sessionId), item) }
+        for s in servers where serverState[s.id] == .connected { await loadSettled(s.id) }
+    }
+
+    /// One server's settled sessions. A second read for a host already being
+    /// read returns at once: connect, cards and the settled view overlap here.
+    func loadSettled(_ server: UUID) async {
+        guard settlingHosts.insert(server).inserted else { return }
+        defer { settlingHosts.remove(server) }
+        guard serverState[server] == .connected else { return }
+        // Rows held before the read; one the reply leaves out was deleted, unless an event
+        // moved it meanwhile. Unsettling leaves `modified` alone, so `archived` is read again too.
+        let held = items.filter { $0.key.server == server && $0.value.archived == true }.mapValues(\.modified)
+        guard let list: [SessionItem] = try? await call(server, "list_session_index_items", ["archived": true]) else { return }
+        let listed = Set(list.map(\.sessionId))
+        for (key, modified) in held where !listed.contains(key.id) {
+            if let now = items[key], now.archived == true, now.modified == modified { items[key] = nil }
         }
+        for item in list { store(SessionKey(server: server, id: item.sessionId), item) }
     }
 
     /// Writes an entry read off the index. A status event that arrived while
@@ -1165,6 +1174,9 @@ final class Store {
     private func merged(_ key: SessionKey, _ read: SessionItem) -> SessionItem {
         dropStalePick(key, read)
         var item = read
+        // A read sampled before a live dismissal holds older dismissals than
+        // the row an event installed since; `modified` says which is newer.
+        if let held = items[key], read.modified < held.modified { item.dismissedPrs = held.dismissedPrs }
         if let s = statuses[key], let m = s.modified, m >= item.modified {
             item.status = s.status
             item.modified = m

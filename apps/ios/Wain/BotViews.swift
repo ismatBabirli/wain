@@ -287,6 +287,7 @@ struct BotStartView: View {
 /// A bot's chat: the conversation, a line where it started or messaged a task,
 /// merge cards, lessons, and a time label wherever 15 minutes passed between rows.
 struct BotChatRows: View {
+    @Environment(Store.self) private var store
     /// Any of the chat's sessions: its rows reach only for the server.
     let key: SessionKey
     /// The whole chat's items, its sessions oldest first (`chatItems`).
@@ -302,9 +303,32 @@ struct BotChatRows: View {
                 Text(label).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
                     .frame(maxWidth: .infinity).padding(.top, Theme.Space.s)
             }
-            BotRowView(key: key, row: row, late: late(items, row))
+            BotRowView(key: key, row: row, late: late(items, row), hiddenCard: hiddenCards(items).contains(row.id))
                 .heldRow(row.id)
         }
+    }
+
+    /// Cards a newer visible card for the same PR stands over: one visible
+    /// merge card per PR, as the desktop draws (#451).
+    private func hiddenCards(_ items: [BotItem]) -> Set<String> {
+        var latest: [String: String] = [:]
+        for item in items {
+            guard case .card(let id, let card, _) = item else { continue }
+            let gone = cardTaskKey(card).flatMap { store.items[$0]?.dismissedPrs }?.contains { $0.url == card.url } ?? false
+            if !gone { latest[card.url] = id }
+        }
+        var hidden: Set<String> = []
+        for item in items {
+            guard case .card(let id, let card, _) = item else { continue }
+            if latest[card.url] != id { hidden.insert(id) }
+        }
+        return hidden
+    }
+
+    private func cardTaskKey(_ card: MergeCard) -> SessionKey? {
+        guard let machine = card.machine else { return SessionKey(server: key.server, id: card.taskId) }
+        return store.servers.first { $0.via?.parent == key.server && ($0.via?.machine == machine || $0.name == machine) }
+            .map { SessionKey(server: $0.id, id: card.taskId) }
     }
 
     /// Before the first row, and before any row 15 minutes or more after the one above.
@@ -384,6 +408,8 @@ private struct BotRowView: View {
     let key: SessionKey
     let row: BotRow
     let late: Bool
+    /// A newer visible card for this PR stands in the chat (#451).
+    let hiddenCard: Bool
     @State private var expanded = false
 
     var body: some View {
@@ -403,10 +429,12 @@ private struct BotRowView: View {
             case .notice(_, let text, _):
                 FailureRow(text: text)
             case .card(_, let card, _):
-                VStack(alignment: .leading, spacing: 6) {
-                    MergeCardView(server: key.server, card: card, compact: late)
-                    let pr = store.marks[ProjectKey(server: key.server, path: card.prPath)]?.values.first { $0.number == card.number }
-                    if pr?.state == "OPEN", let bot = store.bot(key) { AutoMergeHint(server: key.server, bot: bot) }
+                if !hiddenCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        MergeCardView(server: key.server, card: card, compact: late)
+                        let pr = store.marks[ProjectKey(server: key.server, path: card.prPath)]?.values.first { $0.number == card.number }
+                        if pr?.state == "OPEN", let bot = store.bot(key) { AutoMergeHint(server: key.server, bot: bot) }
+                    }
                 }
             case .issues(let id, let card, let sessionId, let started, _):
                 IssueCardView(session: SessionKey(server: key.server, id: sessionId), cardId: id, card: card, started: started)
@@ -827,7 +855,7 @@ struct MergeCardView: View {
             await store.ensureMarks(server, card.prPath)
             // A settled task is not loaded on a fresh launch, so its dismissal
             // cannot be read until it is; loading settled rows fills it (#451).
-            if let task, store.items[task] == nil { await store.loadSettled() }
+            if let task, store.items[task] == nil { await store.loadSettled(task.server) }
         }
     }
 

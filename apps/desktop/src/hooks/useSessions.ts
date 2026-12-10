@@ -251,6 +251,7 @@ export type PaneState = {
   compacting: boolean;
   apiRetry: ApiRetryState | null;
   queuedMessages: QueuedPrompt[];
+  dismissedById: ReadonlyMap<string, readonly string[]>;
 };
 
 /// The project picked most recently, which is what launch reopens. The list is
@@ -339,6 +340,11 @@ export function useSessions() {
     // every index write: the loaded list holds one side at a time, so a
     // settled task's dismissal otherwise has nowhere to be read from (#451).
     const [dismissedById, setDismissedById] = useState<ReadonlyMap<string, readonly string[]>>(new Map());
+    // The newest index row per session, written synchronously by every
+    // application below: a list reply landing before the render that carries
+    // a queued write still finds the fresh row here, where the rendered
+    // list ref does not yet (#451).
+    const latestIndexRef = useRef(new Map<string, SessionIndexItem>());
     // Which side of the archived split the sidebar is showing. Not persisted:
     // archived is the exception view, so every launch starts on the active list.
     const [showArchived, setShowArchived] = useState(false);
@@ -1944,12 +1950,16 @@ const noteDismissed = (sessionId: string, urls: readonly string[]) => {
 /// A list read lands whole, on either side: fold it in so the map holds the
 /// side not loaded too, until its own writes take over.
 useEffect(() => {
-  for (const i of sessionIndexItems) noteDismissed(i.sessionId, (i.dismissedPrs ?? []).map((d) => d.url));
+  for (const i of sessionIndexItems) {
+    latestIndexRef.current.set(i.sessionId, i);
+    noteDismissed(i.sessionId, (i.dismissedPrs ?? []).map((d) => d.url));
+  }
 }, [sessionIndexItems]);
 
 /// Shared by the sidebar's own writes and by `session_changed`, which carries
 /// the ones `wain session settle` and friends make.
 const applyIndexItem = (updated: SessionIndexItem) => {
+  latestIndexRef.current.set(updated.sessionId, updated);
   // Every write counts here, including one for the side not loaded: that is
   // the only place a settled task's dismissal from another client lands.
   noteDismissed(updated.sessionId, (updated.dismissedPrs ?? []).map((d) => d.url));
@@ -2241,6 +2251,8 @@ const unlinkIssue = async (sessionId: string, key: string) => {
 // Applies what a dismissal write answered with to both copies, for `applyIssues`'
 // reason: the sidebar reads the index items and the open transcript its own copy.
 const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[]) => {
+  const held = latestIndexRef.current.get(sessionId);
+  if (held) latestIndexRef.current.set(sessionId, { ...held, dismissedPrs });
   noteDismissed(sessionId, dismissedPrs.map((d) => d.url));
   setSessionIndexItems((prev) =>
     prev.map((i) => (i.sessionId === sessionId ? { ...i, dismissedPrs } : i)),
@@ -2757,13 +2769,15 @@ const readServer = (server: ServerId) => {
       // A write that landed while this read was out is newer than the reply
       // sampled before it: keep the row already applied for those, or a
       // dismissal (or restore) arriving by event is overwritten by the
-      // reply, map included (#451).
-      const heldNow = new Map(sessionIndexItemsRef.current.map((i) => [i.sessionId, i]));
-      const items = reply.map((item) =>
-        (indexWrites.get(item.sessionId) ?? 0) !== (writesAtRead.get(item.sessionId) ?? 0)
-          ? (heldNow.get(item.sessionId) ?? item)
-          : item,
-      );
+      // reply, map included. Read from the synchronous latest-row ref, not
+      // the rendered list: the event may be queued ahead of this reply
+      // landing yet not yet rendered (#451).
+      const items = reply.map((item) => {
+        const written = (indexWrites.get(item.sessionId) ?? 0) !== (writesAtRead.get(item.sessionId) ?? 0);
+        const landed = written ? (latestIndexRef.current.get(item.sessionId) ?? item) : item;
+        latestIndexRef.current.set(item.sessionId, landed);
+        return landed;
+      });
       lastIndex.set(`${server}:${archived}`, items);
       answered.add(`${server}:sessions`);
       // A remote answer noted its rows as it was qualified; This Mac's
@@ -4626,6 +4640,7 @@ const paneState = (sessionId: string): PaneState => {
     compacting: compactingOf(session, paneBusy),
     apiRetry: apiRetryOf(session, paneBusy),
     queuedMessages: queuedBySession[sessionId] ?? [],
+    dismissedById,
   };
 };
 

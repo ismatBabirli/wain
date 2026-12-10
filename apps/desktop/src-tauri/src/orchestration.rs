@@ -2919,22 +2919,30 @@ pub async fn auto_merge_card(
     let Some(chat) = sessions.last() else {
         return Ok(None);
     };
+    // One visible card per PR, whoever's task posted it. This task's own
+    // visible card answers the chat (the caller may stop trying); another
+    // task's visible card answers nothing yet — the caller would cache it as
+    // this task's own and never retry when that card is put away (#451).
+    // A card its own task put away is hidden and counts for neither.
+    let mut otherVisible = false;
     for session in &sessions {
         let events = store::list_session_events(&session.session_id).await?;
         for e in &events {
             let crate::events::AgentEventPayload::MergeCard { url: u, task_id: t, .. } = &e.payload else { continue };
             if *u != url { continue; }
-            // One visible card per PR, whoever's task posted it. A card its
-            // own task put away is hidden, though, and must not stop another
-            // task's card for the same PR (#451).
             let hidden = match CardTask::find(t).await? {
                 Some(owner) => owner.row.dismissed_prs.iter().any(|d| d.url == url),
                 None => false,
             };
-            if !hidden {
+            if hidden { continue; }
+            if *t == task_id {
                 return Ok(Some(chat.session_id.clone()));
             }
+            otherVisible = true;
         }
+    }
+    if otherVisible {
+        return Ok(None);
     }
     let Some(task) = CardTask::find(&task_id).await? else {
         return Ok(None);

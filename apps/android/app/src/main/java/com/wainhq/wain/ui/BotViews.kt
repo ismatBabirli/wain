@@ -288,6 +288,20 @@ fun timeLabel(rows: List<BotRow>, i: Int): String? {
 }
 
 /** A card the reader has written three times past shrinks to its one line. */
+/** Cards a newer visible card for the same PR stands over: one visible merge card per PR (#451). */
+fun hiddenCardIds(items: List<BotItem>, store: com.wainhq.wain.store.Store, server: String): Set<String> {
+    fun taskKey(card: MergeCard): SessionKey? =
+        if (card.machine == null) SessionKey(server, card.taskId)
+        else store.servers.firstOrNull { it.via?.parent == server && (it.via.machine == card.machine || it.name == card.machine) }?.let { SessionKey(it.id, card.taskId) }
+    val latest = mutableMapOf<String, String>()
+    for (item in items) {
+        if (item !is BotItem.Card) continue
+        val gone = taskKey(item.card)?.let { store.items[it]?.dismissedPrs }?.any { it.url == item.card.url } ?: false
+        if (!gone) latest[item.card.url] = item.id
+    }
+    return items.filterIsInstance<BotItem.Card>().filter { latest[it.card.url] != it.id }.map { it.id }.toSet()
+}
+
 fun lateCard(items: List<BotItem>, row: BotRow): Boolean {
     val card = (row as? BotRow.One)?.item as? BotItem.Card ?: return false
     val i = items.indexOfFirst { it.id == card.id }
@@ -364,7 +378,7 @@ fun BotChatRow(
         timeLabel(rows, i)?.let {
             Text(it, Modifier.fillMaxWidth().padding(top = 8.dp), style = Wain.Font.footnote.copy(color = Wain.tertiary), textAlign = TextAlign.Center)
         }
-        BotRowView(key, row, lateCard(items, row), openTask, openSession, openRoutines)
+        BotRowView(key, row, lateCard(items, row), row.id in hiddenCardIds(items, LocalStore.current, key.server), openTask, openSession, openRoutines)
     }
 }
 
@@ -430,7 +444,7 @@ fun BotUserBubble(text: String, images: List<ImageRef> = emptyList(), reaction: 
 }
 
 @Composable
-private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (SessionKey) -> Unit, openSession: (SessionKey) -> Unit, openRoutines: () -> Unit) {
+private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, hiddenCard: Boolean, openTask: (SessionKey) -> Unit, openSession: (SessionKey) -> Unit, openRoutines: () -> Unit) {
     val store = LocalStore.current
     var expanded by remember { mutableStateOf(false) }
 
@@ -503,7 +517,7 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, openTask: (S
                 }
             }
             is BotItem.Notice -> FailureRow(item.text)
-            is BotItem.Card -> Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            is BotItem.Card -> if (!hiddenCard) Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 MergeCardView(key.server, item.card, late, openTask)
                 val pr = store.marks[com.wainhq.wain.model.ProjectKey(key.server, item.card.prPath)]?.values?.firstOrNull { it.number == item.card.number }
                 val owner = store.bot(key)
@@ -569,7 +583,7 @@ fun MergeCardView(server: String, card: MergeCard, compact: Boolean, openTask: (
     val taskLoaded = task?.let { store.items[it] } != null
     LaunchedEffect(card.prPath, taskConnected, taskLoaded) {
         store.ensureMarks(server, card.prPath)
-        if (task?.let { store.items[it] } == null) store.loadSettled()
+        if (task?.let { store.items[it] } == null) store.loadSettled(task?.server ?: server)
     }
     // Put away by its task since it was posted: the card leaves with the mark (#451).
     if (task?.let { store.items[it]?.dismissedPrs }?.any { it.url == card.url } == true) return
