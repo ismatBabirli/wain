@@ -464,6 +464,14 @@ impl Mapper {
                 total_tokens: Some(u.total_tokens),
                 ..Usage::default()
             });
+            // The live snapshot pairs tokens with completed spans only: the
+            // span just added ends at this message's start, so it belongs to
+            // the previous call. Snapshotting before this message's tokens
+            // land keeps numerator and denominator on the same calls; the
+            // settled sum below still counts every message (#424 review).
+            let mut snapshot = self.turn_usage.clone().unwrap_or_default();
+            snapshot.api_duration_ms = (self.gen_ms > 0).then_some(self.gen_ms);
+            live = Some(snapshot);
             // Sum every committed message this turn (#424); `usage` alone is
             // the newest call and undercounts multi-call turns.
             let add = |slot: &mut Option<u64>, v: u64| {
@@ -476,9 +484,6 @@ impl Mapper {
             add(&mut acc.cache_write_tokens, u.cache_write);
             add(&mut acc.reasoning_tokens, u.reasoning);
             add(&mut acc.total_tokens, u.total_tokens);
-            let mut snapshot = self.turn_usage.clone().unwrap_or_default();
-            snapshot.api_duration_ms = (self.gen_ms > 0).then_some(self.gen_ms);
-            live = Some(snapshot);
         }
 
         let message_id = self.message_id.clone();

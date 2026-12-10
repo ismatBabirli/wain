@@ -49,9 +49,13 @@ pub struct Mapper {
     /// — the composer's ring reads it back out of the log.
     occupancy: Option<ContextWindow>,
     /// Last cumulative readings from the nested session usage (#424): the
-    /// per-turn API time and cache writes are deltas from these.
+    /// per-turn API time, cache writes and token sums are deltas from these.
     prev_cum_api_ms: Option<u64>,
     prev_cum_cache_creation: Option<u64>,
+    prev_cum_input: Option<u64>,
+    prev_cum_output: Option<u64>,
+    prev_cum_cached_read: Option<u64>,
+    prev_cum_reasoning: Option<u64>,
     /// The context window of the model this session is on, learned from the
     /// handshake. `_meta.totalTokens` is a count with no denominator on it.
     window: u64,
@@ -84,6 +88,10 @@ impl Mapper {
             occupancy: None,
             prev_cum_api_ms: None,
             prev_cum_cache_creation: None,
+            prev_cum_input: None,
+            prev_cum_output: None,
+            prev_cum_cached_read: None,
+            prev_cum_reasoning: None,
             window,
             outputs: HashMap::new(),
             pending_spawns: Vec::new(),
@@ -414,43 +422,65 @@ impl Mapper {
         };
 
         let meta = response.meta.clone();
-        // Nested usage is session-cumulative: this turn's API time and cache
-        // writes are the deltas (#424). A reset or absent reading yields none,
-        // never a negative.
-        let (api_duration_ms, cache_write_tokens) = match meta.usage {
-            Some(cum) => {
-                let api = cum
-                    .api_duration_ms
-                    .zip(self.prev_cum_api_ms)
-                    .and_then(|(now, prev)| now.checked_sub(prev))
-                    .filter(|ms| *ms > 0)
-                    .or(cum.api_duration_ms.filter(|_| self.prev_cum_api_ms.is_none()));
-                let write = cum
-                    .cache_creation_tokens
-                    .zip(self.prev_cum_cache_creation)
-                    .and_then(|(now, prev)| now.checked_sub(prev))
-                    .or(cum.cache_creation_tokens.filter(|_| self.prev_cum_cache_creation.is_none()));
-                if let Some(v) = cum.api_duration_ms {
-                    self.prev_cum_api_ms = Some(v);
-                }
-                if let Some(v) = cum.cache_creation_tokens {
-                    self.prev_cum_cache_creation = Some(v);
-                }
-                (api, write)
-            }
-            None => (None, None),
+        // Nested usage is session-cumulative: this turn's API time, cache
+        // writes and token sums are the deltas (#424). The top-level counts
+        // are the final call's alone, so pairing them with the whole turn's
+        // time understates speed and miscounts multi-call turns. A reset or
+        // absent reading yields none, never a negative.
+        let delta = |now: Option<u64>, prev: Option<u64>| {
+            now.and_then(|n| prev.map_or(Some(n), |p| n.checked_sub(p)))
         };
+        let (api_duration_ms, cache_write_tokens, cum_input, cum_output, cum_cached, cum_reasoning) =
+            match meta.usage {
+                Some(cum) => {
+                    let api = cum
+                        .api_duration_ms
+                        .zip(self.prev_cum_api_ms)
+                        .and_then(|(now, prev)| now.checked_sub(prev))
+                        .filter(|ms| *ms > 0)
+                        .or(cum.api_duration_ms.filter(|_| self.prev_cum_api_ms.is_none()));
+                    let write = cum
+                        .cache_creation_tokens
+                        .zip(self.prev_cum_cache_creation)
+                        .and_then(|(now, prev)| now.checked_sub(prev))
+                        .or(cum.cache_creation_tokens.filter(|_| self.prev_cum_cache_creation.is_none()));
+                    let input = delta(cum.input_tokens, self.prev_cum_input);
+                    let output = delta(cum.output_tokens, self.prev_cum_output);
+                    let cached = delta(cum.cached_read_tokens, self.prev_cum_cached_read);
+                    let reasoning = delta(cum.reasoning_tokens, self.prev_cum_reasoning);
+                    if let Some(v) = cum.api_duration_ms {
+                        self.prev_cum_api_ms = Some(v);
+                    }
+                    if let Some(v) = cum.cache_creation_tokens {
+                        self.prev_cum_cache_creation = Some(v);
+                    }
+                    if let Some(v) = cum.input_tokens {
+                        self.prev_cum_input = Some(v);
+                    }
+                    if let Some(v) = cum.output_tokens {
+                        self.prev_cum_output = Some(v);
+                    }
+                    if let Some(v) = cum.cached_read_tokens {
+                        self.prev_cum_cached_read = Some(v);
+                    }
+                    if let Some(v) = cum.reasoning_tokens {
+                        self.prev_cum_reasoning = Some(v);
+                    }
+                    (api, write, input, output, cached, reasoning)
+                }
+                None => (None, None, None, None, None, None),
+            };
         out.push(self.turn_completed(
             status,
             Some(response.stop_reason),
             final_text,
             false,
             Some(Usage {
-                input_tokens: meta.input_tokens,
-                output_tokens: meta.output_tokens,
-                cached_input_tokens: meta.cached_read_tokens,
+                input_tokens: cum_input.or(meta.input_tokens),
+                output_tokens: cum_output.or(meta.output_tokens),
+                cached_input_tokens: cum_cached.or(meta.cached_read_tokens),
                 cache_write_tokens,
-                reasoning_tokens: meta.reasoning_tokens,
+                reasoning_tokens: cum_reasoning.or(meta.reasoning_tokens),
                 api_duration_ms,
                 context_window: self.occupancy,
                 ..Default::default()

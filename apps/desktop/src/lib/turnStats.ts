@@ -18,11 +18,10 @@ export type LiveUsage = {
   input: number | null;
   cached: number | null;
   cacheWrite: number | null;
-  /// Cumulative generation time where the harness sums one (pi, fx, opencode
-  /// derive it server-side; Claude readers fall back to elapsed wall time).
+  /// Cumulative generation time where the harness sums one (pi, Grok derive
+  /// it server-side). Null hides live TPS rather than decaying on wall time
+  /// through tool calls and retry backoff.
   apiMs: number | null;
-  /// Epoch ms of the first live reading this turn.
-  since: number;
 };
 
 const SUBSET_CACHE_HARNESSES = new Set(["codex", "fx", "grok"]);
@@ -46,25 +45,38 @@ export function cacheHitPct(
   return Math.round((u.cachedInputTokens / denom) * 100);
 }
 
-export function tokensPerSecond(
-  u: { outputTokens?: number | null; apiDurationMs?: number | null },
-  fallbackMs?: number | null,
-): number | null {
-  const ms = u.apiDurationMs ?? fallbackMs ?? null;
+/// Output over generation time only. Wall time includes tool execution and
+/// retry backoff, so falling back to it misstates speed and decays live
+/// while a tool runs (#424 review).
+export function tokensPerSecond(u: {
+  outputTokens?: number | null;
+  apiDurationMs?: number | null;
+}): number | null {
+  const ms = u.apiDurationMs ?? null;
   if (!u.outputTokens || ms == null || ms <= 0) return null;
   return Math.round(u.outputTokens / (ms / 1000));
 }
 
+const CANCELLED_STOP = /^(cancelled|canceled|interrupted|aborted)/i;
+
 /// The newest finished turn's figures, read back out of the log like the
-/// context gauge. A turn with usage but no computable figure of either kind
-/// does not shadow an older turn's — it has nothing to say.
+/// context gauge. Cancelled turns are transparent — a stopped turn's partial
+/// counts never replace the last completed reading — but a completed turn
+/// without a figure ends the scan: showing an older turn as "Last turn"
+/// would lie. The cache denominator follows the harness that ran that turn
+/// (the event envelope), not the session's current one.
 export function lastTurnStats(
-  events: readonly { payload: { type: string; [key: string]: unknown } }[],
-  harness: string,
+  events: readonly {
+    harness?: string;
+    payload: { type: string; [key: string]: unknown };
+  }[],
+  fallbackHarness = "",
 ): TurnStats | null {
   for (let i = events.length - 1; i >= 0; i--) {
-    const p = events[i].payload;
+    const ev = events[i];
+    const p = ev.payload;
     if (p.type !== "turn_completed") continue;
+    if (typeof p.stopReason === "string" && CANCELLED_STOP.test(p.stopReason)) continue;
     const u = p.usage as
       | {
           inputTokens?: number | null;
@@ -75,28 +87,22 @@ export function lastTurnStats(
         }
       | null
       | undefined;
-    if (!u) continue;
-    const durationMs = typeof p.durationMs === "number" ? p.durationMs : null;
+    if (!u) return null;
     const result: TurnStats = {
-      tps: tokensPerSecond(u, durationMs),
-      cachePct: cacheHitPct(harness, u),
+      tps: tokensPerSecond(u),
+      cachePct: cacheHitPct(ev.harness ?? fallbackHarness, u),
       live: false,
     };
-    if (result.tps !== null || result.cachePct !== null) return result;
+    return result.tps !== null || result.cachePct !== null ? result : null;
   }
   return null;
 }
 
-/// Live figures from accumulated usage updates. Elapsed-wall TPS needs a
-/// second on the clock before it means anything, so a just-started call
-/// shows cache only until then.
-export function liveTurnStats(live: LiveUsage, harness: string, nowMs: number): TurnStats {
-  const elapsed = nowMs - live.since;
-  return {
-    tps: tokensPerSecond(
-      { outputTokens: live.output, apiDurationMs: live.apiMs },
-      elapsed >= 1000 ? elapsed : null,
-    ),
+/// Live figures from accumulated usage updates. Null when neither figure
+/// exists yet, so the row never draws a bare live dot.
+export function liveTurnStats(live: LiveUsage, harness: string): TurnStats | null {
+  const result: TurnStats = {
+    tps: tokensPerSecond({ outputTokens: live.output, apiDurationMs: live.apiMs }),
     cachePct: cacheHitPct(harness, {
       inputTokens: live.input,
       cachedInputTokens: live.cached,
@@ -104,4 +110,5 @@ export function liveTurnStats(live: LiveUsage, harness: string, nowMs: number): 
     }),
     live: true,
   };
+  return result.tps !== null || result.cachePct !== null ? result : null;
 }

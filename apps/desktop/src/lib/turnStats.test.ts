@@ -18,9 +18,9 @@ const usage = (over: Partial<Usage>): Usage => ({
   ...over,
 });
 
-const turn = (u: Usage, durationMs: number | null = null): AgentEvent =>
+const turn = (u: Usage, stopReason: string | null = null): AgentEvent =>
   ({
-    payload: { type: "turn_completed", usage: u, durationMs },
+    payload: { type: "turn_completed", usage: u, durationMs: null, stopReason },
   }) as AgentEvent;
 
 describe("cacheHitPct", () => {
@@ -45,28 +45,44 @@ describe("cacheHitPct", () => {
 });
 
 describe("tokensPerSecond", () => {
-  it("prefers API time over wall duration", () => {
+  it("divides by reported generation time", () => {
     const u = usage({ outputTokens: 820, apiDurationMs: 10_000 });
-    expect(tokensPerSecond(u, 40_000)).toBe(82);
+    expect(tokensPerSecond(u)).toBe(82);
   });
 
-  it("falls back to wall duration for old logs", () => {
-    expect(tokensPerSecond(usage({ outputTokens: 100 }), 2_000)).toBe(50);
+  it("never falls back to wall time", () => {
+    expect(tokensPerSecond(usage({ outputTokens: 100 }))).toBeNull();
   });
 
   it("needs output and a positive duration", () => {
-    expect(tokensPerSecond(usage({ outputTokens: 0, apiDurationMs: 1000 }), null)).toBeNull();
-    expect(tokensPerSecond(usage({ outputTokens: 10 }), null)).toBeNull();
+    expect(tokensPerSecond(usage({ outputTokens: 0, apiDurationMs: 1000 }))).toBeNull();
+    expect(tokensPerSecond(usage({ outputTokens: 10 }))).toBeNull();
   });
 });
 
 describe("lastTurnStats", () => {
-  it("reads the newest turn with a figure", () => {
+  it("a finished turn without a figure hides older readings", () => {
     const events = [
       turn(usage({ outputTokens: 50, apiDurationMs: 1000, inputTokens: 100, cachedInputTokens: 50 })),
       turn(usage({})),
     ];
+    expect(lastTurnStats(events, "codex")).toBeNull();
+  });
+
+  it("a cancelled turn never replaces the last completed reading", () => {
+    const events = [
+      turn(usage({ outputTokens: 50, apiDurationMs: 1000, inputTokens: 100, cachedInputTokens: 50 })),
+      turn(usage({ outputTokens: 999, apiDurationMs: 1000 }), "cancelled"),
+    ];
     expect(lastTurnStats(events, "codex")).toEqual({ tps: 50, cachePct: 50, live: false });
+  });
+
+  it("the cache denominator follows the turn's own harness, not today's", () => {
+    const ev = {
+      ...turn(usage({ inputTokens: 10, cachedInputTokens: 16016, cacheWriteTokens: 8779 })),
+      harness: "claude_code",
+    } as AgentEvent;
+    expect(lastTurnStats([ev], "codex")).toEqual({ tps: null, cachePct: 65, live: false });
   });
 
   it("is null with no usable turn", () => {
@@ -82,18 +98,17 @@ describe("liveTurnStats", () => {
     cached: 90,
     cacheWrite: 0,
     apiMs: null,
-    since: 0,
   };
 
-  it("uses elapsed wall time when no API figure rides along", () => {
-    expect(liveTurnStats(live, "codex", 5_000)).toEqual({ tps: 82, cachePct: 90, live: true });
+  it("shows cache without TPS while no generation time is reported", () => {
+    expect(liveTurnStats(live, "codex")).toEqual({ tps: null, cachePct: 90, live: true });
   });
 
-  it("holds TPS until a second has elapsed", () => {
-    expect(liveTurnStats(live, "codex", 500)).toEqual({ tps: null, cachePct: 90, live: true });
+  it("is null when neither figure exists", () => {
+    expect(liveTurnStats({ ...live, input: null, cached: null }, "codex")).toBeNull();
   });
 
-  it("prefers a reported API duration", () => {
-    expect(liveTurnStats({ ...live, apiMs: 10_000 }, "codex", 60_000)?.tps).toBe(41);
+  it("uses a reported API duration", () => {
+    expect(liveTurnStats({ ...live, apiMs: 10_000 }, "codex")?.tps).toBe(41);
   });
 });

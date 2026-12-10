@@ -291,10 +291,10 @@ pub struct PromptResponse {
 ///
 /// `total_tokens` at this level is the session's *occupancy* — 21598 then 22429
 /// across two turns of one session. The `input_tokens`/`output_tokens` beside it
-/// are this **turn's** figures, where the nested `usage` object is cumulative
-/// over the session (`numTurns: 2`, both turns summed), the trap Claude Code's
-/// `result.usage` sets one harness over. So the nested object is deliberately
-/// unread.
+/// are the **final call's** figures, where the nested `usage` object is
+/// cumulative over the session (`numTurns: 2`, both turns summed), the trap
+/// Claude Code's `result.usage` sets one harness over. A turn's sums are the
+/// nested object's delta across the turn (#424).
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptMeta {
@@ -314,13 +314,13 @@ pub struct PromptMeta {
     pub cached_read_tokens: Option<u64>,
     #[serde(default)]
     pub reasoning_tokens: Option<u64>,
-    /// Session-cumulative totals. Only the two deltas TPS/cache-write read
-    /// (#424) are modelled; the counts stay top-level per-turn sums.
+    /// Session-cumulative totals. Their deltas across a turn are that turn's
+    /// sums (#424); the top-level counts beside them are the final call's.
     #[serde(default)]
     pub usage: Option<CumUsage>,
 }
 
-/// The nested cumulative `usage` beside the top-level per-turn figures.
+/// The nested cumulative `usage` beside the top-level final-call figures.
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CumUsage {
@@ -328,6 +328,14 @@ pub struct CumUsage {
     pub api_duration_ms: Option<u64>,
     #[serde(default)]
     pub cache_creation_tokens: Option<u64>,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_read_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
 }
 
 /// `session/request_permission`'s params. The options are grok's own and go back

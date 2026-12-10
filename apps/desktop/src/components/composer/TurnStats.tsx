@@ -1,11 +1,9 @@
-import { useEffect, useState } from "react";
-
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { liveTurnStats, type LiveUsage, type TurnStats as TurnStatsData } from "@/lib/turnStats";
 
 /// What the composer row draws: a settled last-turn reading, or the running
-/// turn's accumulated usage to recompute from (elapsed-time TPS must tick
-/// between updates, so the live object travels with its harness).
+/// turn's accumulated usage to recompute from (the live object travels with
+/// its harness for the cache denominator).
 export type TurnStatsView =
   | { settled: TurnStatsData }
   | { live: LiveUsage; harness: string };
@@ -13,16 +11,8 @@ export type TurnStatsView =
 /// Generation speed and prompt-cache hit rate left of the context meter
 /// (#424). Nothing draws without a figure behind it.
 export default function TurnStats({ view }: { view: TurnStatsView | null }) {
-  const [, setTick] = useState(0);
-  const live = view && "live" in view ? view.live : null;
-  useEffect(() => {
-    if (!live || live.apiMs != null) return;
-    const id = setInterval(() => setTick((t) => t + 1), 500);
-    return () => clearInterval(id);
-  }, [live]);
-
   if (!view) return null;
-  const stats = "live" in view ? liveTurnStats(view.live, view.harness, Date.now()) : view.settled;
+  const stats = "live" in view ? liveTurnStats(view.live, view.harness) : view.settled;
   if (!stats) return null;
 
   const words = [

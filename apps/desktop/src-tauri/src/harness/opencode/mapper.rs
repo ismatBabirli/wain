@@ -92,6 +92,10 @@ pub struct Mapper {
     /// Active generation time (#424), summed over ModelRequestStarted spans.
     gen_start: Option<std::time::Instant>,
     api_ms: u64,
+    /// The newest closed span's length. The prompt answer's counts are the
+    /// final call's alone, so its speed pairs with this span, not the turn's
+    /// summed generation time (#424 review).
+    last_span_ms: Option<u64>,
 }
 
 impl Mapper {
@@ -110,6 +114,7 @@ impl Mapper {
             message: None,
             gen_start: None,
             api_ms: 0,
+            last_span_ms: None,
         }
     }
 
@@ -152,19 +157,30 @@ impl Mapper {
                         self.gen_start = Some(std::time::Instant::now());
                     }
                 }
-                AgentEventPayload::ToolCallStarted { .. } => {
+                // Backoff is not generation: close the span here, and the
+                // retry's own ModelRequestStarted opens the next one.
+                AgentEventPayload::ApiRetry { .. } | AgentEventPayload::ToolCallStarted { .. } => {
                     if let Some(start) = self.gen_start.take() {
-                        self.api_ms += start.elapsed().as_millis() as u64;
+                        let ms = start.elapsed().as_millis() as u64;
+                        self.api_ms += ms;
+                        self.last_span_ms = Some(ms);
                     }
                 }
                 AgentEventPayload::TurnCompleted { usage, .. } => {
                     if let Some(start) = self.gen_start.take() {
-                        self.api_ms += start.elapsed().as_millis() as u64;
+                        let ms = start.elapsed().as_millis() as u64;
+                        self.api_ms += ms;
+                        self.last_span_ms = Some(ms);
                     }
                     if let Some(u) = usage {
-                        u.api_duration_ms = (self.api_ms > 0).then_some(self.api_ms);
+                        // The answer's counts are the final call's (see
+                        // `last_span_ms`), so the stamp is that span alone,
+                        // never the turn's summed generation time.
+                        let span = self.last_span_ms.unwrap_or(self.api_ms);
+                        u.api_duration_ms = (span > 0).then_some(span);
                     }
                     self.api_ms = 0;
+                    self.last_span_ms = None;
                 }
                 _ => {}
             }

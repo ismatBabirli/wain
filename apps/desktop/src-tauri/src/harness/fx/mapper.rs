@@ -177,6 +177,13 @@ impl Mapper {
                         self.gen_start = Some(std::time::Instant::now());
                     }
                 }
+                // Backoff is not generation: close the span here, and the
+                // recovery's own ModelRequestStarted opens the next one.
+                AgentEventPayload::ApiRetry { .. } => {
+                    if let Some(start) = self.gen_start.take() {
+                        self.api_ms += start.elapsed().as_millis() as u64;
+                    }
+                }
                 AgentEventPayload::ToolCallStarted { .. } => {
                     if let Some(start) = self.gen_start.take() {
                         self.api_ms += start.elapsed().as_millis() as u64;
