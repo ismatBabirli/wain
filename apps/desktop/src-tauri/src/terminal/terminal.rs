@@ -351,6 +351,9 @@ struct Sub {
     /// socket reuses the connection id, so queued keys captured against the
     /// old attachment must not pass as the new one's.
     generation: u64,
+    /// Inside a bracketed paste: newlines are text being edited, not lines
+    /// submitted, so they stamp nothing until the closing marker.
+    paste: bool,
 }
 
 struct Running {
@@ -362,10 +365,17 @@ struct Running {
 /// One line handed to the shell, from enqueue to acknowledgement. Queued
 /// (not yet written) entries never expire — the wait for the lifecycle lock
 /// is part of their life — delivered ones expire unacknowledged after the
-/// freshness window in `busy_terminals`.
+/// freshness window in `busy_terminals`, and only while the shell is idle
+/// enough to have acknowledged them by then; behind a running command the
+/// shell cannot consume the line, so it stays visible however long that
+/// command runs. `conn`/`generation` say whose subscription queued the
+/// line: once that subscription is gone (or turned), an undelivered entry
+/// can never be written and stops counting at once.
 struct Submitted {
     seq: u64,
     delivered: Option<Instant>,
+    conn: u64,
+    generation: u64,
 }
 
 struct Inner {
@@ -552,10 +562,10 @@ impl Inner {
     /// Stamps one submitted line, returning its sequence. Bounded: the
     /// oldest entries fall off rather than the queue growing without a shell
     /// ever acknowledging them.
-    fn stamp_submitted(&mut self, delivered: bool) -> u64 {
+    fn stamp_submitted(&mut self, delivered: bool, conn: u64, generation: u64) -> u64 {
         self.submitted_seq += 1;
         let seq = self.submitted_seq;
-        self.submitted.push_back(Submitted { seq, delivered: delivered.then(Instant::now) });
+        self.submitted.push_back(Submitted { seq, delivered: delivered.then(Instant::now), conn, generation });
         while self.submitted.len() > 128 {
             self.submitted.pop_front();
         }
@@ -1357,10 +1367,21 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
                 inner
                     .submitted
                     .iter()
-                    // Queued entries never expire — however long the lock
-                    // wait ahead of them; delivered ones expire when the
-                    // shell has had its window to acknowledge them.
-                    .filter(|entry| entry.delivered.is_none_or(|at| at.elapsed() < SUBMITTED_FRESH))
+                    // Visible while it can still become work: queued entries
+                    // never expire — however long the lock wait ahead of
+                    // them — except once their subscription is gone, when
+                    // they can never be written; delivered ones expire only
+                    // while the shell sits idle enough to have acknowledged
+                    // them by then. Behind a running command the shell
+                    // cannot consume the line at all, so it stays visible
+                    // however long that command runs.
+                    .filter(|entry| match entry.delivered {
+                        None => inner
+                            .subs
+                            .get(&entry.conn)
+                            .is_some_and(|sub| sub.generation == entry.generation),
+                        Some(at) => inner.command.is_some() || at.elapsed() < SUBMITTED_FRESH,
+                    })
                     .map(|entry| entry.seq)
                     .collect(),
                 inner.running.as_ref().and_then(|running| running.pid),
@@ -1660,20 +1681,43 @@ fn queue_input(
     let (generation, seqs) = {
         let mut inner = lock(&term.inner);
         let generation = inner.subs.get(&conn).map_or(0, |sub| sub.generation);
+        // One stamp per submitted line: a line ending outside a bracketed
+        // paste. Paste newlines are text still being edited — the Enter
+        // after the closing marker is the submission.
+        let mut paste = inner.subs.get(&conn).is_some_and(|sub| sub.paste);
         let mut seqs = Vec::new();
         let mut i = 0;
         while i < data.len() {
+            if data[i] == 0x1b && data.get(i + 1) == Some(&b'[') {
+                if data.get(i + 2..i + 5) == Some(b"200") && data.get(i + 5) == Some(&b'~') {
+                    paste = true;
+                    i += 6;
+                    continue;
+                }
+                if data.get(i + 2..i + 5) == Some(b"201") && data.get(i + 5) == Some(&b'~') {
+                    paste = false;
+                    i += 6;
+                    continue;
+                }
+            }
             match data[i] {
                 b'\n' => {
-                    seqs.push(inner.stamp_submitted(false));
+                    if !paste {
+                        seqs.push(inner.stamp_submitted(false, conn, generation));
+                    }
                     i += 1;
                 }
                 b'\r' => {
-                    seqs.push(inner.stamp_submitted(false));
+                    if !paste {
+                        seqs.push(inner.stamp_submitted(false, conn, generation));
+                    }
                     i += if data.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
                 }
                 _ => i += 1,
             }
+        }
+        if let Some(sub) = inner.subs.get_mut(&conn) {
+            sub.paste = paste;
         }
         (generation, seqs)
     };
@@ -1779,7 +1823,7 @@ pub fn call(
                 };
                 inner.subs.insert(
                     conn,
-                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation },
+                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste: false },
                 );
                 let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
                 let info = inner.info(&term.id);
@@ -2227,7 +2271,7 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
             {
                 // Delivered on stamp: type_in holds the lifecycle lock to the
                 // write below, so no queued-wait precedes it.
-                lock(&term.inner).stamp_submitted(true);
+                lock(&term.inner).stamp_submitted(true, 0, 0);
             }
             term.write(b"\r")?;
         }

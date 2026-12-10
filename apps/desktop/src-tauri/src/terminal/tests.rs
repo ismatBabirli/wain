@@ -52,7 +52,7 @@ fn ingest(term: &Term, bytes: &[u8]) -> Effects {
 
 fn subscribe(term: &Term, conn: u64) -> Arc<Outbox> {
     let outbox = Arc::new(Outbox::default());
-    let sub = Sub { outbox: outbox.clone(), client: "c".into(), label: "Mac".into(), name: None, cols: 80, rows: 24, generation: 1 };
+    let sub = Sub { outbox: outbox.clone(), client: "c".into(), label: "Mac".into(), name: None, cols: 80, rows: 24, generation: 1, paste: false };
     lock(&term.inner).subs.insert(conn, sub);
     outbox
 }
