@@ -757,7 +757,12 @@ struct SecretLine: View {
     let event: AgentEvent
 
     var body: some View {
-        if case .notifySet(let set) = event.payload {
+        if case .notice(let text) = event.payload {
+            Text(text)
+                .font(Theme.Font.subhead)
+                .foregroundStyle(Theme.tertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if case .notifySet(let set) = event.payload {
             NotifySetLine(server: key.server, set: set)
         } else if case .cloudGitHubLost(let lost) = event.payload {
             CloudLostLine(lost: lost)

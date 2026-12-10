@@ -87,6 +87,8 @@ sealed interface Item {
         val cloudLost: CloudGitHubLost? = null,
         /** A Cloud task's agent signed in on its machine (#257), by harness. */
         val signedIn: String? = null,
+        /** A harness notice a Wain line rides on (#420's unenforced-stance warning). */
+        val notice: String? = null,
     ) : Item
 
     /** Moves whenever the row grows: a group keeps its first call's id but gains calls. */
@@ -340,6 +342,10 @@ fun buildTurns(events: List<AgentEvent>, busy: Boolean): List<Turn> {
             is Payload.AgentSignedIn -> {
                 ensureTurn(e)
                 secret(Item.Secret(e.id, null, signedIn = p.harness))
+            }
+            is Payload.Notice -> {
+                ensureTurn(e)
+                secret(Item.Secret(e.id, null, notice = p.text))
             }
             is Payload.AssistantText -> if (p.text.isNotBlank()) {
                 ensureTurn(e)

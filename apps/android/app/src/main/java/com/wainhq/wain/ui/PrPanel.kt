@@ -208,17 +208,21 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
     private fun write(store: Store, cmd: String, args: Map<String, Any?>, onLanded: () -> Unit = {}) {
         acting = true
         actionError = null
+        val epoch = store.dismissalEpoch(key)
         store.scope.launch {
             try {
                 val list = decodeList<DismissedPr>(
                     store.call(key.server, cmd, JsonObject(jsonOf("sessionId" to key.id) + jsonOf(*args.toList().toTypedArray()))),
                 )
-                dismissed = list
-                store.setDismissedPrs(key, list)
+                store.setDismissedPrs(key, list, epoch)
+                // Prune by the store's list, not the reply's: a reply rejected as
+                // stale must not remove a PR another client already restored.
+                val current = store.items[key]?.dismissedPrs ?: list
+                dismissed = current
                 // The row goes at once, even if the read below fails: the write
                 // landed, and keeping it would leave it polling under a notice
                 // saying it was dismissed.
-                val hidden = list.map { it.url }.toSet()
+                val hidden = current.map { it.url }.toSet()
                 prs = prs.filter { it.url !in hidden }
                 // Undo only for a confirmed dismissal, never in front of one
                 // that failed or is still in flight.

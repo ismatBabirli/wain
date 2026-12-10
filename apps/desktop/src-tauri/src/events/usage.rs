@@ -21,6 +21,11 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
+    /// Time spent waiting on the model itself, excluding tool execution and
+    /// queueing, where the harness reports or derives it (#424). The TPS
+    /// figure divides output by this, never by the turn's wall time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_duration_ms: Option<u64>,
     pub context_window: Option<ContextWindow>,
     pub model: Option<String>,
     /// Session-cumulative consumption, split by model. Empty on every harness

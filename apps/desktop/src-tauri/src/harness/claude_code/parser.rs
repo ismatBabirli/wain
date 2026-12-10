@@ -589,6 +589,10 @@ pub enum ResultEvent {
         is_error: bool,
         #[serde(default, deserialize_with = "crate::harness::null_as_default")]
         duration_ms: u64,
+        /// Model-wait time summed over calls. Excludes tool execution, which
+        /// is what TPS divides by (#424).
+        #[serde(default, deserialize_with = "crate::harness::null_as_default")]
+        duration_api_ms: u64,
         #[serde(default, deserialize_with = "crate::harness::null_as_default")]
         result: String,
         /// Null on the `result` that closes a compaction — the CLI ran no
@@ -625,6 +629,8 @@ pub enum ResultEvent {
     ErrorDuringExecution {
         #[serde(default, deserialize_with = "crate::harness::null_as_default")]
         duration_ms: u64,
+        #[serde(default, deserialize_with = "crate::harness::null_as_default")]
+        duration_api_ms: u64,
         #[serde(default)]
         stop_reason: Option<String>,
         #[serde(default, deserialize_with = "crate::harness::null_as_default")]
@@ -677,7 +683,12 @@ pub enum StreamFrame {
     ContentBlockStop {
         index: u32,
     },
-    MessageDelta,
+    MessageDelta {
+        /// Cumulative for the message being streamed, when the frame carries
+        /// it. Live TPS (#424) reads output growth off these.
+        #[serde(default)]
+        usage: Option<Usage>,
+    },
     MessageStop,
     /// A frame type this build doesn't model. Anthropic adds frame types over
     /// time, and dropping the whole line over one unknown frame would lose
@@ -1065,7 +1076,7 @@ mod tests {
             assert!(
                 frames.iter().any(|f| match (f, expected) {
                     (StreamFrame::MessageStart { .. }, "message_start") => true,
-                    (StreamFrame::MessageDelta, "message_delta") => true,
+                    (StreamFrame::MessageDelta { .. }, "message_delta") => true,
                     (StreamFrame::MessageStop, "message_stop") => true,
                     (StreamFrame::ContentBlockStart { .. }, "content_block_start") => true,
                     (StreamFrame::ContentBlockDelta { .. }, "content_block_delta") => true,

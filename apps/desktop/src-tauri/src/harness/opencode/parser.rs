@@ -177,6 +177,8 @@ pub struct PromptUsage {
     #[serde(default)]
     pub cached_read_tokens: Option<u64>,
     #[serde(default)]
+    pub cached_write_tokens: Option<u64>,
+    #[serde(default)]
     pub thought_tokens: Option<u64>,
 }
 

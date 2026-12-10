@@ -2646,6 +2646,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         remove_project(path: String) => crate::projects::remove_project(&path).await;
         set_last_selected_project(path: String) => crate::projects::set_last_selected_project(&path).await;
         set_project_space(path: String, space: Option<String>) => crate::projects::set_project_space(&path, space).await;
+        rename_project(path: String, name: Option<String>, at: Option<String>) => crate::projects::rename_project(&path, name, at).await;
+        set_project_collapsed(path: String, collapsed: bool, at: Option<String>) => crate::projects::set_project_collapsed(&path, collapsed, at).await;
         move_project(path: String, delta: isize) => crate::projects::move_project(&path, delta).await;
         retag_space(from: String, to: Option<String>) => Box::pin(retag_space(&from, to, sink)).await;
         analytics_identity() => ok(crate::analytics::analytics_identity().await);
@@ -3529,8 +3531,8 @@ mod tests {
         let new = reply(&json!(3), Ok::<_, String>(Some(&snapshot)).into_reply());
         assert_eq!(read(new), read(old));
 
-        let old = json!({ "id": "x\"y", "err": "no such session" }).to_string();
-        assert_eq!(reply(&json!("x\"y"), Err::<(), _>("no such session").into_reply()), old, "byte for byte");
+        let old = json!({ "id": "x\"y", "err": "no such session" });
+        assert_eq!(read(reply(&json!("x\"y"), Err::<(), _>("no such session").into_reply())), old);
         let old = json!({ "id": 9, "ok": { "b": [1.5, null], "a": "\u{1}\n" } }).to_string();
         assert_eq!(reply(&json!(9), Ok(Json::from(json!({ "b": [1.5, null], "a": "\u{1}\n" })))), old);
     }

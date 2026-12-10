@@ -33,6 +33,29 @@ pub struct Project {
     /// Folder name as of attaching. Cached so a project whose directory was
     /// since renamed or removed still has a label.
     pub name: String,
+    /// The reader's label for this project's group (#453), or `None` to read as
+    /// [`Project::name`]. Display only: renaming never touches the path or repo,
+    /// and a blank rename clears back to the folder name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display_name: Option<String>,
+    /// Whether the project's group is collapsed in the session lists (#453).
+    /// `None` from files written before grouping existed, which read expanded;
+    /// collapsing back writes `None` again rather than a stored false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub collapsed: Option<bool>,
+    /// When the label above was last written (#453 review), so an explicit
+    /// clear on one machine wins over a stale label on a sibling that
+    /// reconnects later. Absent from files written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label_at: Option<String>,
+    /// When `collapsed` was last written, for the same reason: an expansion
+    /// is a write too, and must outrank an older collapse elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub collapsed_at: Option<String>,
     /// Which space the project belongs to, or `None` for one nobody filed.
     /// The tag is the whole record of a space — there is no spaces file — so a
     /// space exists exactly while some project names it, and the last project
@@ -151,7 +174,19 @@ fn with_remotes(projects: Vec<Project>) -> Vec<Project> {
     let remotes = REMOTES.lock().unwrap_or_else(|e| e.into_inner());
     projects
         .into_iter()
-        .map(|project| Project { remote: remotes.get(&project.path).cloned().flatten(), ..project })
+        .map(|project| {
+            // Replies carry canonical UTC stamps or none (#453 review): a
+            // malformed or offset-formatted stamp saved by an older build
+            // must not outrank a valid one in a client's raw ranking.
+            let label_at = project.label_at.as_deref().and_then(canonical_stamp);
+            let collapsed_at = project.collapsed_at.as_deref().and_then(canonical_stamp);
+            Project {
+                remote: remotes.get(&project.path).cloned().flatten(),
+                label_at,
+                collapsed_at,
+                ..project
+            }
+        })
         .collect()
 }
 
@@ -183,6 +218,10 @@ pub async fn add_project(path: &str) -> Result<Vec<Project>, Fail> {
         Some(existing) => existing.last_selected = now,
         None => projects.push(Project {
             name: basename(&path),
+            display_name: None,
+            collapsed: None,
+            label_at: None,
+            collapsed_at: None,
             path,
             space: None,
             remote: None,
@@ -248,6 +287,104 @@ pub async fn set_project_space(path: &str, space: Option<String>) -> Result<Vec<
     write_projects(&projects).await?;
 
     Ok(with_remotes(projects))
+}
+
+/// Sets a project's group label (#453), or clears it back to the folder name
+/// with a blank one. One checkout at a time: a group spanning machines is
+/// renamed by the caller on every checkout it can reach, as a space is filed.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn rename_project(path: &str, name: Option<String>, at: Option<String>) -> Result<Vec<Project>, Fail> {
+    refresh_remotes().await;
+    let _guard = PROJECTS_LOCK.lock().await;
+    let _across = crate::store::lock_across_processes("projects.json").await;
+    let mut projects = read_projects().await?;
+    let fallback = now_rfc3339();
+
+    if rename_display(&mut projects, path, name, at.as_deref().unwrap_or(&fallback)) {
+        write_projects(&projects).await?;
+    }
+
+    Ok(with_remotes(projects))
+}
+
+/// Collapses or expands a project's group (#453), on this checkout alone.
+/// Collapsing hides rows only; sessions keep running.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn set_project_collapsed(path: &str, collapsed: bool, at: Option<String>) -> Result<Vec<Project>, Fail> {
+    refresh_remotes().await;
+    let _guard = PROJECTS_LOCK.lock().await;
+    let _across = crate::store::lock_across_processes("projects.json").await;
+    let mut projects = read_projects().await?;
+    let fallback = now_rfc3339();
+
+    if set_collapsed(&mut projects, path, collapsed, at.as_deref().unwrap_or(&fallback)) {
+        write_projects(&projects).await?;
+    }
+
+    Ok(with_remotes(projects))
+}
+
+/// The edits [`rename_project`] and [`set_project_collapsed`] make, split from
+/// the file so they can be tested. Each answers whether anything changed.
+/// The stamp a group write carries (#453 review), normalized to UTC: the
+/// caller's revision — one per user action, fanned out to every checkout —
+/// unchanged. A host never promotes a write past its own stamp: a delayed
+/// older action arriving after a newer one is rejected outright, so it
+/// cannot win by being restamped. Ties (two clients advancing past the
+/// same observed revision to the same millisecond) break on the payload,
+/// deterministically on every host. An invalid incoming stamp is rejected
+/// outright; a malformed stored stamp (written before validation existed)
+/// loses to any valid one rather than blocking it forever.
+fn canonical_stamp(at: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|parsed| parsed.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+/// Whether a write stamped `stamp` may land over `existing`: any valid
+/// stamp beats none or a malformed stored one, a newer stamp always wins,
+/// and an equal stamp goes to the greater payload (`incoming_wins`).
+fn stamp_accepts(existing: &Option<String>, stamp: &str, incoming_wins_tie: bool) -> bool {
+    let Some(have) = existing.as_deref().and_then(canonical_stamp) else { return true };
+    stamp > have.as_str() || (stamp == have.as_str() && incoming_wins_tie)
+}
+
+fn rename_display(projects: &mut [Project], path: &str, name: Option<String>, at: &str) -> bool {
+    let name = normalize_space(name);
+    let Some(stamp) = canonical_stamp(at) else { return false };
+    match projects.iter_mut().find(|p| p.path == path) {
+        Some(project) => {
+            if !stamp_accepts(&project.label_at, &stamp, name > project.display_name) {
+                return false;
+            }
+            if project.display_name == name && project.label_at.as_deref() == Some(stamp.as_str()) {
+                return false;
+            }
+            project.display_name = name;
+            project.label_at = Some(stamp);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn set_collapsed(projects: &mut [Project], path: &str, collapsed: bool, at: &str) -> bool {
+    let collapsed = collapsed.then_some(true);
+    let Some(stamp) = canonical_stamp(at) else { return false };
+    match projects.iter_mut().find(|p| p.path == path) {
+        Some(project) => {
+            if !stamp_accepts(&project.collapsed_at, &stamp, collapsed > project.collapsed) {
+                return false;
+            }
+            if project.collapsed == collapsed && project.collapsed_at.as_deref() == Some(stamp.as_str()) {
+                return false;
+            }
+            project.collapsed = collapsed;
+            project.collapsed_at = Some(stamp);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Steps a project `delta` places in the order every picker draws. Past either
@@ -616,6 +753,16 @@ mod tests {
     }
 
     #[test]
+    fn a_list_canonicalizes_saved_stamps_and_drops_malformed_ones() {
+        let mut offset = filed("/remotes-a", None);
+        offset.label_at = Some("2026-12-01T05:00:00+05:00".into());
+        offset.collapsed_at = Some("garbage".into());
+        let list = with_remotes(vec![offset]);
+        assert_eq!(list[0].label_at.as_deref(), Some("2026-12-01T00:00:00.000Z"));
+        assert_eq!(list[0].collapsed_at, None);
+    }
+
+    #[test]
     fn a_project_written_before_spaces_existed_still_reads() {
         // The file is rewritten whole, so one entry failing to parse is the
         // whole index of projects gone.
@@ -627,10 +774,93 @@ mod tests {
         assert_eq!(project.space, None);
     }
 
+    #[test]
+    fn a_project_written_before_groups_existed_reads_expanded_and_unnamed() {
+        let project: Project = serde_json::from_str(
+            r#"{"path":"/a","name":"a","lastSelected":"2026-08-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(project.display_name, None);
+        assert_eq!(project.collapsed, None);
+    }
+
+    #[test]
+    fn renaming_a_group_trims_and_a_blank_clears_back_to_the_folder() {
+        let mut projects = vec![filed("/a", None), filed("/b", None)];
+
+        assert!(rename_display(&mut projects, "/a", Some(" Wain app ".into()), "2026-12-01T00:00:00Z"));
+        assert_eq!(projects[0].display_name.as_deref(), Some("Wain app"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-01T00:00:00.000Z"));
+        // Rewriting the same value still stamps: the stamp is what lets an
+        // explicit clear on this checkout outrank a stale sibling.
+        assert!(rename_display(&mut projects, "/a", Some("Wain app".into()), "2026-12-02T00:00:00Z"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-02T00:00:00.000Z"));
+        // A delayed older action is rejected, never promoted above the stamp.
+        assert!(!rename_display(&mut projects, "/a", Some("Old name".into()), "2026-12-01T00:00:00Z"));
+        assert_eq!(projects[0].display_name.as_deref(), Some("Wain app"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-02T00:00:00.000Z"));
+        // Same revision, greater payload wins the tie; lesser is rejected.
+        assert!(rename_display(&mut projects, "/a", Some("Zebra".into()), "2026-12-02T00:00:00Z"));
+        assert!(!rename_display(&mut projects, "/a", Some("Apple".into()), "2026-12-02T00:00:00Z"));
+        assert_eq!(projects[0].display_name.as_deref(), Some("Zebra"));
+        assert!(rename_display(&mut projects, "/a", Some("  ".into()), "2026-12-03T00:00:00Z"));
+        assert_eq!(projects[0].display_name, None);
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-03T00:00:00.000Z"));
+        assert!(!rename_display(&mut projects, "/missing", Some("x".into()), "2026-12-03T00:00:00Z"));
+        assert_eq!(projects[1].display_name, None);
+    }
+
+    #[test]
+    fn collapsing_a_group_leaves_the_other_projects_alone() {
+        let mut projects = vec![filed("/a", None), filed("/b", None)];
+
+        assert!(set_collapsed(&mut projects, "/b", true, "2026-12-01T00:00:00Z"));
+        assert_eq!(projects[0].collapsed, None);
+        assert_eq!(projects[1].collapsed, Some(true));
+        assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-01T00:00:00.000Z"));
+        // Restamping the same value still advances the stamp.
+        assert!(set_collapsed(&mut projects, "/b", true, "2026-12-02T00:00:00Z"));
+        // A delayed older expand is rejected, not promoted above the stamp.
+        assert!(!set_collapsed(&mut projects, "/b", false, "2026-12-01T00:00:00Z"));
+        assert_eq!(projects[1].collapsed, Some(true));
+        assert!(set_collapsed(&mut projects, "/b", false, "2026-12-03T00:00:00Z"));
+        assert_eq!(projects[1].collapsed, None);
+        assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-03T00:00:00.000Z"));
+        assert!(!set_collapsed(&mut projects, "/missing", true, "2026-12-02T00:00:00Z"));
+    }
+
+    #[test]
+    fn an_invalid_stamp_is_rejected_and_an_offset_stamp_normalizes_to_utc() {
+        let mut projects = vec![filed("/a", None)];
+
+        assert!(!rename_display(&mut projects, "/a", Some("X".into()), "not-a-time"));
+        assert_eq!(projects[0].display_name, None);
+        assert!(rename_display(&mut projects, "/a", Some("X".into()), "2026-12-01T05:00:00+05:00"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-01T00:00:00.000Z"));
+
+        // A malformed stored stamp loses to any valid one, not blocks forever.
+        projects[0].label_at = Some("garbage".into());
+        assert!(rename_display(&mut projects, "/a", Some("Y".into()), "2026-12-01T00:00:00Z"));
+        assert_eq!(projects[0].display_name.as_deref(), Some("Y"));
+
+        // Chronologically older, offset-formatted collapse cannot replace a
+        // newer UTC expansion.
+        let mut projects = vec![filed("/a", None)];
+        assert!(set_collapsed(&mut projects, "/a", false, "2026-12-01T01:00:00Z"));
+        assert!(!set_collapsed(&mut projects, "/a", true, "2026-12-01T05:30:00+05:00"));
+        assert_eq!(projects[0].collapsed, None);
+        assert_eq!(projects[0].collapsed_at.as_deref(), Some("2026-12-01T01:00:00.000Z"));
+    }
+
     fn filed(path: &str, space: Option<&str>) -> Project {
         Project {
             path: path.into(),
             name: path.into(),
+            display_name: None,
+            collapsed: None,
+            label_at: None,
+            collapsed_at: None,
             space: space.map(Into::into),
             remote: None,
             last_selected: "2026-08-01T00:00:00Z".into(),

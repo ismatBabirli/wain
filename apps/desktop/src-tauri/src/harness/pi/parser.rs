@@ -171,6 +171,11 @@ pub enum PiEvent {
         /// not, so this is the cause the indicator gets to show.
         #[serde(default)]
         error_message: Option<String>,
+        /// Backoff before the retry attempt, in ms: the wait itself, which
+        /// `auto_retry_end` does not delimit (it fires when the recovered
+        /// message finishes).
+        #[serde(default)]
+        delay_ms: Option<u64>,
     },
     AutoRetryEnd,
 
@@ -287,6 +292,10 @@ pub enum PiMessage {
         error_message: Option<String>,
         #[serde(default)]
         usage: Option<Usage>,
+        /// When the call started, epoch ms. Generation spans (#424) are the
+        /// gaps between starts, minus tool time.
+        #[serde(default)]
+        timestamp: Option<u64>,
     },
     ToolResult,
     #[serde(other)]

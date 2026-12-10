@@ -54,6 +54,8 @@ import type { Bot, SessionSnapshot } from "@/types/events";
 
 type ChatProps = {
   session: SessionSnapshot | null;
+  /// Dismissed PR URLs by task, for drawing one visible merge card per PR.
+  dismissedById?: ReadonlyMap<string, readonly string[]>;
   /// Starts a Cloud task's machine again after its start failed.
   onRetryCloud?: (sessionId: string) => void;
   onOpenSubagent: (id: string) => void;
@@ -249,6 +251,7 @@ function selectInlineCode(e: React.MouseEvent) {
 
 export default function Chat({
   session,
+  dismissedById,
   onRetryCloud,
   onOpenSubagent,
   onOpenSession,
@@ -915,10 +918,23 @@ export default function Chat({
   // composer and skips this pane entirely. A session still being read draws the
   // same nothing, but inside the arrangement it is about to fill — see
   // `shownSession` in App.
-  const cardChat = useMemo(
-    () => ({ after: readerMessagesAfter(segments.flatMap((s) => s.events)), bot: !!bot }),
-    [segments, bot],
-  );
+  const cardChat = useMemo(() => {
+    const events = segments.flatMap((s) => s.events);
+    // One visible merge card per PR: the latest card whose task has not put
+    // the PR away. An earlier card, hidden or since restored, stands down
+    // for it — posting could not know a restore would follow (#451).
+    const latestVisible = new Map<string, string>();
+    for (const e of events) {
+      if (e.payload.type !== "merge_card") continue;
+      const { url, taskId } = e.payload;
+      if (!dismissedById?.get(taskId)?.includes(url)) latestVisible.set(url, e.id);
+    }
+    const hiddenCards = new Set<string>();
+    for (const e of events) {
+      if (e.payload.type === "merge_card" && latestVisible.get(e.payload.url) !== e.id) hiddenCards.add(e.id);
+    }
+    return { after: readerMessagesAfter(events), bot: !!bot, hiddenCards };
+  }, [segments, bot, dismissedById]);
 
   // A bot's chat alone takes the reader's reactions. Kept while its contents
   // hold, so a new event re-renders no message the reader has not reacted to anew.

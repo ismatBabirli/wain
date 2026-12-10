@@ -54,6 +54,11 @@ pub struct Mapper {
     /// the reading is taken per message and handed to `turn_completed` when the
     /// turn closes.
     last_occupancy: Option<u64>,
+    /// Output tokens of messages finished this turn, and the running message's
+    /// latest cumulative count. Together they are the live TPS numerator
+    /// (#424); reset when a result closes the turn.
+    live_output_done: u64,
+    live_output_current: u64,
     /// Events the app synthesizes itself (the user's own prompt) must be
     /// numbered through this same counter, or `seq` develops gaps.
     seq: Arc<AtomicU64>,
@@ -83,6 +88,8 @@ impl Mapper {
             block_indices: HashMap::new(),
             model: None,
             last_occupancy: None,
+            live_output_done: 0,
+            live_output_current: 0,
             seq,
             subagent_seq: HashMap::new(),
             pending_permissions,
@@ -556,6 +563,7 @@ impl Mapper {
         match event {
             StreamFrame::MessageStart { message } => {
                 self.current_msg_id = Some(message.id);
+                self.live_output_current = 0;
                 Ok(None)
             }
 
@@ -609,8 +617,26 @@ impl Mapper {
                 })))
             }
 
-            // The committed `assistant` and `result` events carry these facts.
-            StreamFrame::MessageDelta | StreamFrame::MessageStop => Ok(None),
+            // `message_delta` usage is cumulative for the message streaming
+            // now. Sum it onto finished messages for a live turn output (#424).
+            StreamFrame::MessageDelta { usage } => match usage {
+                Some(u) => {
+                    self.live_output_current = u.output_tokens;
+                    Ok(Some(AgentEventPayload::UsageUpdate(Usage {
+                        input_tokens: Some(u.input_tokens),
+                        output_tokens: Some(self.live_output_done + self.live_output_current),
+                        cached_input_tokens: Some(u.cache_read_input_tokens),
+                        cache_write_tokens: Some(u.cache_creation_input_tokens),
+                        ..Default::default()
+                    })))
+                }
+                None => Ok(None),
+            },
+            StreamFrame::MessageStop => {
+                self.live_output_done += self.live_output_current;
+                self.live_output_current = 0;
+                Ok(None)
+            }
             StreamFrame::Unrecognized => Ok(None),
         }
     }
@@ -733,11 +759,15 @@ impl Mapper {
 
     /// Maps a turn's terminal `result` line — success or an interrupted turn —
     /// into `TurnCompleted`.
-    fn handle_result_event(&self, e: ResultEvent) -> Result<AgentEventPayload> {
+    fn handle_result_event(&mut self, e: ResultEvent) -> Result<AgentEventPayload> {
+        // Live counters die with the turn they measured (#424).
+        self.live_output_done = 0;
+        self.live_output_current = 0;
         match e {
             ResultEvent::Success {
                 is_error,
                 duration_ms,
+                duration_api_ms,
                 usage,
                 total_cost_usd,
                 result,
@@ -756,7 +786,9 @@ impl Mapper {
                     stop_reason,
                     auth_failed: is_error && is_auth_failure(&result),
                     final_text: Some(result),
-                    usage: Some(self.map_result_usage(&usage, total_cost_usd, &model_usage)),
+                    usage: Some(
+                        self.map_result_usage(&usage, total_cost_usd, &model_usage, duration_api_ms),
+                    ),
                     duration_ms: Some(duration_ms),
                     head: None,
                 })
@@ -767,6 +799,7 @@ impl Mapper {
             // own `stop_reason` is null here.
             ResultEvent::ErrorDuringExecution {
                 duration_ms,
+                duration_api_ms,
                 usage,
                 total_cost_usd,
                 terminal_reason,
@@ -786,7 +819,9 @@ impl Mapper {
                 // An auth failure arrives as `Success` with `is_error`, which
                 // is where the read happens.
                 auth_failed: false,
-                usage: Some(self.map_result_usage(&usage, total_cost_usd, &model_usage)),
+                usage: Some(
+                    self.map_result_usage(&usage, total_cost_usd, &model_usage, duration_api_ms),
+                ),
                 duration_ms: Some(duration_ms),
                 head: None,
             }),
@@ -820,6 +855,7 @@ impl Mapper {
         usage: &parser::Usage,
         total_cost_usd: f64,
         model_usage: &Value,
+        duration_api_ms: u64,
     ) -> Usage {
         let per_model = map_model_usage(model_usage);
         let window = match (self.last_occupancy, context_window(&per_model, self.model.as_deref()))
@@ -831,7 +867,7 @@ impl Mapper {
             _ => None,
         };
 
-        map_usage(usage, Some(total_cost_usd), per_model, window)
+        map_usage(usage, Some(total_cost_usd), per_model, window, duration_api_ms)
     }
 
     /// Address the next block of a committed message.
@@ -1096,6 +1132,7 @@ fn map_usage(
     cost_usd: Option<f64>,
     per_model: Vec<ModelUsage>,
     context_window: Option<ContextWindow>,
+    duration_api_ms: u64,
 ) -> Usage {
     Usage {
         input_tokens: Some(wire.input_tokens),
@@ -1105,6 +1142,7 @@ fn map_usage(
         reasoning_tokens: None,
         total_tokens: Some(wire.input_tokens + wire.output_tokens),
         cost_usd,
+        api_duration_ms: (duration_api_ms > 0).then_some(duration_api_ms),
         context_window,
         model: None,
         per_model,

@@ -5,7 +5,10 @@ const REPLY_BUDGET: usize = 1 << 20;
 const QUIET: Duration = Duration::from_secs(1);
 const MAX_INTERVAL: Duration = Duration::from_secs(60);
 
-static REPLIES: Mutex<Replies> = Mutex::new(Replies { bytes: 0, deadline: None });
+static REPLIES: Mutex<Replies> = Mutex::new(Replies {
+    bytes: 0,
+    deadline: None,
+});
 static WAKE: Notify = Notify::const_new();
 
 #[derive(Default)]
@@ -41,7 +44,10 @@ async fn take_quiet_burst() {
     loop {
         let deadline = {
             let mut replies = REPLIES.lock().unwrap();
-            if replies.deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            if replies
+                .deadline
+                .is_some_and(|deadline| deadline <= Instant::now())
+            {
                 *replies = Replies::default();
                 return;
             }

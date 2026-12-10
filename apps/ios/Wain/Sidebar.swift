@@ -12,7 +12,22 @@ struct ListRow: Identifiable {
     let key: SessionKey
     let item: SessionItem
     let depth: Int
+    /// Set aside, drawn dimmed under its project (#453).
+    var aside: Bool = false
     var id: SessionKey { key }
+}
+
+/// One project group in a list (#453): its sessions under its display label.
+/// `key` is the project identity — its remote, or server|path — and "" for
+/// sessions with no project. `lead` is the checkout a rename writes first.
+struct SessionGroupRun: Identifiable {
+    let key: String
+    let label: String
+    let collapsed: Bool
+    let attached: Bool
+    let lead: ProjectKey?
+    var rows: [ListRow]
+    var id: String { key }
 }
 
 /// What a run of rows is waiting on, strongest first, which is also the order
@@ -58,6 +73,85 @@ func stageRuns(_ list: [Entry], now: Date = .now, pins: Bool = true, stage: (Ent
     let rest = nests(aside).flatMap { $0 }
     if !rest.isEmpty { runs[.aside, default: []] += rest }
     return Stage.allCases.compactMap { s in runs[s].map { (s, $0) } }
+}
+
+/// The desktop sidebar's project groups (`sessionGroups` in Sidebar.tsx):
+/// Pinned leads, then one run per project in `order`, nests strongest-state
+/// first inside it and set-aside nests last, flagged. A collapsed group keeps
+/// its rows — the header counts them — and the view hides them by the flag.
+func projectRuns(_ list: [Entry], now: Date = .now, pins: Bool = true,
+                 stage: (Entry) -> Stage,
+                 group: (Entry) -> (key: String, label: String, collapsed: Bool, attached: Bool, lead: ProjectKey?),
+                 order: [String]) -> [SessionGroupRun] {
+    let split = splitPinned(pins ? list : [])
+    let pinned = split.pinned, unpinned = pins ? split.rest : list
+    let (aside, active) = splitAside(unpinned, now: now)
+    var out: [SessionGroupRun] = []
+    let pinnedRows = nests(pinned).flatMap { $0 }
+    if !pinnedRows.isEmpty {
+        out.append(SessionGroupRun(key: "pinned", label: "Pinned", collapsed: false, attached: false, lead: nil, rows: pinnedRows))
+    }
+    func strongest(_ rows: [ListRow]) -> Stage { rows.map { stage(($0.key, $0.item)) }.min()! }
+    // Each nest re-forested per project (#453 review): a row keeps its parent
+    // edge only when the parent is in the same project, otherwise it roots
+    // there at depth 0. Depths come from those edges, never from subtracting
+    // a segment's first depth — a later row returning to the root's project
+    // would go negative.
+    func segments(_ list: [[ListRow]]) -> [[ListRow]] {
+        var out: [[ListRow]] = []
+        for nest in list {
+            var byKey: [String: [ListRow]] = [:]
+            var order: [String] = []
+            for row in nest {
+                let k = group((row.key, row.item)).key
+                if byKey[k] == nil { byKey[k] = []; order.append(k) }
+                byKey[k]!.append(row)
+            }
+            for k in order {
+                let rows = byKey[k]!
+                let ids = Set(rows.map(\.key))
+                var children: [SessionKey: [ListRow]] = [:]
+                var roots: [ListRow] = []
+                for row in rows {
+                    if let pid = row.item.parentSessionId,
+                       ids.contains(SessionKey(server: row.key.server, id: pid)) {
+                        children[SessionKey(server: row.key.server, id: pid), default: []].append(row)
+                    } else { roots.append(row) }
+                }
+                var seg: [ListRow] = []
+                var seenRows = Set<SessionKey>()
+                func walk(_ row: ListRow, _ depth: Int) {
+                    guard seenRows.insert(row.key).inserted else { return }
+                    seg.append(ListRow(key: row.key, item: row.item, depth: depth, aside: row.aside))
+                    for c in children[row.key] ?? [] { walk(c, depth + 1) }
+                }
+                roots.forEach { walk($0, 0) }
+                // A parent cycle roots nowhere; walk what is left as roots.
+                for row in rows { walk(row, 0) }
+                out.append(seg)
+            }
+        }
+        return out
+    }
+    let held = segments(nests(active)).sorted { strongest($0) < strongest($1) }
+    let rest = segments(nests(aside)).map { nest in nest.map { row in var r = row; r.aside = true; return r } }
+    var byKey: [String: SessionGroupRun] = [:]
+    var seen: [String] = []
+    for nest in held + rest {
+        let g = group((nest[0].key, nest[0].item))
+        if byKey[g.key] == nil {
+            byKey[g.key] = SessionGroupRun(key: g.key, label: g.label, collapsed: g.collapsed, attached: g.attached, lead: g.lead, rows: [])
+            seen.append(g.key)
+        }
+        byKey[g.key]!.rows += nest
+    }
+    let rank: (String) -> Int = { k in
+        if k.isEmpty { return .max }
+        if let i = order.firstIndex(of: k) { return i }
+        return order.count + (seen.firstIndex(of: k) ?? 0)
+    }
+    out += seen.sorted { rank($0) < rank($1) }.compactMap { byKey[$0] }
+    return out
 }
 
 /// Rows in draw order, a spawned session under its parent, newest first at

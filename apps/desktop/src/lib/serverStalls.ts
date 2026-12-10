@@ -96,14 +96,17 @@ export function serverCard(card: BotStalls | undefined, rows: readonly CrewRow[]
     const own = held.get(r.item.sessionId);
     if (own && (own.item.modified !== r.item.modified || own.busy || own.asking)) return [];
     const row = own ?? farRow(r, server);
+    // An older server judged before dismissal filtering: a PR this task put
+    // away draws as no PR here either, so no ready row rides on it (#451).
+    const putAway = !!r.pr && (row.item.dismissedPrs ?? []).some((d) => d.url === r.pr?.url);
     const machine = r.machine ?? "Its machine";
-    const repo = own ? undefined : (r.repo ?? prRepoSlug(r.pr?.url));
+    const repo = own ? undefined : (r.repo ?? prRepoSlug(putAway ? undefined : r.pr?.url));
     return [
       {
         row,
-        pr: r.pr,
-        kind: r.kind,
-        checking: r.checking || undefined,
+        pr: putAway ? undefined : r.pr,
+        kind: putAway ? "waiting" : r.kind,
+        checking: putAway ? undefined : r.checking || undefined,
         since: r.since,
         key: r.key,
         judged: { need: r.need ?? null, repo: r.repo ?? null },

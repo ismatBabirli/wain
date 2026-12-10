@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  displayNameOf,
   groupProjects,
+  inheritGroupPrefs,
   inheritSpaces,
   isStandIn,
   keyOfPath,
   lastUsedCheckout,
   nextCheckout,
+  nextGroupRevision,
   soleServer,
   taskMachines,
 } from "@/lib/projectGroups";
@@ -104,6 +107,108 @@ describe("inheritSpaces", () => {
 
   it("leaves a project nobody filed unfiled", () => {
     expect(inheritSpaces([here])[0].space).toBeNull();
+  });
+});
+
+describe("inheritGroupPrefs", () => {
+  it("gives a later copy its sibling's label and collapsed state, leaving its own alone", () => {
+    const renamed = checkout("/code/wain", { remote: REMOTE, displayName: "Wain app", collapsed: true });
+    const own = checkout("/exp/wain", { remote: REMOTE, displayName: "Play" });
+    const [first, second, third] = inheritGroupPrefs([renamed, there, own]);
+    expect(first.displayName).toBe("Wain app");
+    expect(second.displayName).toBe("Wain app");
+    expect(second.collapsed).toBe(true);
+    expect(third.displayName).toBe("Play");
+    expect(third.collapsed).toBe(true);
+  });
+
+  it("lets the reachable checkout's expansion override a stale collapsed sibling", () => {
+    const stale = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, collapsed: true });
+    const live = checkout("/code/wain", { remote: REMOTE });
+    const [first, second] = inheritGroupPrefs([stale, live]);
+    expect(first.collapsed).toBeUndefined();
+    expect(second.collapsed).toBeUndefined();
+  });
+
+  it("lets an explicit clear outrank a stale sibling label", () => {
+    const stale = checkout("/code/wain", { remote: REMOTE, displayName: "Old name", labelAt: "2026-01-01T00:00:00Z" });
+    const cleared = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, labelAt: "2026-02-01T00:00:00Z" });
+    const [first, second] = inheritGroupPrefs([stale, cleared]);
+    expect(first.displayName).toBeUndefined();
+    expect(second.displayName).toBeUndefined();
+  });
+
+  it("lets a newer expansion outrank a stale sibling collapse", () => {
+    const stale = checkout("/code/wain", { remote: REMOTE, collapsed: true, collapsedAt: "2026-01-01T00:00:00Z" });
+    const expanded = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, collapsedAt: "2026-02-01T00:00:00Z" });
+    const [first, second] = inheritGroupPrefs([stale, expanded]);
+    expect(first.collapsed).toBeUndefined();
+    expect(second.collapsed).toBeUndefined();
+  });
+
+  it("breaks equal stamps on the payload, whichever checkout comes first", () => {
+    const at = "2026-02-01T00:00:00.000Z";
+    const a = checkout("/code/wain", { remote: REMOTE, displayName: "Apple", labelAt: at, collapsedAt: at });
+    const b = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, displayName: "Zebra", labelAt: at, collapsed: true, collapsedAt: at });
+    for (const sibs of [[a, b], [b, a]]) {
+      const [first] = inheritGroupPrefs(sibs);
+      expect(first.displayName).toBe("Zebra");
+      expect(first.collapsed).toBe(true);
+    }
+  });
+
+  it("breaks label ties by UTF-8 bytes, not UTF-16 code units", () => {
+    const at = "2026-02-01T00:00:00.000Z";
+    const flask = checkout("/code/wain", { remote: REMOTE, displayName: "🧪", labelAt: at });
+    const fullwidth = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, displayName: "Ｚ", labelAt: at });
+    for (const sibs of [[flask, fullwidth], [fullwidth, flask]]) {
+      expect(inheritGroupPrefs(sibs)[0].displayName).toBe("🧪");
+    }
+  });
+
+  it("ranks stamps by instant and ignores malformed ones", () => {
+    const malformed = checkout("/code/wain", { remote: REMOTE, displayName: "Stale", labelAt: "garbage", collapsed: true, collapsedAt: "garbage" });
+    const valid = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, displayName: "Fresh", labelAt: "2026-01-01T00:00:00Z", collapsedAt: "2026-01-01T01:00:00Z" });
+    const [first] = inheritGroupPrefs([malformed, valid]);
+    expect(first.displayName).toBe("Fresh");
+    expect(first.collapsed).toBeUndefined();
+    // Older offset-formatted collapse loses to a newer UTC expansion.
+    const offset = checkout("/code/wain", { remote: REMOTE, collapsed: true, collapsedAt: "2026-01-01T05:30:00+05:00" });
+    const expanded = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, collapsedAt: "2026-01-01T01:00:00Z" });
+    expect(inheritGroupPrefs([offset, expanded])[0].collapsed).toBeUndefined();
+  });
+
+  it("generates the next revision past the newest valid stamp, however formatted", () => {
+    const malformed = checkout("/code/wain", { remote: REMOTE, labelAt: "garbage", collapsedAt: "2099-01-01T05:30:00+05:00" });
+    const valid = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, labelAt: "2099-01-01T01:00:00Z" });
+    const revision = nextGroupRevision([malformed, valid], REMOTE);
+    expect(Date.parse(revision)).toBe(Date.parse("2099-01-01T01:00:00Z") + 1);
+  });
+
+  it("ignores non-RFC3339 stamps and reserves each issued revision", () => {
+    const other = "github.com/a/reserved";
+    const bogus = checkout("/code/wain", { remote: other, displayName: "Bogus", labelAt: "2100" });
+    const valid = checkout(qualify("/srv/wain", "box"), { remote: other, displayName: "Fresh", labelAt: "2099-01-01T01:00:00Z" });
+    expect(inheritGroupPrefs([bogus, valid])[0].displayName).toBe("Fresh");
+    const first = nextGroupRevision([bogus, valid], other);
+    const second = nextGroupRevision([bogus, valid], other);
+    expect(Date.parse(first)).toBe(Date.parse("2099-01-01T01:00:00Z") + 1);
+    expect(Date.parse(second)).toBe(Date.parse(first) + 1);
+  });
+
+  it("rejects impossible calendar dates Date.parse would roll over", () => {
+    const febKey = "github.com/a/feb30";
+    const feb30 = checkout("/code/wain", { remote: febKey, displayName: "Bogus", labelAt: "2099-02-30T00:00:00Z" });
+    const valid = checkout(qualify("/srv/wain", "box"), { remote: febKey, displayName: "Fresh", labelAt: "2099-01-01T01:00:00Z" });
+    expect(inheritGroupPrefs([feb30, valid])[0].displayName).toBe("Fresh");
+    const revision = nextGroupRevision([feb30, valid], febKey);
+    expect(Date.parse(revision)).toBe(Date.parse("2099-01-01T01:00:00Z") + 1);
+  });
+
+  it("leaves an unrenamed, expanded project as it was", () => {
+    expect(inheritGroupPrefs([here])[0]).toBe(here);
+    expect(displayNameOf(here)).toBe("wain");
+    expect(displayNameOf({ ...here, displayName: "Wain app" })).toBe("Wain app");
   });
 });
 

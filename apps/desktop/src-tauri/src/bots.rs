@@ -439,12 +439,13 @@ pub async fn mark_handover_if_unanswered(session_id: &str, cwd: &str, harness: H
     if at == 0 {
         return;
     }
-    let answered = crate::store::log_contains_event(session_id, |e| {
-        e.subagent.is_none() && matches!(e.payload, crate::events::AgentEventPayload::AssistantText { .. })
+    let mut answered = false;
+    let scanned = crate::store::visit_log_events(session_id, br#""assistant_text""#, |e| {
+        answered = e.subagent.is_none() && matches!(e.payload, crate::events::AgentEventPayload::AssistantText { .. });
+        !answered
     })
-    .await
-    .unwrap_or_default();
-    if !answered {
+    .await;
+    if scanned.is_err() || !answered {
         let text = handover_prompt(&chats[..at], harness).await;
         restore_handover(session_id, text);
     }

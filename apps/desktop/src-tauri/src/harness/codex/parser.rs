@@ -59,7 +59,8 @@ impl CodexEvent {
             Self::Delta(d) => d.thread_id.as_deref(),
             Self::TokenUsage(u) => u.thread_id.as_deref(),
             Self::PlanUpdated(p) => p.thread_id.as_deref(),
-            Self::Error(_) | Self::Ignored | Self::Unknown => None,
+            Self::Error(e) => e.thread_id.as_deref(),
+            Self::Ignored | Self::Unknown => None,
         }
     }
 }
@@ -312,6 +313,49 @@ pub enum ThreadItem {
     Other,
 }
 
+impl ThreadItem {
+    /// The item's own id, `None` only for the unmodelled catch-all.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            ThreadItem::AgentMessage { id, .. }
+            | ThreadItem::Reasoning { id, .. }
+            | ThreadItem::CommandExecution { id, .. }
+            | ThreadItem::FileChange { id, .. }
+            | ThreadItem::WebSearch { id, .. }
+            | ThreadItem::ImageView { id, .. }
+            | ThreadItem::McpToolCall { id, .. }
+            | ThreadItem::SubAgentActivity { id, .. }
+            | ThreadItem::Sleep { id, .. }
+            | ThreadItem::ImageGeneration { id, .. }
+            | ThreadItem::DynamicToolCall { id, .. }
+            | ThreadItem::CollabAgentToolCall { id, .. }
+            | ThreadItem::Extension { id, .. }
+            | ThreadItem::ContextCompaction { id } => Some(id),
+            ThreadItem::Other => None,
+        }
+    }
+
+    /// Non-generation time: a tool, search or wait the model is blocked on,
+    /// as opposed to text or reasoning it is itself producing. Background
+    /// subagent activity is neither — it overlaps generation rather than
+    /// replacing it.
+    pub fn is_tool_wait(&self) -> bool {
+        matches!(
+            self,
+            ThreadItem::CommandExecution { .. }
+                | ThreadItem::FileChange { .. }
+                | ThreadItem::WebSearch { .. }
+                | ThreadItem::ImageView { .. }
+                | ThreadItem::McpToolCall { .. }
+                | ThreadItem::Sleep { .. }
+                | ThreadItem::ImageGeneration { .. }
+                | ThreadItem::DynamicToolCall { .. }
+                | ThreadItem::CollabAgentToolCall { .. }
+                | ThreadItem::Extension { .. }
+        )
+    }
+}
+
 /// One hit from either search route. Every field optional — this is somebody
 /// else's payload and a missing field must cost a line of the card, never the
 /// item it arrived on.
@@ -400,6 +444,12 @@ pub struct ErrorNotification {
     /// this a retry notice rather than a failure.
     #[serde(default)]
     pub will_retry: bool,
+    /// Whose retry this is. Without it a child's backoff opens the measured
+    /// thread's window.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
 }
 
 /// The model's own plan for the turn, rewritten each time it changes.
