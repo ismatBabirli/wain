@@ -4484,7 +4484,7 @@ function App() {
       });
     },
     titleOf: (id) => sessionIndexItems.find((i) => i.sessionId === id)?.title,
-    putAway: (taskId, url) => askPutAway(taskId, url),
+    putAway: askPutAway,
     tasksOf: (id) => tasksBySession[id] ?? [],
     mergeBlock: (card) => {
       const task = sessionIndexItems.find((i) => i.sessionId === card.taskId);

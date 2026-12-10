@@ -562,10 +562,12 @@ fun MergeCardView(server: String, card: MergeCard, compact: Boolean, openTask: (
     val verdict = pr?.let { verdictOf(it) }
     // Said, never enforced: merging over it is the reader's call.
     val work = if (pr?.state == "MERGED") null else task?.let { store.tasks[it] }?.let { runningLabel(it) }
-    LaunchedEffect(card.prPath) {
+    // Keyed on the task's server connecting: a card mounted before that
+    // server was reachable skips it in `loadSettled`, and must ask again
+    // once it lands, or a settled task's dismissal never fills in (#451).
+    val taskConnected = store.serverState[task?.server ?: server] == ConnState.Connected
+    LaunchedEffect(card.prPath, taskConnected) {
         store.ensureMarks(server, card.prPath)
-        // A settled task is not loaded on a fresh launch, so its dismissal
-        // cannot be read until it is; loading settled rows fills it (#451).
         if (task?.let { store.items[it] } == null) store.loadSettled()
     }
     // Put away by its task since it was posted: the card leaves with the mark (#451).

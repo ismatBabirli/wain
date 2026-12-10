@@ -820,7 +820,10 @@ struct MergeCardView: View {
                 .overlay(RoundedRectangle(cornerRadius: Theme.Radius.group, style: .continuous).strokeBorder(Theme.hairline))
             }
         }
-        .task {
+        // Keyed on the task's server connecting: a card mounted before that
+        // server was reachable skips it in `loadSettled`, and must ask again
+        // once it lands, or a settled task's dismissal never fills in (#451).
+        .task(id: "\(task?.server ?? server):\(store.serverState[task?.server ?? server] == .connected)") {
             await store.ensureMarks(server, card.prPath)
             // A settled task is not loaded on a fresh launch, so its dismissal
             // cannot be read until it is; loading settled rows fills it (#451).

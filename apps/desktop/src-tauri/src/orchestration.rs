@@ -2921,7 +2921,9 @@ pub async fn auto_merge_card(
     };
     for session in &sessions {
         let events = store::list_session_events(&session.session_id).await?;
-        if events.iter().any(|e| matches!(&e.payload, crate::events::AgentEventPayload::MergeCard { url: u, .. } if *u == url)) {
+        // Matched by task as well as URL: dismissal is the task's alone, so
+        // another task's hidden card for this PR must not stop this task's (#451).
+        if events.iter().any(|e| matches!(&e.payload, crate::events::AgentEventPayload::MergeCard { url: u, task_id: t, .. } if *u == url && *t == task_id)) {
             return Ok(Some(chat.session_id.clone()));
         }
     }

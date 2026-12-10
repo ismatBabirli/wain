@@ -3512,6 +3512,16 @@ useEffect(() => {
       ...without(prev),
       ...Object.fromEntries((payload.serving ?? []).map((s) => [s.sessionId, s.ports])),
     }));
+    // Dismissals are index writes too: entries this server held from before
+    // the drop may be stale for sessions neither re-read below reaches (a
+    // settled task off the active list), so they go now; the list read and
+    // transcript re-reads put back what still holds, and a card whose task
+    // they miss asks its server afresh (#451).
+    setDismissedById((prev) => {
+      const next = new Map(prev);
+      for (const id of prev.keys()) if (ours(id)) next.delete(id);
+      return next.size === prev.size ? prev : next;
+    });
     readServer(server);
     if (server !== LOCAL) flushHeld(server);
 

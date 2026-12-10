@@ -747,6 +747,9 @@ final class Store {
         // never moves `modified`, so a stale `completed` would win the tie.
         for key in statuses.keys where key.server == server { statuses[key] = nil }
         await loadIndex(server)
+        // Settled rows held from before the drop may have been dismissed or
+        // restored while away; re-reading them is what refreshes their marks.
+        if items.contains(where: { $0.key.server == server && $0.value.archived == true }) { await loadSettled() }
         Task { await loadPreviews(server) }
         // A failed first read holds no transcript, so its error is what remembers it.
         let opened = waiting.filter { $0.server == server }
