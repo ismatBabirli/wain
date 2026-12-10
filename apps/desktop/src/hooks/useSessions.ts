@@ -2750,9 +2750,20 @@ const readServerProjects = (server: ServerId) => {
 
 const readServer = (server: ServerId) => {
   const archived = showArchivedRef.current;
+  const writesAtRead = new Map(indexWrites);
   invoke<SessionIndexItem[]>("list_session_index_items", { archived }, server)
-    .then((items) => {
+    .then((reply) => {
       if (removed(server)) return;
+      // A write that landed while this read was out is newer than the reply
+      // sampled before it: keep the row already applied for those, or a
+      // dismissal (or restore) arriving by event is overwritten by the
+      // reply, map included (#451).
+      const heldNow = new Map(sessionIndexItemsRef.current.map((i) => [i.sessionId, i]));
+      const items = reply.map((item) =>
+        (indexWrites.get(item.sessionId) ?? 0) !== (writesAtRead.get(item.sessionId) ?? 0)
+          ? (heldNow.get(item.sessionId) ?? item)
+          : item,
+      );
       lastIndex.set(`${server}:${archived}`, items);
       answered.add(`${server}:sessions`);
       // A remote answer noted its rows as it was qualified; This Mac's

@@ -566,7 +566,8 @@ fun MergeCardView(server: String, card: MergeCard, compact: Boolean, openTask: (
     // server was reachable skips it in `loadSettled`, and must ask again
     // once it lands, or a settled task's dismissal never fills in (#451).
     val taskConnected = store.serverState[task?.server ?: server] == ConnState.Connected
-    LaunchedEffect(card.prPath, taskConnected) {
+    val taskLoaded = task?.let { store.items[it] } != null
+    LaunchedEffect(card.prPath, taskConnected, taskLoaded) {
         store.ensureMarks(server, card.prPath)
         if (task?.let { store.items[it] } == null) store.loadSettled()
     }

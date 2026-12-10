@@ -2921,10 +2921,19 @@ pub async fn auto_merge_card(
     };
     for session in &sessions {
         let events = store::list_session_events(&session.session_id).await?;
-        // Matched by task as well as URL: dismissal is the task's alone, so
-        // another task's hidden card for this PR must not stop this task's (#451).
-        if events.iter().any(|e| matches!(&e.payload, crate::events::AgentEventPayload::MergeCard { url: u, task_id: t, .. } if *u == url && *t == task_id)) {
-            return Ok(Some(chat.session_id.clone()));
+        for e in &events {
+            let crate::events::AgentEventPayload::MergeCard { url: u, task_id: t, .. } = &e.payload else { continue };
+            if *u != url { continue; }
+            // One visible card per PR, whoever's task posted it. A card its
+            // own task put away is hidden, though, and must not stop another
+            // task's card for the same PR (#451).
+            let hidden = match CardTask::find(t).await? {
+                Some(owner) => owner.row.dismissed_prs.iter().any(|d| d.url == url),
+                None => false,
+            };
+            if !hidden {
+                return Ok(Some(chat.session_id.clone()));
+            }
         }
     }
     let Some(task) = CardTask::find(&task_id).await? else {
@@ -2936,9 +2945,9 @@ pub async fn auto_merge_card(
     }
     // The app filtered at scheduling; recheck here, since dismissal may have
     // landed between its look and this post. No chat is answered: the caller
-    // caches a chat answer as posted by URL, which would block the card
-    // after a restore or for another task on this branch. None retries
-    // later, and the app's own filter stops it calling again meanwhile (#451).
+    // caches a chat answer as posted for this task, which would block the
+    // card after a restore. None retries later, and the app's own filter
+    // stops it calling again meanwhile (#451).
     // Checked on a fresh find, not `task` above: `working()` awaited its own
     // lookup and threw that row away, and a dismissal may have landed during it.
     let Some(task) = CardTask::find(&task_id).await? else {

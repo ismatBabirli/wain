@@ -697,9 +697,11 @@ class Store(private val context: Context) {
         // Heard on the old socket, so older than the read below; a read never moves `modified`, so a stale `completed` would win.
         statuses.keys.removeAll { it.server == server }
         loadIndex(server)
-        // Settled rows held from before the drop may have been dismissed or
-        // restored while away; re-reading them is what refreshes their marks.
-        if (items.any { it.key.server == server && it.value.archived == true }) scope.launch { loadSettled() }
+        // Settled rows may have been dismissed or restored while away — a
+        // row this read just dropped may have settled under the same write.
+        // Launched, not awaited: `loadSettled` reads every server serially,
+        // and missed transcripts below must not wait on a slow host (#451).
+        scope.launch { loadSettled() }
         val opened = waiting.filter { it.server == server }
         waiting.removeAll(opened.toSet())
         for (key in (transcripts.keys + transcriptErrors.keys + opened).toSet()) if (key.server == server) reload(key)
