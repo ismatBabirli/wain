@@ -156,8 +156,15 @@ pub async fn init(
     let honoring = (2, 4, 0) <= version && version < (2, 5, 0);
     let config_ignored = !honoring && (v2 || version == (0, 0, 0));
     let requested_mode = permission_mode;
-    let permission_mode = if config_ignored && permission_mode == ApprovalPolicy::Manual {
-        ApprovalPolicy::Auto
+    // Supported fallback on a build that ignores delivered config: Bypass,
+    // whose allow-all outcome is what its native defaults already run.
+    let permission_mode = if config_ignored {
+        match permission_mode {
+            ApprovalPolicy::Manual | ApprovalPolicy::Auto | ApprovalPolicy::DontAsk => {
+                ApprovalPolicy::BypassPermissions
+            }
+            other => other,
+        }
     } else {
         permission_mode
     };
@@ -337,10 +344,10 @@ fn unenforced_notice_text(stance: ApprovalPolicy, config_ignored: bool) -> Optio
     let prefix = "This OpenCode 2 build ignores Wain's permission config, so ";
     match stance {
         ApprovalPolicy::Manual => Some(format!(
-            "{prefix}Ask every time is not enforced here, so this session runs as Auto — actions run without approval cards."
+            "{prefix}Ask every time is not enforced here, so this session runs as Bypass instead — actions run without approval cards."
         )),
         ApprovalPolicy::Auto | ApprovalPolicy::DontAsk => Some(format!(
-            "{prefix}Auto's protected-action approvals (outside the project, .env reads) are not enforced here."
+            "{prefix}Auto is not enforced here and this session runs as Bypass instead — protected-action approvals (outside the project, .env reads) are not enforced here."
         )),
         _ => None,
     }
@@ -573,37 +580,47 @@ fn collect_denies(doc: &Value, out: &mut UserDenies) {
     }
 }
 
-/// Where the reader's global OpenCode config lives, in load order: the
-/// default dir (`$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`)
-/// first, then an `OPENCODE_CONFIG_DIR` directory on top of it.
-fn opencode_config_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
-    let default_dir = match std::env::var("XDG_CONFIG_HOME") {
+/// The default global config dir: `$XDG_CONFIG_HOME/opencode`, else
+/// `~/.config/opencode`. A custom `OPENCODE_CONFIG_DIR` loads separately,
+/// after the explicit file and direct project files (v1's order).
+fn default_config_dir() -> Option<std::path::PathBuf> {
+    match std::env::var("XDG_CONFIG_HOME") {
         Ok(xdg) if !xdg.is_empty() => Some(std::path::PathBuf::from(xdg).join("opencode")),
         _ => std::env::home_dir().map(|h| h.join(".config/opencode")),
-    };
-    if let Some(dir) = default_dir {
-        dirs.push(dir);
     }
-    if let Ok(dir) = std::env::var("OPENCODE_CONFIG_DIR") {
-        if !dir.is_empty() {
-            let dir = std::path::PathBuf::from(dir);
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
+}
+
+fn custom_config_dir() -> Option<std::path::PathBuf> {
+    match std::env::var("OPENCODE_CONFIG_DIR") {
+        Ok(dir) if !dir.is_empty() => Some(std::path::PathBuf::from(dir)),
+        _ => None,
+    }
+}
+
+/// An inherited `OPENCODE_PERMISSION` value as a collectable document: v1
+/// expects the bare permission map (or a shorthand string), not a wrapper.
+fn env_permission_doc(raw: &str) -> Option<Value> {
+    let doc: Value = serde_json::from_str(raw.trim()).ok()?;
+    match &doc {
+        Value::Object(map) if map.contains_key("permission") || map.contains_key("permissions") => {
+            Some(doc)
         }
+        Value::Object(_) | Value::String(_) => Some(json!({"permission": doc})),
+        _ => None,
     }
-    dirs
 }
 
 async fn user_denies(session_cwd: &str) -> UserDenies {
     let mut out = UserDenies::default();
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
-    for dir in opencode_config_dirs() {
+    let mut push_dir = |paths: &mut Vec<std::path::PathBuf>, dir: &std::path::Path| {
         // v1 loads config.json from the global directory too.
         paths.push(dir.join("config.json"));
         paths.push(dir.join("opencode.json"));
         paths.push(dir.join("opencode.jsonc"));
+    };
+    if let Some(dir) = default_config_dir() {
+        push_dir(&mut paths, &dir);
     }
     // The inherited OPENCODE_CONFIG file loads after the global file (v1's
     // order), so collect it after global and before the project chain.
@@ -612,13 +629,16 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
             paths.push(std::path::PathBuf::from(inherited));
         }
     }
-    // OpenCode merges direct files farthest-first, then `.opencode` files in
-    // the same order; later sources win per action, so collect in that order.
+    // OpenCode merges direct files farthest-first, then the custom config
+    // dir, then `.opencode` files; later sources win per action.
     let ancestors: Vec<&std::path::Path> = std::path::Path::new(session_cwd).ancestors().collect();
     for anc in ancestors.iter().rev() {
         for name in ["opencode.json", "opencode.jsonc"] {
             paths.push(anc.join(name));
         }
+    }
+    if let Some(dir) = custom_config_dir() {
+        push_dir(&mut paths, &dir);
     }
     for anc in ancestors.iter().rev() {
         for name in ["opencode.json", "opencode.jsonc"] {
@@ -638,15 +658,8 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
     // loads over every file above; Wain replaces the variable, so read its
     // denials here or they vanish under the stance allow.
     if let Ok(env_rules) = std::env::var("OPENCODE_PERMISSION") {
-        let env_rules = env_rules.trim();
-        if !env_rules.is_empty() {
-            if let Ok(doc) = serde_json::from_str::<Value>(env_rules) {
-                let wrapped = match &doc {
-                    Value::String(_) => json!({"permission": doc}),
-                    _ => doc,
-                };
-                collect_denies(&wrapped, &mut out);
-            }
+        if let Some(wrapped) = env_permission_doc(&env_rules) {
+            collect_denies(&wrapped, &mut out);
         }
     }
     out
@@ -2007,9 +2020,18 @@ mod tests {
     }
 
     #[test]
+    fn env_permission_reads_the_bare_map_and_shorthand() {
+        let map = env_permission_doc(r#"{"bash": "deny"}"#).unwrap();
+        assert_eq!(map["permission"]["bash"], "deny");
+        let short = env_permission_doc(r#""deny""#).unwrap();
+        assert_eq!(short["permission"], "deny");
+        assert!(env_permission_doc("not json").is_none());
+    }
+
+    #[test]
     fn unenforced_notice_names_only_unenforced_stances() {
         use ApprovalPolicy::*;
-        assert!(unenforced_notice_text(Manual, true).unwrap().contains("runs as Auto"));
+        assert!(unenforced_notice_text(Manual, true).unwrap().contains("runs as Bypass"));
         assert!(unenforced_notice_text(Auto, true).unwrap().contains("protected-action"));
         assert!(unenforced_notice_text(Plan, true).is_none());
         assert!(unenforced_notice_text(BypassPermissions, true).is_none());

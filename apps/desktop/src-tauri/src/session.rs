@@ -2008,7 +2008,7 @@ impl SessionManager {
             // fallback (OpenCode 2 Manual→Auto, #420) must reach the index
             // the snapshot is built from, or the row keeps naming Manual.
             if session.permission_mode != permission_mode {
-                record_picks(
+                if let Err(error) = record_picks(
                     session_id,
                     session.model.clone(),
                     effort,
@@ -2016,7 +2016,13 @@ impl SessionManager {
                     fast,
                     app,
                 )
-                .await?;
+                .await
+                {
+                    // Unregistered child: nothing can reach it again, so the
+                    // whole tree goes rather than leaking the process.
+                    let _ = session.kill_tree().await;
+                    return Err(error);
+                }
             }
             // After the title and the index's first-prompt reading, which
             // describe the reader's words, not how the tree pushes.
@@ -2533,7 +2539,7 @@ impl SessionManager {
         // record what it actually runs on, or the pick that sent it respawns
         // the child on every send and the composer keeps naming the old one.
         if session.permission_mode != permission_mode {
-            record_picks(
+            if let Err(error) = record_picks(
                 session_id,
                 session.model.clone(),
                 effort,
@@ -2541,7 +2547,11 @@ impl SessionManager {
                 fast,
                 app,
             )
-            .await?;
+            .await
+            {
+                let _ = session.kill_tree().await;
+                return Err(error);
+            }
         }
 
         // After the spawn, so a child that fails to start leaves the instruction
