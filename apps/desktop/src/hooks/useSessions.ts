@@ -517,10 +517,11 @@ export function useSessions() {
     // keeps one model/effort pair, so a level set on a model the reader then
     // switched away from would otherwise be gone on the way back.
     const unsentPicks = useRef(new Map<string, UnsentPick>());
-    // The pick object the latest send carried, per session: a stance event
-    // landing while it is still the current unsent entry is that send's own
-    // answer (apply it); a different entry is a newer choice (keep it).
-    const submittedPicks = useRef(new Map<string, UnsentPick>());
+    // The stance the latest send carried, per session. A stance event whose
+    // unsent entry still names that stance is the send's own answer (apply
+    // it — even after an earlier event in the same send replaced the entry
+    // with a remainder); a different unsent stance is a newer choice.
+    const submittedStance = useRef(new Map<string, ApprovalPolicy>());
     const rememberPick = (pick: UnsentPick) => {
       if (!selectedSessionId) return;
       unsentPicks.current.set(selectedSessionId, { ...unsentPicks.current.get(selectedSessionId), ...pick });
@@ -1050,7 +1051,6 @@ const handleSendMsg = async (
   // The unsent pick this send carries. A later edit made while it is out
   // replaces the map entry, and must survive this send landing.
   const sentPick = sessionId ? unsentPicks.current.get(sessionId) : undefined;
-  if (sessionId && sentPick) submittedPicks.current.set(sessionId, sentPick);
   const heldCreated = sessionIndexItems.find((row) => row.sessionId === sessionId)?.created;
   // Kept until the send lands: one that fails before reaching the server —
   // a sandbox that will not resume — leaves the reader's pick standing.
@@ -1199,6 +1199,7 @@ const handleSendMsg = async (
   // cloud task always gets a worktree, whatever the saved toggle says.
   const worktree = (useWorktree || placed !== null) && !isBotPath(cwd);
   const stance = (isNewSession ? stanceFor : taskStance)(harness, permissionMode);
+  if (sessionId) submittedStance.current.set(sessionId, stance);
   if (!sessionId) {
     sessionId = (harness === "fx" && !worktree && !switching ? warmId : undefined) ?? crypto.randomUUID();
     // Before the selection moves, so the composer reads this server's models
@@ -4360,9 +4361,10 @@ useEffect(() => {
     // the row, where prevMode is undefined — but never over a pick the
     // reader made after the send that produced this event: a delayed
     // restore must not discard a newer explicit choice.
-    const unsent = unsentPicks.current.get(event.payload.sessionId);
+    const unsentMode = unsentPicks.current.get(event.payload.sessionId)?.permissionMode;
     const isNewerUnsent =
-      unsent !== undefined && unsent !== submittedPicks.current.get(event.payload.sessionId);
+      unsentMode !== undefined &&
+      unsentMode !== submittedStance.current.get(event.payload.sessionId);
     const changed =
       prevMode === undefined
         ? event.payload.sessionId === selectedSessionIdRef.current
