@@ -42,6 +42,13 @@ pub struct Mapper {
     /// `tokenUsage.last`. `total` accumulates over the thread across turns,
     /// so stashing it whole recounts every earlier turn from the second on.
     turn_counts: Option<TokenCounts>,
+    /// Newest thread-cumulative `tokenUsage.total` seen. Codex republishes
+    /// the snapshot on rate-limit updates without advancing it, so an
+    /// unchanged total must not add its `last` counts a second time.
+    prev_total: Option<TokenCounts>,
+    /// When each open item started here, so its whole span — approval waits
+    /// and MCP calls included — stays out of generation time.
+    item_starts: std::collections::HashMap<String, std::time::Instant>,
     /// Tool-call durations this turn, subtracted from the wall time at close
     /// for the API-time figure (#424).
     turn_tool_ms: u64,
@@ -90,6 +97,8 @@ impl Mapper {
             turn_id: None,
             occupancy: None,
             turn_counts: None,
+            prev_total: None,
+            item_starts: std::collections::HashMap::new(),
             turn_tool_ms: 0,
             open_blocks: std::collections::HashSet::new(),
             plan_updates: 0,
@@ -140,6 +149,7 @@ impl Mapper {
         self.turn_id = Some(turn.turn.id.clone());
         self.turn_counts = None;
         self.turn_tool_ms = 0;
+        self.item_starts.clear();
 
         vec![
             self.event(AgentEventPayload::TurnStarted(SessionInfo::default())),
@@ -220,10 +230,17 @@ impl Mapper {
         });
 
         self.turn_id = None;
+        self.item_starts.clear();
         vec![event]
     }
 
     fn item_started(&mut self, started: ItemNotification) -> Vec<AgentEvent> {
+        if self.current.is_none() {
+            if let Some(id) = started.item.id() {
+                self.item_starts
+                    .insert(id.to_string(), std::time::Instant::now());
+            }
+        }
         match started.item {
             ThreadItem::AgentMessage { id, .. } => {
                 self.open_blocks.insert(id.clone());
@@ -488,13 +505,21 @@ impl Mapper {
 
     fn item_completed(&mut self, done: ItemNotification) -> Vec<AgentEvent> {
         if self.current.is_none() {
-            let ms = match &done.item {
+            // Measured here, not only read off the item: wire durations cover
+            // execution alone, so approval waits and MCP calls without one
+            // would charge their whole wait to generation.
+            let wire_ms = match &done.item {
                 ThreadItem::CommandExecution { duration_ms, .. }
                 | ThreadItem::DynamicToolCall { duration_ms, .. }
-                | ThreadItem::Sleep { duration_ms, .. } => duration_ms.unwrap_or(0),
-                _ => 0,
+                | ThreadItem::Sleep { duration_ms, .. } => *duration_ms,
+                _ => None,
             };
-            self.turn_tool_ms += ms;
+            let measured_ms = done
+                .item
+                .id()
+                .and_then(|id| self.item_starts.remove(id))
+                .map(|at| at.elapsed().as_millis() as u64);
+            self.turn_tool_ms += measured_ms.or(wire_ms).unwrap_or(0);
         }
         match done.item {
             ThreadItem::Other => Vec::new(),
@@ -950,13 +975,32 @@ impl Mapper {
     fn token_usage(&mut self, usage: TokenUsageNotification) -> Vec<AgentEvent> {
         let counts = usage.token_usage.last;
         if self.current.is_none() {
-            if let Some(c) = counts {
-                let acc = self.turn_counts.get_or_insert_with(TokenCounts::default);
-                acc.total_tokens += c.total_tokens;
-                acc.input_tokens += c.input_tokens;
-                acc.cached_input_tokens += c.cached_input_tokens;
-                acc.output_tokens += c.output_tokens;
-                acc.reasoning_output_tokens += c.reasoning_output_tokens;
+            // Rate-limit updates republish the snapshot with `total`
+            // unadvanced; adding its `last` again would count that call
+            // twice. An unchanged total is that republish.
+            let advance = match usage.token_usage.total {
+                Some(total) => {
+                    let unchanged = self.prev_total.is_some_and(|p| {
+                        p.total_tokens == total.total_tokens
+                            && p.input_tokens == total.input_tokens
+                            && p.output_tokens == total.output_tokens
+                            && p.cached_input_tokens == total.cached_input_tokens
+                            && p.reasoning_output_tokens == total.reasoning_output_tokens
+                    });
+                    self.prev_total = Some(total);
+                    !unchanged
+                }
+                None => true,
+            };
+            if advance {
+                if let Some(c) = counts {
+                    let acc = self.turn_counts.get_or_insert_with(TokenCounts::default);
+                    acc.total_tokens += c.total_tokens;
+                    acc.input_tokens += c.input_tokens;
+                    acc.cached_input_tokens += c.cached_input_tokens;
+                    acc.output_tokens += c.output_tokens;
+                    acc.reasoning_output_tokens += c.reasoning_output_tokens;
+                }
             }
         }
         let window = match (counts, usage.token_usage.model_context_window) {

@@ -470,17 +470,31 @@ impl Mapper {
                 }
                 None => (None, None, None, None, None, None),
             };
+        // Scope-matched or absent: with nested usage present, a missing or
+        // reset delta hides that figure rather than borrowing the final
+        // call's count to divide by the whole turn's time.
+        let (input_tokens, output_tokens, cached_input_tokens, reasoning_tokens) =
+            if meta.usage.is_some() {
+                (cum_input, cum_output, cum_cached, cum_reasoning)
+            } else {
+                (
+                    meta.input_tokens,
+                    meta.output_tokens,
+                    meta.cached_read_tokens,
+                    meta.reasoning_tokens,
+                )
+            };
         out.push(self.turn_completed(
             status,
             Some(response.stop_reason),
             final_text,
             false,
             Some(Usage {
-                input_tokens: cum_input.or(meta.input_tokens),
-                output_tokens: cum_output.or(meta.output_tokens),
-                cached_input_tokens: cum_cached.or(meta.cached_read_tokens),
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
                 cache_write_tokens,
-                reasoning_tokens: cum_reasoning.or(meta.reasoning_tokens),
+                reasoning_tokens,
                 api_duration_ms,
                 context_window: self.occupancy,
                 ..Default::default()

@@ -312,6 +312,29 @@ pub enum ThreadItem {
     Other,
 }
 
+impl ThreadItem {
+    /// The item's own id, `None` only for the unmodelled catch-all.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            ThreadItem::AgentMessage { id, .. }
+            | ThreadItem::Reasoning { id, .. }
+            | ThreadItem::CommandExecution { id, .. }
+            | ThreadItem::FileChange { id, .. }
+            | ThreadItem::WebSearch { id, .. }
+            | ThreadItem::ImageView { id, .. }
+            | ThreadItem::McpToolCall { id, .. }
+            | ThreadItem::SubAgentActivity { id, .. }
+            | ThreadItem::Sleep { id, .. }
+            | ThreadItem::ImageGeneration { id, .. }
+            | ThreadItem::DynamicToolCall { id, .. }
+            | ThreadItem::CollabAgentToolCall { id, .. }
+            | ThreadItem::Extension { id, .. }
+            | ThreadItem::ContextCompaction { id } => Some(id),
+            ThreadItem::Other => None,
+        }
+    }
+}
+
 /// One hit from either search route. Every field optional — this is somebody
 /// else's payload and a missing field must cost a line of the card, never the
 /// item it arrived on.

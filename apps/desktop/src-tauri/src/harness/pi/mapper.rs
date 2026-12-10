@@ -78,6 +78,10 @@ pub struct Mapper {
     gen_ms: u64,
     last_msg_ts: Option<u64>,
     tool_ms_since: u64,
+    /// When each running tool started here. A tool reporting no duration —
+    /// approval waits included — still leaves the generation span by the
+    /// measured gap instead of charging its wait to the model.
+    tool_starts: std::collections::HashMap<String, std::time::Instant>,
     /// The running model's context window, the ring's denominator. `0` until
     /// the handshake fills it, and forever on a pi that answered `get_state`
     /// with no window on its model.
@@ -127,6 +131,7 @@ impl Mapper {
             gen_ms: 0,
             last_msg_ts: None,
             tool_ms_since: 0,
+            tool_starts: std::collections::HashMap::new(),
             context_window,
             compacted_since_usage: false,
         }
@@ -291,18 +296,22 @@ impl Mapper {
                 tool_name,
                 args,
                 ..
-            } => vec![self.event(AgentEventPayload::ToolCallStarted {
-                call_id: tool_call_id,
-                tool_type: tool_type(&tool_name),
-                name: tool_name,
-                input: if args.is_object() {
-                    args
-                } else {
-                    Value::Object(Default::default())
-                },
-                raw_input: None,
-                title: None,
-            })],
+            } => {
+                self.tool_starts
+                    .insert(tool_call_id.clone(), std::time::Instant::now());
+                vec![self.event(AgentEventPayload::ToolCallStarted {
+                    call_id: tool_call_id,
+                    tool_type: tool_type(&tool_name),
+                    name: tool_name,
+                    input: if args.is_object() {
+                        args
+                    } else {
+                        Value::Object(Default::default())
+                    },
+                    raw_input: None,
+                    title: None,
+                })]
+            }
 
             PiEvent::ToolExecutionEnd {
                 tool_call_id,
@@ -311,7 +320,11 @@ impl Mapper {
                 duration_ms,
                 ..
             } => {
-                self.tool_ms_since += duration_ms.unwrap_or(0);
+                let measured_ms = self
+                    .tool_starts
+                    .remove(&tool_call_id)
+                    .map(|at| at.elapsed().as_millis() as u64);
+                self.tool_ms_since += duration_ms.or(measured_ms).unwrap_or(0);
                 vec![self.event(AgentEventPayload::ToolCallCompleted {
                 call_id: tool_call_id,
                 result: ToolResult {
