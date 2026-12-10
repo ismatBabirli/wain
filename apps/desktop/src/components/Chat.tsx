@@ -552,8 +552,7 @@ export default function Chat({
     el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - at.offset;
     return true;
   };
-  // A spot met while the chat tab is hidden waits for it to have a size,
-  // which the ResizeObserver below sees.
+  // A session switched during a tab reveal waits out the browser's scroll reset.
   const pendingSpot = useRef<Spot | null>(null);
   // The mounted row still identifies the reader's place if history prepends while hidden.
   const visibleRow = useRef<{ node: Element; offset: number } | null>(null);
@@ -573,7 +572,7 @@ export default function Chat({
     setDrawn({ sessionId, from: at.from, turns: at.turns });
     const el = scrollRef.current;
     const content = contentRef.current;
-    if (el && content && el.clientHeight === 0) pendingSpot.current = at;
+    if (el && content && (wasHidden.current || el.clientHeight === 0)) pendingSpot.current = at;
     else if (!el || !content || !placeAt(el, content, at)) {
       spots.delete(sessionId);
       followRef.current = true;
@@ -716,6 +715,7 @@ export default function Chat({
     const anchor = botAnchor.current.find((a) => a.node.isConnected);
     if (!el) return;
     snapToPixel();
+    if (visible && wasHidden.current) return;
     if (followRef.current) {
       pin(el);
     } else if (anchor) {
@@ -810,7 +810,7 @@ export default function Chat({
     const scroller = scrollRef.current;
     const content = contentRef.current;
     if (!scroller || !content) return;
-    wasHidden.current = scroller.clientHeight === 0;
+    if (scroller.clientHeight === 0) wasHidden.current = true;
     const ro = new ResizeObserver(() => settleScroll());
     ro.observe(scroller);
     ro.observe(content);
@@ -826,7 +826,7 @@ export default function Chat({
     // Both commits can fit between resize deliveries, so settle after scroll events before paint.
     const frame = requestAnimationFrame(() => settleScroll());
     return () => cancelAnimationFrame(frame);
-  }, [visible]);
+  }, [visible, sessionId]);
 
   // Unfollow only on an upward gesture, not in onScroll: resize-induced clamp
   // scrolls land at the bottom and pinning writes land at the bottom, so

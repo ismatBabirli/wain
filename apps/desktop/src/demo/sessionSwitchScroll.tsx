@@ -198,6 +198,29 @@ function Demo() {
         }),
     ],
     [
+      "switch reveals chat",
+      async (pause) => {
+        await step(pause, pick("alpha"));
+        await step(0, toBottom);
+        await step(pause, toMiddle);
+        const before = topSpot();
+        await step(pause, pick("beta"));
+        await step(pause, () => setShown(false));
+        flushSync(() => {
+          setSelected("alpha");
+          setShown(true);
+        });
+        const el = scroller();
+        if (!el) return "chat missing after reveal";
+        el.scrollTop = 0;
+        el.dispatchEvent(new Event("scroll"));
+        await frames(4);
+        const after = topSpot();
+        return before && after && before.label === after.label && before.offset === after.offset
+          ? "kept" : `left on ${describe(before)}, came back to ${describe(after)}`;
+      },
+    ],
+    [
       "bottom follows",
       async (pause) => {
         await step(pause, pick("alpha"));
