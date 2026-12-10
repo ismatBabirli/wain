@@ -186,6 +186,12 @@ final class Store {
     @ObservationIgnored private var resharing = false
     @ObservationIgnored private var marksAt: [ProjectKey: Date] = [:]
     @ObservationIgnored private var marking: Set<ProjectKey> = []
+    /// Servers with a settled read in flight, so overlapping callers share one.
+    @ObservationIgnored private var settlingHosts: Set<UUID> = []
+    /// Dismissal writes bump these: a list reply sampled before one carries
+    /// the same `modified`, so only an epoch tells it from the live row (#451).
+    @ObservationIgnored private var dismissalEpoch = 0
+    @ObservationIgnored private var dismissalEpochs: [SessionKey: Int] = [:]
     /// `dropTranscripts` calls so far, and the session the last one kept, so a read out across a drop knows.
     @ObservationIgnored private var drops = 0
     @ObservationIgnored private var kept: SessionKey?
@@ -747,6 +753,11 @@ final class Store {
         // never moves `modified`, so a stale `completed` would win the tie.
         for key in statuses.keys where key.server == server { statuses[key] = nil }
         await loadIndex(server)
+        // Settled rows may have been dismissed or restored while away — a
+        // row this read just dropped may have settled under the same write.
+        // Detached: `loadSettled` reads every server serially, and missed
+        // transcripts below must not wait on an unrelated slow host (#451).
+        Task { await loadSettled(server) }
         Task { await loadPreviews(server) }
         // A failed first read holds no transcript, so its error is what remembers it.
         let opened = waiting.filter { $0.server == server }
@@ -1109,12 +1120,15 @@ final class Store {
 
     func prMark(_ key: SessionKey, _ item: SessionItem) -> PrMark? {
         // The sidebar's guess: no observed HEAD, which would cost a spawn per row.
-        sessionBranch(branch: item.branch, worktreeName: item.worktreeName, worktreeRemoved: item.worktreeRemoved ?? false, observed: nil)
+        let mark = sessionBranch(branch: item.branch, worktreeName: item.worktreeName, worktreeRemoved: item.worktreeRemoved ?? false, observed: nil)
             .flatMap { marks[ProjectKey(server: key.server, path: item.projectPath)]?[$0] }
+        // A PR this session put away marks none of its rows or cards (#451).
+        return mark.flatMap { m in (item.dismissedPrs ?? []).contains { $0.url == m.url } ? nil : m }
     }
 
     private func loadIndex(_ server: UUID) async {
         guard let c = connections[server] else { return }
+        let epoch = dismissalEpoch
         do {
             let list: [SessionItem] = try await c.call("list_session_index_items", ["archived": false])
             // Settled rows are the settled view's to replace; this read never holds them.
@@ -1122,7 +1136,7 @@ final class Store {
             var next = items.filter { $0.key.server != server || $0.value.archived == true }
             for item in list {
                 let key = SessionKey(server: server, id: item.sessionId)
-                if !deleted.contains(key) { next[key] = merged(key, item) }
+                if !deleted.contains(key) { next[key] = merged(key, item, epoch: epoch) }
             }
             items = next
             loadErrors[server] = nil
@@ -1136,28 +1150,43 @@ final class Store {
     /// Settled sessions, read only when the settled view asks: the live read
     /// leaves them out, and its next pass clears them again.
     func loadSettled() async {
-        for s in servers where serverState[s.id] == .connected {
-            // Rows held before the read; one the reply leaves out was deleted, unless an event
-            // moved it meanwhile. Unsettling leaves `modified` alone, so `archived` is read again too.
-            let held = items.filter { $0.key.server == s.id && $0.value.archived == true }.mapValues(\.modified)
-            guard let list: [SessionItem] = try? await call(s.id, "list_session_index_items", ["archived": true]) else { continue }
-            let listed = Set(list.map(\.sessionId))
-            for (key, modified) in held where !listed.contains(key.id) {
-                if let now = items[key], now.archived == true, now.modified == modified { items[key] = nil }
-            }
-            for item in list { store(SessionKey(server: s.id, id: item.sessionId), item) }
+        for s in servers where serverState[s.id] == .connected { await loadSettled(s.id) }
+    }
+
+    /// One server's settled sessions. A second read for a host already being
+    /// read returns at once: connect, cards and the settled view overlap here.
+    func loadSettled(_ server: UUID) async {
+        guard settlingHosts.insert(server).inserted else { return }
+        defer { settlingHosts.remove(server) }
+        guard serverState[server] == .connected else { return }
+        let epoch = dismissalEpoch
+        // Rows held before the read; one the reply leaves out was deleted, unless an event
+        // moved it meanwhile. Unsettling leaves `modified` alone, so `archived` is read again too.
+        let held = items.filter { $0.key.server == server && $0.value.archived == true }.mapValues(\.modified)
+        guard let list: [SessionItem] = try? await call(server, "list_session_index_items", ["archived": true]) else { return }
+        let listed = Set(list.map(\.sessionId))
+        for (key, modified) in held where !listed.contains(key.id) {
+            if let now = items[key], now.archived == true, now.modified == modified { items[key] = nil }
         }
+        for item in list { store(SessionKey(server: server, id: item.sessionId), item, epoch: epoch) }
     }
 
     /// Writes an entry read off the index. A status event that arrived while
     /// the read was out is newer than it, so it wins.
-    private func store(_ key: SessionKey, _ read: SessionItem) {
-        if !deleted.contains(key) { items[key] = merged(key, read) }
+    private func store(_ key: SessionKey, _ read: SessionItem, epoch: Int? = nil) {
+        if !deleted.contains(key) { items[key] = merged(key, read, epoch: epoch) }
     }
 
-    private func merged(_ key: SessionKey, _ read: SessionItem) -> SessionItem {
+    private func merged(_ key: SessionKey, _ read: SessionItem, epoch: Int? = nil) -> SessionItem {
         dropStalePick(key, read)
         var item = read
+        // A read sampled before a live dismissal holds older dismissals than
+        // the row an event installed since. Dismissal writes leave `modified`
+        // unchanged, so the epoch is what tells them apart.
+        if let held = items[key],
+           read.modified < held.modified || (dismissalEpochs[key] ?? 0) > (epoch ?? dismissalEpoch) {
+            item.dismissedPrs = held.dismissedPrs
+        }
         if let s = statuses[key], let m = s.modified, m >= item.modified {
             item.status = s.status
             item.modified = m
@@ -1235,7 +1264,20 @@ final class Store {
 
     /// A dismissal write's answer, kept on the row: a reopened sheet reads the
     /// same list without a re-list, and the next index read agrees with it.
-    func setDismissedPrs(_ key: SessionKey, _ prs: [DismissedPr]) {
+    /// The epoch a dismissal write to `key` starts from, to hand its reply.
+    func dismissalEpoch(_ key: SessionKey) -> Int { dismissalEpochs[key] ?? 0 }
+
+    func setDismissedPrs(_ key: SessionKey, _ prs: [DismissedPr], since epoch: Int) {
+        // A reply sampled before another client's write loses to the event
+        // that write already applied: applying it would put that dismissal
+        // back. Untouched, its own event still carries this write (#451).
+        guard (dismissalEpochs[key] ?? 0) == epoch else { return }
+        // A reply arriving before its session_changed is the live write here:
+        // bump the epoch now, or the event sees equal URLs and skips its bump.
+        if items[key]?.dismissedPrs != prs {
+            dismissalEpoch += 1
+            dismissalEpochs[key] = dismissalEpoch
+        }
         items[key]?.dismissedPrs = prs
     }
 
@@ -1840,7 +1882,12 @@ final class Store {
             guard let item = try? decoder.decode(EventFrame<SessionItem>.self, from: data).payload,
                   !deleted.contains(SessionKey(server: server, id: item.sessionId)) else { return }
             dropStalePick(SessionKey(server: server, id: item.sessionId), item)
-            items[SessionKey(server: server, id: item.sessionId)] = item
+            let liveKey = SessionKey(server: server, id: item.sessionId)
+            if items[liveKey]?.dismissedPrs != item.dismissedPrs {
+                dismissalEpoch += 1
+                dismissalEpochs[liveKey] = dismissalEpoch
+            }
+            items[liveKey] = item
             Task { await loadMarks(server, force: false, only: [item.projectPath]) }
             // `bots_changed` comes from the CLI alone, and a bot the app made is first seen as its chat.
             if name == "session_created", !(bots[server] ?? []).contains(where: { $0.path == item.cwd }) {

@@ -259,6 +259,14 @@ class Store(private val context: Context) {
     private val statuses = mutableMapOf<SessionKey, StatusEvent>()
     private val marksAt = mutableMapOf<ProjectKey, Long>()
     private val marking = mutableSetOf<ProjectKey>()
+
+    /** Servers with a settled read in flight, so overlapping callers share one. */
+    private val settlingHosts = mutableSetOf<String>()
+
+    /** Dismissal writes bump these: a list reply sampled before one carries
+     *  the same `modified`, so only an epoch tells it from the live row (#451). */
+    private var dismissalEpoch = 0
+    private val dismissalEpochs = mutableMapOf<SessionKey, Int>()
     private val downSince = mutableMapOf<String, Long>()
     private val reading = mutableSetOf<String>()
     /** Transcripts opened while their server was down, read once it connects. */
@@ -662,7 +670,20 @@ class Store(private val context: Context) {
     }
 
     /** A dismissal write's answer, kept on the row so a reopened sheet reads the same list before the next index read. */
-    fun setDismissedPrs(key: SessionKey, prs: List<DismissedPr>) {
+    /** The epoch a dismissal write to `key` starts from, to hand its reply. */
+    fun dismissalEpoch(key: SessionKey): Int = dismissalEpochs[key] ?: 0
+
+    fun setDismissedPrs(key: SessionKey, prs: List<DismissedPr>, since: Int) {
+        // A reply sampled before another client's write loses to the event
+        // that write already applied: applying it would put that dismissal
+        // back. Untouched, its own event still carries this write (#451).
+        if ((dismissalEpochs[key] ?: 0) != since) return
+        // A reply arriving before its session_changed is the live write here:
+        // bump the epoch now, or the event sees equal URLs and skips its bump.
+        if (items[key]?.dismissedPrs != prs) {
+            dismissalEpoch += 1
+            dismissalEpochs[key] = dismissalEpoch
+        }
         items[key]?.let { setItem(key, it.copy(dismissedPrs = prs)) }
     }
 
@@ -697,6 +718,11 @@ class Store(private val context: Context) {
         // Heard on the old socket, so older than the read below; a read never moves `modified`, so a stale `completed` would win.
         statuses.keys.removeAll { it.server == server }
         loadIndex(server)
+        // Settled rows may have been dismissed or restored while away — a
+        // row this read just dropped may have settled under the same write.
+        // Launched, not awaited: `loadSettled` reads every server serially,
+        // and missed transcripts below must not wait on a slow host (#451).
+        scope.launch { loadSettled(server) }
         val opened = waiting.filter { it.server == server }
         waiting.removeAll(opened.toSet())
         for (key in (transcripts.keys + transcriptErrors.keys + opened).toSet()) if (key.server == server) reload(key)
@@ -776,17 +802,20 @@ class Store(private val context: Context) {
 
     fun prMark(key: SessionKey, item: SessionItem): PrMark? =
         // The sidebar's guess: no observed HEAD, which would cost a spawn per row.
+        // A PR this session put away marks none of its rows or cards (#451).
         sessionBranch(item.branch, item.worktreeName, item.worktreeRemoved ?: false, null)
             ?.let { marks[ProjectKey(key.server, item.projectPath)]?.get(it) }
+            ?.takeUnless { m -> item.dismissedPrs.any { it.url == m.url } }
 
     private suspend fun loadIndex(server: String) {
+        val epoch = dismissalEpoch
         try {
             val list = decodeList<SessionItem>(call(server, "list_session_index_items", jsonOf("archived" to false)))
             // Settled rows are the settled view's to replace; built apart and written once, so the list redraws once.
             val next = items.filter { it.key.server != server || it.value.archived == true }.toMutableMap()
             for (item in list) {
                 val key = SessionKey(server, item.sessionId)
-                next[key] = merged(key, item)
+                next[key] = merged(key, item, epoch)
             }
             putItems(next)
             loadErrors.remove(server)
@@ -801,12 +830,20 @@ class Store(private val context: Context) {
     suspend fun loadSettled() {
         var failed: String? = null
         for (s in servers.filter { serverState[it.id] == ConnState.Connected }) {
-            val held = items.filter { it.key.server == s.id && it.value.archived == true }.mapValues { it.value.modified }
-            val read = runCatching { decodeList<SessionItem>(call(s.id, "list_session_index_items", jsonOf("archived" to true))) }
-            val list = read.getOrNull() ?: run {
-                failed = read.exceptionOrNull()?.message ?: "The server didn't answer."
-                null
-            } ?: continue
+            failed = loadSettled(s.id) ?: failed
+        }
+        settledError = failed
+    }
+
+    /** One server's settled sessions; a host already being read is shared, not re-asked. */
+    suspend fun loadSettled(server: String): String? {
+        if (!settlingHosts.add(server)) return null
+        try {
+            if (serverState[server] != ConnState.Connected) return null
+            val epoch = dismissalEpoch
+            val held = items.filter { it.key.server == server && it.value.archived == true }.mapValues { it.value.modified }
+            val read = runCatching { decodeList<SessionItem>(call(server, "list_session_index_items", jsonOf("archived" to true))) }
+            val list = read.getOrNull() ?: return read.exceptionOrNull()?.message ?: "The server didn't answer."
             val listedIds = list.map { it.sessionId }.toSet()
             val next = items.toMutableMap()
             // A row the reply leaves out was deleted, unless an event moved it meanwhile.
@@ -814,10 +851,12 @@ class Store(private val context: Context) {
                 val now = next[key]
                 if (now != null && now.archived == true && now.modified == modified) next.remove(key)
             }
-            for (item in list) next[SessionKey(s.id, item.sessionId)] = merged(SessionKey(s.id, item.sessionId), item)
+            for (item in list) next[SessionKey(server, item.sessionId)] = merged(SessionKey(server, item.sessionId), item, epoch)
             putItems(next)
+            return null
+        } finally {
+            settlingHosts.remove(server)
         }
-        settledError = failed
     }
 
     /** Why the last settled read failed on a server, so the settled view offers Retry rather than "Nothing settled." */
@@ -830,11 +869,16 @@ class Store(private val context: Context) {
         private set
 
     /** A status event that arrived while a read was out is newer than the read, so it wins. */
-    internal fun merged(key: SessionKey, read: SessionItem): SessionItem {
+    internal fun merged(key: SessionKey, read: SessionItem, epoch: Int = dismissalEpoch): SessionItem {
         dropStalePick(key, read)
-        val s = statuses[key] ?: return read
-        val m = s.modified ?: return read
-        return if (m >= read.modified) read.copy(status = s.status, modified = m, finished = s.finished ?: read.finished) else read
+        // A read sampled before a live dismissal holds older dismissals than
+        // the row an event installed since. Dismissal writes leave `modified`
+        // unchanged, so the epoch is what tells them apart.
+        val held = items[key]?.takeIf { read.modified < it.modified || (dismissalEpochs[key] ?: 0) > epoch }
+        val base = if (held != null) read.copy(dismissedPrs = held.dismissedPrs) else read
+        val s = statuses[key] ?: return base
+        val m = s.modified ?: return base
+        return if (m >= base.modified) base.copy(status = s.status, modified = m, finished = s.finished ?: base.finished) else base
     }
 
     // Sessions
@@ -1265,7 +1309,12 @@ class Store(private val context: Context) {
             "session_created", "session_changed" -> decodeOrNull<SessionItem>(payload)?.let { item ->
                 SessionKey(server, item.sessionId).let { announced[it] = (announced[it] ?: 0) + 1 }
                 dropStalePick(SessionKey(server, item.sessionId), item)
-                setItem(SessionKey(server, item.sessionId), item)
+                val liveKey = SessionKey(server, item.sessionId)
+                if (items[liveKey]?.dismissedPrs != item.dismissedPrs) {
+                    dismissalEpoch += 1
+                    dismissalEpochs[liveKey] = dismissalEpoch
+                }
+                setItem(liveKey, item)
                 scope.launch { loadMarks(server, force = false, only = setOf(item.projectPath)) }
                 // `bots_changed` comes from the CLI alone, and a bot the app made is first seen as its chat.
                 if (name == "session_created" && bots[server].orEmpty().none { it.path == item.cwd }) scope.launch { loadBots(server) }

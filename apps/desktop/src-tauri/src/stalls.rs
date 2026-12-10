@@ -339,7 +339,10 @@ fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -
     for Judged { facts, machine } in tasks {
         let item = &facts.item;
         let id = &item.session_id;
-        let pr = facts.pr.as_ref();
+        // A PR this task put away judges as no PR: its host holds the mark,
+        // but no ready row or fix nudge may ride on it (#451). `facts.pr`
+        // itself stays raw for merge settlement, which is not a mark.
+        let pr = facts.pr.as_ref().filter(|p| !item.dismissed_prs.iter().any(|d| d.url == p.url));
         let status = pr.map(stall_status);
         let pr_key = format!("{id}:{}", pr.map_or("undefined".into(), |p| p.number.to_string()));
         let ready = status.and_then(|s| (s != "unknown").then_some(s == "ready"));
@@ -1236,6 +1239,23 @@ mod tests {
         assert_eq!(s[0].row.key, format!("a:ready:7:{T0}"));
         // Never seen ready: an unknown PR waits it out.
         assert!(judge(&unknown, &mut HashMap::new(), at(4)).is_empty());
+    }
+
+    #[test]
+    fn a_dismissed_ready_pr_judges_as_no_pr() {
+        // #451: the mark stays in facts for merge settlement, but no ready
+        // row may ride on a PR its task put away.
+        let mut it = item("a", T0);
+        it.dismissed_prs.push(crate::store::DismissedPr {
+            url: "https://github.com/o/r/pull/7".into(),
+            number: 7,
+            title: String::new(),
+        });
+        let t = [facts(it, Some(mark(7, "MERGEABLE", "CLEAN", PrChecksState::Clear)))];
+        let s = judge(&t, &mut HashMap::new(), at(3));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].row.kind, StallKind::Waiting);
+        assert!(s[0].row.pr.is_none());
     }
 
     #[test]

@@ -366,6 +366,7 @@ function App() {
     selectedSession,
     sessions,
     sessionIndexItems,
+    askDismissed,
     statusBySession,
     unreadWorking,
     askingSessions,
@@ -1864,7 +1865,9 @@ function App() {
       const branch = sessionBranch(row.item);
       const repo = offlineRepo(row.item);
       const own = prMarks.prFor(row.item.projectPath, branch);
-      return repo ? (prMarks.prFor(slugKey(repo), branch) ?? own) : own;
+      const mark = repo ? (prMarks.prFor(slugKey(repo), branch) ?? own) : own;
+      // A PR this task put away shows on none of its bot-side surfaces (#451).
+      return mark && !row.item.dismissedPrs?.some((d) => d.url === mark.url) ? mark : undefined;
     },
     [prMarks.prFor, offlineRepo],
   );
@@ -4459,6 +4462,7 @@ function App() {
       });
     },
     titleOf: (id) => sessionIndexItems.find((i) => i.sessionId === id)?.title,
+    putAway: askDismissed,
     tasksOf: (id) => tasksBySession[id] ?? [],
     mergeBlock: (card) => {
       const task = sessionIndexItems.find((i) => i.sessionId === card.taskId);

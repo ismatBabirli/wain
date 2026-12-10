@@ -505,11 +505,13 @@ function sessionState(
 ): SessionState {
   if (!live) return "idle";
   if (live.asking.has(item.sessionId)) return "asking";
+  // A PR this session put away stages it like any other session (#451).
   const mark = live.prFor?.(item.projectPath, sessionBranch(item));
-  const open = mark?.state === "OPEN" ? mark : undefined;
+  const shown = mark && !item.dismissedPrs?.some((d) => d.url === mark.url) ? mark : undefined;
+  const open = shown?.state === "OPEN" ? shown : undefined;
   // A merged PR holds its session whatever the turn says: an unread answer or
   // follow-up work there is minor work on something already landed.
-  if (!open && mark?.state === "MERGED") return "merged";
+  if (!open && shown?.state === "MERGED") return "merged";
   const status = live.statusBySession[item.sessionId] ?? item.status;
   if (status === "completed") return open ? "unreadPr" : "completed";
   if (!open) return "idle";
@@ -3620,8 +3622,11 @@ function SessionRow({
   // floating over the check (#427). Unread joins finished here, since a
   // hand-marked unread row draws the check without the finished flag.
   const checked = finished || unread;
+  // A PR this session put away keeps its repo-wide mark; the row must draw
+  // neither its glyph nor its running-checks spinner (#451).
+  const shownPr = pr && !item.dismissedPrs?.some((d) => d.url === pr.url) ? pr : undefined;
   const live =
-    !!offline || (marksLive && pr?.checksState === "RUNNING") || working || resuming;
+    !!offline || (marksLive && shownPr?.checksState === "RUNNING") || working || resuming;
   // Fade the row's ordinary content and keep its status marks readable.
   const rowFade = !active && (aside || faded) && cn(
     "transition-opacity row-reached:opacity-100 group-focus-visible:opacity-100",
@@ -3795,12 +3800,12 @@ function SessionRow({
             itself a control, and a tooltip on it would open every time the
             cursor crossed the list. Number first and the state after it, since
             the state is a clause now that a failure can extend it. */}
-        {pr && (
+        {shownPr && (
           <span
             className={cn("mr-1 flex shrink-0 items-center", rowFade)}
-            title={`Pull request #${pr.number} · ${prStateLabel(pr).toLowerCase()}`}
+            title={`Pull request #${shownPr.number} · ${prStateLabel(shownPr).toLowerCase()}`}
           >
-            <PrStateIcon pr={pr} strokeWidth={1.5} />
+            <PrStateIcon pr={shownPr} strokeWidth={1.5} />
           </span>
         )}
 
@@ -3872,7 +3877,7 @@ function SessionRow({
                 <span className="pointer-events-auto mr-[3px] flex" title={offline}>
                   <SignalSlashIcon className="size-3.5" aria-label={offline} />
                 </span>
-              ) : marksLive && pr?.checksState === "RUNNING" ? (
+              ) : marksLive && shownPr?.checksState === "RUNNING" ? (
                 <ChecksRunningIcon className="mr-[3px]" />
               ) : working ? (
                 <Orb state="working" label="Working" />

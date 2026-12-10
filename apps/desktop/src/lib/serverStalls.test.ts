@@ -57,6 +57,14 @@ describe("serverCard", () => {
     expect(s.checking).toBe(true);
   });
 
+  it("draws a dismissed PR as no PR, as a filtering server does (#451)", () => {
+    const pr = { number: 7, url: "https://github.com/acme/widgets/pull/7" } as StallRow["pr"];
+    const gone = { dismissedPrs: [{ url: pr!.url, number: 7, title: "" }] };
+    const [s] = serverCard(card([stall("a", { kind: "ready", pr })]), [crew("a", {}, gone)], "local");
+    expect(s.pr).toBeUndefined();
+    expect(s.kind).toBe("waiting");
+  });
+
   it("draws a task on a machine this app cannot reach as offline, keyed off any known server", () => {
     const [s] = serverCard(card([stall("far", { machine: "boat", offline: true })]), [], "local");
     expect(s.offline).toBe("boat is offline");

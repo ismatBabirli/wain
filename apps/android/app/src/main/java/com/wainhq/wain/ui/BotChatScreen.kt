@@ -260,8 +260,9 @@ fun BotChatScreen(
                                 }
                             }
                             queued.reversed().forEach { q -> item("queued-${q.id}") { MaxWidth { BotUserBubble(q.text) } } }
+                            val hiddenCards = hiddenCardIds(items, store, key.server)
                             for (i in rows.indices.reversed()) item(rows[i].id) {
-                                MaxWidth { BotChatRow(key, rows, i, items, newFrom?.at, openTask, openSession, openRoutines) }
+                                MaxWidth { BotChatRow(key, rows, i, items, newFrom?.at, openTask, openSession, openRoutines, hiddenCards) }
                             }
                             if (transcript == null && !store.checking(key)) item("placeholder") {
                                 MaxWidth {

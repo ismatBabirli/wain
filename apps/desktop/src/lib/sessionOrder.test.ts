@@ -578,6 +578,40 @@ describe("sessionGroups by stage", () => {
     ]);
   });
 
+  it("stages a dismissed PR's session as if it had none (#451)", () => {
+    const gone = (
+      sessionId: string,
+      modified: string,
+      url: string,
+    ): SessionIndexItem =>
+      ({
+        ...item(sessionId, modified),
+        dismissedPrs: [{ url, number: 1, title: "" }],
+      }) as SessionIndexItem;
+    const items = [
+      gone("goneMerged", "2026-01-09T00:00:00Z", "https://example/1"),
+      gone("gonePr", "2026-01-08T00:00:00Z", "https://example/2"),
+      item("kept", "2026-01-07T00:00:00Z"),
+    ];
+    expect(
+      shape(
+        sessionGroups(
+          items,
+          [],
+          live({ goneMerged: "completed" }, [], {
+            goneMerged: { state: "MERGED", url: "https://example/1" },
+            gonePr: { url: "https://example/2" },
+            kept: { state: "MERGED", url: "https://example/3" },
+          }),
+        ),
+      ),
+    ).toEqual([
+      ["completed", ["goneMerged"]],
+      ["idle", ["gonePr"]],
+      ["merged", ["kept"]],
+    ]);
+  });
+
   it("folds neighbouring single-row PR stages under one break", () => {
     // `pr` holds two rows, so it keeps its own break and cuts the run; the lone
     // stages either side of the empty one still touch on screen.
