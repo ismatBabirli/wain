@@ -101,10 +101,17 @@ pub struct Mapper {
     aggregate_usage: bool,
     /// A retry closed the span and generation has not resumed yet.
     retry_open: bool,
+    /// The stance this session runs on, for the unenforced-mode notice.
+    stance: crate::events::ApprovalPolicy,
 }
 
 impl Mapper {
-    pub fn new(session_id: String, seq: Arc<AtomicU64>, aggregate_usage: bool) -> Self {
+    pub fn new(
+        session_id: String,
+        seq: Arc<AtomicU64>,
+        aggregate_usage: bool,
+        stance: crate::events::ApprovalPolicy,
+    ) -> Self {
         Self {
             session_id,
             seq,
@@ -122,7 +129,19 @@ impl Mapper {
             last_span_ms: None,
             aggregate_usage,
             retry_open: false,
+            stance,
         }
+    }
+
+    /// Whether this session's stance needs the unenforced-mode notice:
+    /// Manual and Plan on OpenCode 2, whose builds ignore delivered config
+    /// (#420). Auto/Bypass already match the allow-all outcome there.
+    pub fn unenforced_notice(&self) -> bool {
+        self.aggregate_usage
+            && matches!(
+                self.stance,
+                crate::events::ApprovalPolicy::Manual | crate::events::ApprovalPolicy::Plan
+            )
     }
 
     /// The input a running call was drawn with. OpenCode's own asks from
@@ -828,7 +847,12 @@ mod tests {
     /// Replays a capture the way the read loop does: updates for the session
     /// the capture opened, then the answer to the last prompt sent.
     fn replay(fixture: &str) -> Vec<AgentEvent> {
-        replay_into(&mut Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false), fixture)
+        replay_into(&mut Mapper::new(
+            "s".into(),
+            Arc::new(AtomicU64::new(0)),
+            false,
+            crate::events::ApprovalPolicy::Auto,
+        ), fixture)
     }
 
     fn replay_into(mapper: &mut Mapper, fixture: &str) -> Vec<AgentEvent> {
@@ -1034,7 +1058,12 @@ mod tests {
                 _ => None,
             })
         };
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false);
+        let mut mapper = Mapper::new(
+            "s".into(),
+            Arc::new(AtomicU64::new(0)),
+            false,
+            crate::events::ApprovalPolicy::Auto,
+        );
         let first = replay_into(&mut mapper, include_str!("fixtures/child_permission_v2.jsonl"));
         assert!(matches!(first.last().unwrap().payload, P::TurnCompleted { status: TurnStatus::Success, .. }));
         assert_eq!(closed(&first), None, "the child is still running");
@@ -1086,7 +1115,12 @@ mod tests {
     /// session; the retry is the shape its `translate.ts` sends.
     #[test]
     fn opencode_2_compaction_and_retry_markers_draw() {
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false);
+        let mut mapper = Mapper::new(
+            "s".into(),
+            Arc::new(AtomicU64::new(0)),
+            false,
+            crate::events::ApprovalPolicy::Auto,
+        );
         let mut map = |update: Value| {
             let note = super::super::parser::parse_notification(
                 "session/update",
@@ -1247,7 +1281,12 @@ mod tests {
             };
             mapper.map(OpenCodeEvent::Update(note.update));
         }
-        let mut mapper = Mapper::new("s".into(), Arc::new(AtomicU64::new(0)), false);
+        let mut mapper = Mapper::new(
+            "s".into(),
+            Arc::new(AtomicU64::new(0)),
+            false,
+            crate::events::ApprovalPolicy::Auto,
+        );
         feed(&mut mapper, json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "read",
                                  "kind": "read", "status": "pending", "locations": [], "rawInput": {}}));
         feed(&mut mapper, json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1",

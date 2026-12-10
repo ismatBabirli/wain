@@ -105,7 +105,7 @@ impl OpenCodeSession {
         };
         let (ready, rx) = tokio::sync::oneshot::channel();
         let _ = ready.send(self);
-        read_stdout(stdout, handles, rx, status, queued, seq).await
+        read_stdout(stdout, handles, rx, status, queued, seq, item.permission_mode).await
     }
 }
 
@@ -182,8 +182,14 @@ pub async fn init(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // An inherited OPENCODE_CONFIG is the reader's own file — providers,
+    // MCP servers and denials in it are theirs, so ours never replaces it;
+    // the stance simply rides along unenforced there (noticed below).
+    let inherited_config = std::env::var_os("OPENCODE_CONFIG").is_some();
     if let Some(path) = &v2_path {
-        command.env("OPENCODE_CONFIG", path);
+        if !inherited_config {
+            command.env("OPENCODE_CONFIG", path);
+        }
     }
     let mut child = crate::session_processes::spawn_agent(session_id, &mut command)
         .await
@@ -210,7 +216,9 @@ pub async fn init(
     tokio::spawn({
         let (status, queued, seq) = (status.clone(), queued.clone(), seq.clone());
         async move {
-            if let Err(error) = read_stdout(stdout, reader, ready_rx, status, queued, seq).await {
+            if let Err(error) =
+                read_stdout(stdout, reader, ready_rx, status, queued, seq, permission_mode).await
+            {
                 eprintln!("Failed to read opencode stdout: {error}");
             }
         }
@@ -330,26 +338,25 @@ async fn write_rules(session_id: &str, session_cwd: &str) -> Result<String> {
 /// `.env` reads and `doom_loop` (a third identical call in a row) — so
 /// [`refusing`] can turn it for subagents and Bypass can answer it.
 ///
-/// Auto takes Bypass's rules whole: OpenCode has no middle setting between
-/// asking per action and allowing it, and Auto's promise is that routine
-/// work proceeds without prompts (#420). `dontAsk` is never offered and
-/// runs as Auto.
+/// Auto allows routine work — edits, shell, fetches — and asks only where
+/// OpenCode itself asks by default: outside the project, `.env` reads, and
+/// `doom_loop`. Those protected actions keep their cards under every stance
+/// but Bypass (#420). `dontAsk` is never offered and runs as Auto.
 fn permission_rules(mode: ApprovalPolicy) -> Value {
-    let (edit, rest) = match mode {
-        ApprovalPolicy::Plan | ApprovalPolicy::Manual => ("ask", "ask"),
-        ApprovalPolicy::Auto | ApprovalPolicy::DontAsk | ApprovalPolicy::BypassPermissions => {
-            ("allow", "allow")
-        }
+    let (edit, routine, protected) = match mode {
+        ApprovalPolicy::Plan | ApprovalPolicy::Manual => ("ask", "ask", "ask"),
+        ApprovalPolicy::Auto | ApprovalPolicy::DontAsk => ("allow", "allow", "ask"),
+        ApprovalPolicy::BypassPermissions => ("allow", "allow", "allow"),
     };
     json!({
         "edit": edit,
-        "bash": rest,
-        "webfetch": rest,
-        "external_directory": rest,
-        "doom_loop": rest,
+        "bash": routine,
+        "webfetch": routine,
+        "external_directory": protected,
+        "doom_loop": protected,
         // OpenCode's own patterns, in its order: the last match wins, so the
         // example file comes after the `*.env.*` it also matches.
-        "read": {"*.env": rest, "*.env.*": rest, "*.env.example": "allow"},
+        "read": {"*.env": protected, "*.env.*": protected, "*.env.example": "allow"},
     })
 }
 
@@ -752,10 +759,12 @@ async fn read_stdout(
     status: Arc<Mutex<StatusTracker>>,
     queued: QueuedMessages,
     seq: Arc<AtomicU64>,
+    stance: ApprovalPolicy,
 ) -> Result<()> {
     let mut lines = BufReader::new(stdout).lines();
     let aggregate_usage = crate::binpath::opencode_v2().await;
-    let mut mapper = mapper::Mapper::new(handles.session_id.clone(), seq.clone(), aggregate_usage);
+    let mut mapper =
+        mapper::Mapper::new(handles.session_id.clone(), seq.clone(), aggregate_usage, stance);
     let mut ready = Some(ready);
     let mut transport: Option<Transport> = None;
     // Set once OpenCode's own title has been read back, so later turns ask
@@ -824,6 +833,30 @@ async fn read_stdout(
                     Ok(session) => {
                         transport = Some(Transport::OpenCode(session));
                         ready = None;
+                        // OpenCode 2 builds that ignore delivered config
+                        // leave Manual/Plan unenforced: say so in the
+                        // transcript instead of letting the pick lie.
+                        if aggregate_usage && mapper.unenforced_notice() {
+                            let ingest = crate::session::Ingest {
+                                session_id: &handles.session_id,
+                                harness: OpenCode,
+                                session_cwd: &handles.session_cwd,
+                                status: &status,
+                                queued: &queued,
+                                flush_seq: &seq,
+                                flush_transport: transport.as_ref().unwrap(),
+                            };
+                            let notice = mapper.synthesize(AgentEventPayload::Notice {
+                                text: "OpenCode 2 in this build ignores Wain's \
+                                        permission config, so Ask every time is not \
+                                        enforced here — actions run without approval \
+                                        cards."
+                                    .into(),
+                                model: None,
+                                routine: None,
+                            });
+                            crate::session::ingest(&ingest, notice, &handles.app).await;
+                        }
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => ready = None,
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
@@ -1228,6 +1261,7 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
+            ApprovalPolicy::Auto,
         ));
 
         peer.write_all(concat!(
@@ -1311,8 +1345,10 @@ mod tests {
         assert_eq!(permission_rules(ApprovalPolicy::Plan)["bash"], "ask");
         assert_eq!(permission_rules(ApprovalPolicy::Manual)["edit"], "ask");
         assert_eq!(permission_rules(ApprovalPolicy::Auto)["edit"], "allow");
-        // Auto takes Bypass's rules whole (#420): no routine prompts.
+        // Auto allows routine work, protected actions still ask (#420).
         assert_eq!(permission_rules(ApprovalPolicy::Auto)["bash"], "allow");
+        assert_eq!(permission_rules(ApprovalPolicy::Auto)["external_directory"], "ask");
+        assert_eq!(permission_rules(ApprovalPolicy::Auto)["read"]["*.env"], "ask");
         assert_eq!(permission_rules(ApprovalPolicy::BypassPermissions)["bash"], "allow");
     }
 
@@ -1349,14 +1385,14 @@ mod tests {
     fn subagents_are_refused_what_they_cannot_ask_for() {
         // OpenCode's own default asks are refused too: a child reading `.env`
         // or tripping `doom_loop` hung the turn with no card.
-        // Auto takes Bypass's rules whole (#420): nothing asks, so nothing
-        // is refused for subagents either.
+        // Auto allows routine work; protected actions still ask, so
+        // subagents are refused those instead (#420).
         let global = global_rules(ApprovalPolicy::Auto, Some(&[]));
         assert_eq!(
             global,
             json!({
-                "bash": "allow", "webfetch": "allow", "external_directory": "allow", "doom_loop": "allow",
-                "read": {"*.env": "allow", "*.env.*": "allow", "*.env.example": "allow"},
+                "bash": "allow", "webfetch": "allow", "external_directory": "deny", "doom_loop": "deny",
+                "read": {"*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"},
             })
         );
         // Last match wins inside a pattern map too, so the order is OpenCode's.
@@ -1366,7 +1402,7 @@ mod tests {
         let config = stance_config("/r.md", ApprovalPolicy::Auto, Some(&[]));
         assert_eq!(config["instructions"], json!(["/r.md"]));
         assert_eq!(config["agent"]["build"]["permission"], permission_rules(ApprovalPolicy::Auto));
-        assert_eq!(config["agent"]["build"]["permission"]["read"]["*.env"], "allow");
+        assert_eq!(config["agent"]["build"]["permission"]["read"]["*.env"], "ask");
 
         // Manual still asks, `.env` reads included.
         let manual = global_rules(ApprovalPolicy::Manual, Some(&[]));
@@ -1397,7 +1433,15 @@ mod tests {
         assert_eq!(reads, ["*.env", "*.env.*", "*.env.example"]);
 
         let auto = v2_permissions(&permission_rules(ApprovalPolicy::Auto));
-        assert!(auto.as_array().unwrap().iter().all(|r| r["effect"] == "allow"));
+        let shell = auto.as_array().unwrap().iter().find(|r| r["action"] == "shell").unwrap();
+        assert_eq!(shell["effect"], "allow");
+        let env = auto
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["action"] == "read" && r["resource"] == "*.env")
+            .unwrap();
+        assert_eq!(env["effect"], "ask");
     }
 
     /// `edit` is never global while OpenCode can name its agents: it puts the
