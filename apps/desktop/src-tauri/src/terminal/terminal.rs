@@ -376,6 +376,9 @@ struct Submitted {
     delivered: Option<Instant>,
     conn: u64,
     generation: u64,
+    /// The line as submitted (capped), matched against the command the shell
+    /// acknowledges: a blank Enter's entry must never retire a real line's.
+    text: String,
 }
 
 struct Inner {
@@ -406,6 +409,10 @@ struct Inner {
     /// when lines are queued into a busy shell.
     submitted: std::collections::VecDeque<Submitted>,
     submitted_seq: u64,
+    /// When the last command finished: a delivered line's freshness window
+    /// runs from when the shell became able to consume it, not from when it
+    /// was written behind a running command.
+    became_idle_at: Option<Instant>,
     next_generation: u64,
     /// When this process made the terminal: a shell still starting echoes
     /// what is typed into it above its first prompt.
@@ -562,10 +569,16 @@ impl Inner {
     /// Stamps one submitted line, returning its sequence. Bounded: the
     /// oldest entries fall off rather than the queue growing without a shell
     /// ever acknowledging them.
-    fn stamp_submitted(&mut self, delivered: bool, conn: u64, generation: u64) -> u64 {
+    fn stamp_submitted(&mut self, delivered: bool, conn: u64, generation: u64, text: &str) -> u64 {
         self.submitted_seq += 1;
         let seq = self.submitted_seq;
-        self.submitted.push_back(Submitted { seq, delivered: delivered.then(Instant::now), conn, generation });
+        self.submitted.push_back(Submitted {
+            seq,
+            delivered: delivered.then(Instant::now),
+            conn,
+            generation,
+            text: text.chars().take(128).collect(),
+        });
         while self.submitted.len() > 128 {
             self.submitted.pop_front();
         }
@@ -588,12 +601,6 @@ impl Inner {
         if self.command.is_some() {
             return;
         }
-        // The shell acknowledges lines in order: this start is the oldest
-        // delivered submission's, and only that one retires. A merely queued
-        // entry ahead of it cannot be the one this foreground process is.
-        if self.submitted.front().is_some_and(|entry| entry.delivered.is_some()) {
-            self.submitted.pop_front();
-        }
         let pending = self.pending.take();
         let by = if pending.is_some() { Who::Agent } else { Who::User };
         // The agent's own words first: without integration `text` is only a
@@ -603,6 +610,27 @@ impl Inner {
             .map(|p| p.text.clone())
             .or_else(|| text.filter(|t| !t.is_empty()))
             .unwrap_or_else(|| "command".to_string());
+        // This start acknowledges one submitted line: the oldest delivered
+        // entry whose text it is. A blank Enter ahead of it submitted no
+        // command and retires nothing here — it expires on its own in
+        // busy_terminals — so it can never consume a real line's identity.
+        // No match (a process name, not the line, on an unintegrated shell)
+        // falls back to the oldest delivered entry, in submission order.
+        let matched = self.submitted.iter().position(|entry| {
+            entry.delivered.is_some()
+                && (entry.text == text || (entry.text.len() >= 128 && text.starts_with(&entry.text)))
+        });
+        match matched {
+            Some(pos) => {
+                self.submitted.remove(pos);
+            }
+            None => {
+                if self.submitted.front().is_some_and(|entry| entry.delivered.is_some()) {
+                    self.submitted.pop_front();
+                }
+            }
+        }
+        self.became_idle_at = None;
         if by == Who::Agent {
             self.agent = Some(AgentActivity { state: AgentState::Running, command: Some(text.clone()) });
         }
@@ -628,6 +656,7 @@ impl Inner {
     /// Closes the running command, leaving what the caller must do outside the lock.
     fn finish_command(&mut self, id: &str, code: Option<i32>, fx: &mut Effects) {
         let Some(command) = self.command.take() else { return };
+        self.became_idle_at = Some(Instant::now());
         // A submission made while this command ran is the *next* line's: only
         // its own acknowledgement (start_command) retires it, never this
         // command's exit.
@@ -1146,6 +1175,7 @@ impl Term {
                 user_typed: false,
                 submitted: Default::default(),
                 submitted_seq: 0,
+                became_idle_at: None,
                 next_generation: 0,
                 opened: Instant::now(),
                 agent_read: end,
@@ -1353,37 +1383,47 @@ async fn remove(term: &Arc<Term>) {
 pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) {
     // A submitted line the poll has not acknowledged yet counts while it is
     // fresh: the poll runs twice a second, and an instant command can be
-    // over before it ever shows a foreground — five seconds of doubt is
-    // cheaper than killing work the blocker list never showed.
+    // over before it ever shows a foreground — five seconds of doubt from
+    // when the shell could first consume the line is cheaper than killing
+    // work the blocker list never showed.
     const SUBMITTED_FRESH: Duration = Duration::from_secs(5);
     let shells: Vec<(String, Option<String>, Option<String>, Vec<u64>, Option<u32>)> = of_session(session_id)
         .iter()
         .map(|term| {
-            let inner = lock(&term.inner);
+            let mut inner = lock(&term.inner);
+            // Visible while it can still become work: queued entries never
+            // expire — however long the lock wait ahead of them — except
+            // once their subscription is gone, when they can never be
+            // written; delivered ones expire only once the shell has been
+            // able to consume them for a full window — measured from when
+            // it last became idle, not from delivery behind a running
+            // command, whose hooks can lag its exit. Expired entries are
+            // pruned here, so a stale blank line at the front can never
+            // consume a later command's acknowledgement.
+            let busy_command = inner.command.is_some();
+            let idle_fresh = inner.became_idle_at.is_some_and(|at| at.elapsed() < SUBMITTED_FRESH);
+            let flags: Vec<bool> = inner
+                .submitted
+                .iter()
+                .map(|entry| match entry.delivered {
+                    None => inner
+                        .subs
+                        .get(&entry.conn)
+                        .is_some_and(|sub| sub.generation == entry.generation),
+                    Some(at) => busy_command || idle_fresh || at.elapsed() < SUBMITTED_FRESH,
+                })
+                .collect();
+            let mut idx = 0;
+            inner.submitted.retain(|_| {
+                let keep = flags[idx];
+                idx += 1;
+                keep
+            });
             (
                 term.id.clone(),
                 inner.command.as_ref().map(|command| command.id.clone()),
                 inner.pending.as_ref().map(|pending| pending.id.clone()),
-                inner
-                    .submitted
-                    .iter()
-                    // Visible while it can still become work: queued entries
-                    // never expire — however long the lock wait ahead of
-                    // them — except once their subscription is gone, when
-                    // they can never be written; delivered ones expire only
-                    // while the shell sits idle enough to have acknowledged
-                    // them by then. Behind a running command the shell
-                    // cannot consume the line at all, so it stays visible
-                    // however long that command runs.
-                    .filter(|entry| match entry.delivered {
-                        None => inner
-                            .subs
-                            .get(&entry.conn)
-                            .is_some_and(|sub| sub.generation == entry.generation),
-                        Some(at) => inner.command.is_some() || at.elapsed() < SUBMITTED_FRESH,
-                    })
-                    .map(|entry| entry.seq)
-                    .collect(),
+                inner.submitted.iter().map(|entry| entry.seq).collect(),
                 inner.running.as_ref().and_then(|running| running.pid),
             )
         })
@@ -1687,6 +1727,7 @@ fn queue_input(
         let mut paste = inner.subs.get(&conn).is_some_and(|sub| sub.paste);
         let mut seqs = Vec::new();
         let mut i = 0;
+        let mut line_start = 0usize;
         while i < data.len() {
             if data[i] == 0x1b && data.get(i + 1) == Some(&b'[') {
                 if data.get(i + 2..i + 5) == Some(b"200") && data.get(i + 5) == Some(&b'~') {
@@ -1703,15 +1744,19 @@ fn queue_input(
             match data[i] {
                 b'\n' => {
                     if !paste {
-                        seqs.push(inner.stamp_submitted(false, conn, generation));
+                        let text = String::from_utf8_lossy(&data[line_start..i]);
+                        seqs.push(inner.stamp_submitted(false, conn, generation, &text));
                     }
                     i += 1;
+                    line_start = i;
                 }
                 b'\r' => {
                     if !paste {
-                        seqs.push(inner.stamp_submitted(false, conn, generation));
+                        let text = String::from_utf8_lossy(&data[line_start..i]);
+                        seqs.push(inner.stamp_submitted(false, conn, generation, &text));
                     }
                     i += if data.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                    line_start = i;
                 }
                 _ => i += 1,
             }
@@ -1812,18 +1857,20 @@ pub fn call(
                 let sent = inner.frames(&term.id, start, 0, &mut items).unwrap_or(Sent { at: start, mark: 0 });
                 let (cols, rows) = (a.cols.unwrap_or(inner.meta.cols), a.rows.unwrap_or(inner.meta.rows));
                 // An active subscription reattaching (a scrollback refresh)
-                // keeps its generation, so keys queued under it survive;
-                // only a fresh attachment mints one.
-                let generation = match inner.subs.get(&conn) {
-                    Some(sub) => sub.generation,
+                // keeps its generation — and its bracketed-paste state, so a
+                // refresh landing inside a paste does not turn the paste's
+                // remaining newlines into submissions. Only a fresh
+                // attachment mints a generation.
+                let (generation, paste) = match inner.subs.get(&conn) {
+                    Some(sub) => (sub.generation, sub.paste),
                     None => {
                         inner.next_generation += 1;
-                        inner.next_generation
+                        (inner.next_generation, false)
                     }
                 };
                 inner.subs.insert(
                     conn,
-                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste: false },
+                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste },
                 );
                 let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
                 let info = inner.info(&term.id);
@@ -2271,7 +2318,7 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
             {
                 // Delivered on stamp: type_in holds the lifecycle lock to the
                 // write below, so no queued-wait precedes it.
-                lock(&term.inner).stamp_submitted(true, 0, 0);
+                lock(&term.inner).stamp_submitted(true, 0, 0, line);
             }
             term.write(b"\r")?;
         }
