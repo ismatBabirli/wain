@@ -347,6 +347,10 @@ struct Sub {
     name: Option<String>,
     cols: u16,
     rows: u16,
+    /// This attachment's generation: a detach and reattach on the same
+    /// socket reuses the connection id, so queued keys captured against the
+    /// old attachment must not pass as the new one's.
+    generation: u64,
 }
 
 struct Running {
@@ -375,11 +379,15 @@ struct Inner {
     agent: Option<AgentActivity>,
     user_key_at: Option<Instant>,
     user_typed: bool,
-    /// A line handed to the shell whose command the poll has not acknowledged
-    /// yet (no foreground process seen): started work sleep's blocker list
-    /// must still count (#396). Cleared when the command starts or finishes.
-    submitted: Option<(Instant, u64)>,
+    /// Lines handed to the shell whose commands the poll has not
+    /// acknowledged yet (no foreground process seen), oldest first: started
+    /// work sleep's blocker list must still count (#396), each line
+    /// individually — the shell acknowledges them in order, so a start
+    /// retires only the oldest. Several can be outstanding when lines are
+    /// queued into a busy shell.
+    submitted: std::collections::VecDeque<(Instant, u64)>,
     submitted_seq: u64,
+    next_generation: u64,
     /// When this process made the terminal: a shell still starting echoes
     /// what is typed into it above its first prompt.
     opened: Instant,
@@ -540,7 +548,9 @@ impl Inner {
         if self.command.is_some() {
             return;
         }
-        self.submitted = None;
+        // The shell acknowledges lines in order: this start is the oldest
+        // outstanding submission's, and only that one retires.
+        self.submitted.pop_front();
         let pending = self.pending.take();
         let by = if pending.is_some() { Who::Agent } else { Who::User };
         // The agent's own words first: without integration `text` is only a
@@ -1091,8 +1101,9 @@ impl Term {
                 agent: None,
                 user_key_at: None,
                 user_typed: false,
-                submitted: None,
+                submitted: Default::default(),
                 submitted_seq: 0,
+                next_generation: 0,
                 opened: Instant::now(),
                 agent_read: end,
                 agent_seen: None,
@@ -1302,7 +1313,7 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
     // over before it ever shows a foreground — five seconds of doubt is
     // cheaper than killing work the blocker list never showed.
     const SUBMITTED_FRESH: Duration = Duration::from_secs(5);
-    let shells: Vec<(String, Option<String>, Option<String>, Option<u64>, Option<u32>)> = of_session(session_id)
+    let shells: Vec<(String, Option<String>, Option<String>, Vec<u64>, Option<u32>)> = of_session(session_id)
         .iter()
         .map(|term| {
             let inner = lock(&term.inner);
@@ -1312,8 +1323,10 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
                 inner.pending.as_ref().map(|pending| pending.id.clone()),
                 inner
                     .submitted
+                    .iter()
                     .filter(|(at, _)| at.elapsed() < SUBMITTED_FRESH)
-                    .map(|(_, seq)| seq),
+                    .map(|(_, seq)| *seq)
+                    .collect(),
                 inner.running.as_ref().and_then(|running| running.pid),
             )
         })
@@ -1334,7 +1347,7 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
                         .collect()
                 })
                 .unwrap_or_default();
-            if command.is_some() || pending.is_some() || submitted.is_some() || !under.is_empty() {
+            if command.is_some() || pending.is_some() || !submitted.is_empty() || !under.is_empty() {
                 busy += 1;
                 if let Some(id) = command {
                     commands.push(id.clone());
@@ -1342,9 +1355,10 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
                 if let Some(id) = pending {
                     commands.push(format!("pending:{id}"));
                 }
-                if let Some(seq) = submitted {
-                    // Terminal-scoped: two terminals' first submissions must
-                    // not share an identity across a confirmation.
+                // Terminal-scoped, per outstanding line: two terminals' first
+                // submissions, or a second line queued behind a busy shell,
+                // must not share an identity across a confirmation.
+                for seq in submitted {
                     commands.push(format!("submitted:{term_id}:{seq}"));
                 }
                 pids.append(&mut under);
@@ -1552,6 +1566,9 @@ fn term_arg(id: &str) -> Result<Arc<Term>, String> {
 struct InputFrame {
     term: Arc<Term>,
     conn: u64,
+    /// The subscription generation this frame was queued under, rechecked
+    /// after the lifecycle wait in input().
+    generation: u64,
     data: Vec<u8>,
     replies: tokio::sync::mpsc::UnboundedSender<String>,
     reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send>,
@@ -1582,7 +1599,7 @@ fn queue_input(
                 let (sender, mut frames) = tokio::sync::mpsc::unbounded_channel::<InputFrame>();
                 tokio::spawn(async move {
                     while let Some(frame) = frames.recv().await {
-                        let answer = input(&frame.term, frame.conn, &frame.data).await.map(|()| Value::Null);
+                        let answer = input(&frame.term, frame.conn, frame.generation, &frame.data).await.map(|()| Value::Null);
                         let _ = frame.replies.send((frame.reply)(answer));
                     }
                 });
@@ -1591,7 +1608,24 @@ fn queue_input(
             }
         }
     };
-    let _ = sender.send(InputFrame { term, conn, data, replies: replies.clone(), reply: Box::new(reply) });
+    // Captured and stamped at enqueue, before any lock wait: the generation
+    // this frame belongs to, and — for a line-ending frame — the submission
+    // itself, so a sleep scanning blockers sees work still queued in this
+    // worker, not only work already written.
+    let generation = {
+        let mut inner = lock(&term.inner);
+        let generation = inner.subs.get(&conn).map_or(0, |sub| sub.generation);
+        if data.contains(&b'\r') || data.contains(&b'\n') {
+            inner.submitted_seq += 1;
+            let seq = inner.submitted_seq;
+            inner.submitted.push_back((Instant::now(), seq));
+            while inner.submitted.len() > 128 {
+                inner.submitted.pop_front();
+            }
+        }
+        generation
+    };
+    let _ = sender.send(InputFrame { term, conn, generation, data, replies: replies.clone(), reply: Box::new(reply) });
 }
 
 /// Answers one terminal command for connection `conn`. `reply` builds the
@@ -1681,9 +1715,11 @@ pub fn call(
                 let start = inner.start;
                 let sent = inner.frames(&term.id, start, 0, &mut items).unwrap_or(Sent { at: start, mark: 0 });
                 let (cols, rows) = (a.cols.unwrap_or(inner.meta.cols), a.rows.unwrap_or(inner.meta.rows));
+                inner.next_generation += 1;
+                let generation = inner.next_generation;
                 inner.subs.insert(
                     conn,
-                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows },
+                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation },
                 );
                 let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
                 let info = inner.info(&term.id);
@@ -1860,7 +1896,7 @@ pub fn call(
 /// that lock from its blocker check to its cleanup, so keys typed meanwhile
 /// land only after the sleep — on terminals it has already ended, which
 /// refuse them — never in work the blocker list never saw.
-async fn input(term: &Arc<Term>, conn: u64, bytes: &[u8]) -> Result<(), String> {
+async fn input(term: &Arc<Term>, conn: u64, generation: u64, bytes: &[u8]) -> Result<(), String> {
     let _lifecycle = crate::session_processes::lock(&term.session_id).await;
     let (moved, stop_by) = {
         let mut inner = lock(&term.inner);
@@ -1868,10 +1904,11 @@ async fn input(term: &Arc<Term>, conn: u64, bytes: &[u8]) -> Result<(), String> 
             return Err("This terminal has ended.".into());
         }
         // Checked after the lifecycle wait above, not when the frame was
-        // queued: a connection that dropped meanwhile has its queued frames
-        // drained here, unprocessed, instead of landing on a line a
+        // queued: a connection that dropped meanwhile — or detached and
+        // reattached on the same socket, generation turned — has its queued
+        // frames drained here, unprocessed, instead of landing on a line a
         // reconnect has since changed.
-        if !inner.subs.contains_key(&conn) {
+        if !inner.subs.get(&conn).is_some_and(|sub| sub.generation == generation) {
             return Err("This connection is gone.".into());
         }
         let moved = inner.drive(conn);
@@ -1882,10 +1919,8 @@ async fn input(term: &Arc<Term>, conn: u64, bytes: &[u8]) -> Result<(), String> 
                 _ => inner.user_typed = true,
             }
         }
-        if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
-            inner.submitted_seq += 1;
-            inner.submitted = Some((Instant::now(), inner.submitted_seq));
-        }
+        // Stamped at enqueue (queue_input), not here: a frame still queued
+        // behind this one is already visible to sleep's blocker snapshot.
         let stop_by = (bytes.contains(&0x03)
             && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent)
             && inner.stop.is_none())
@@ -2125,7 +2160,8 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
             {
                 let mut inner = lock(&term.inner);
                 inner.submitted_seq += 1;
-                inner.submitted = Some((Instant::now(), inner.submitted_seq));
+                let seq = inner.submitted_seq;
+                inner.submitted.push_back((Instant::now(), seq));
             }
             term.write(b"\r")?;
         }
