@@ -2004,6 +2004,20 @@ impl SessionManager {
                 app,
             )
             .await?;
+            // As on the respawn path: a harness-may-run-a-different-stance
+            // fallback (OpenCode 2 Manual→Auto, #420) must reach the index
+            // the snapshot is built from, or the row keeps naming Manual.
+            if session.permission_mode != permission_mode {
+                record_picks(
+                    session_id,
+                    session.model.clone(),
+                    effort,
+                    session.permission_mode,
+                    fast,
+                    app,
+                )
+                .await?;
+            }
             // After the title and the index's first-prompt reading, which
             // describe the reader's words, not how the tree pushes.
             let sent = match &push_line {

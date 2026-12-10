@@ -171,20 +171,24 @@ pub async fn init(
     } else {
         user_denies(session_cwd).await
     };
-    preserve_denies(&mut global, &mut config, &denies);
     // OpenCode 2 no longer reads `OPENCODE_PERMISSION`; the config's own
     // `permission` is the global list, appended after each agent's. Its
     // content delivery is ignored upstream (#52284), so the stance also
     // rides a Wain-owned file it discovers by path — best-effort until a
-    // build honors the path.
-    let v2_delivery = if v2 {
-        let mut global = children_ask(permission_mode, agents.as_deref(), &mut config);
-        // Build already preserved above; only the fresh global needs it.
-        preserve_scope(&mut global, &denies.global);
+    // build honors the path. Children flip to asks before preservation, so
+    // a preserved pattern map never strands them back on deny.
+    if v2 {
+        global = children_ask(permission_mode, agents.as_deref(), &mut config);
         config["permission"] = global.clone();
         // 2 ships `todowrite` off; it is what fills Wain's task list, as 1's
         // did by default.
         config["experimental"] = json!({"todo": true});
+    }
+    preserve_denies(&mut global, &mut config, &denies);
+    if v2 {
+        config["permission"] = global.clone();
+    }
+    let v2_delivery = if v2 {
         let doc = v2_config(&config, &global);
         let path = write_v2_config(session_id, &doc).await?;
         Some((path, serde_json::to_string(&doc)?))
@@ -543,8 +547,20 @@ fn collect_denies(doc: &Value, out: &mut UserDenies) {
     // not become Build's, and Build's must not leak into the shared rules.
     if let Some(agents) = doc["agent"].as_object() {
         for (name, agent) in agents {
-            if let Some(perm) = agent["permission"].as_object() {
-                from_permission_obj(out.agents.entry(name.clone()).or_default(), perm);
+            match &agent["permission"] {
+                Value::Object(perm) => {
+                    from_permission_obj(out.agents.entry(name.clone()).or_default(), perm);
+                }
+                // Per-agent shorthand: one effect for every action of theirs.
+                Value::String(effect) => {
+                    upsert(
+                        out.agents.entry(name.clone()).or_default(),
+                        "*".into(),
+                        "*".into(),
+                        effect.clone(),
+                    );
+                }
+                _ => {}
             }
         }
     }
@@ -557,26 +573,33 @@ fn collect_denies(doc: &Value, out: &mut UserDenies) {
     }
 }
 
-/// Where the reader's global OpenCode config lives: `OPENCODE_CONFIG_DIR`
-/// wins, then `$XDG_CONFIG_HOME/opencode`, then `~/.config/opencode`.
-fn opencode_config_dir() -> Option<std::path::PathBuf> {
+/// Where the reader's global OpenCode config lives, in load order: the
+/// default dir (`$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`)
+/// first, then an `OPENCODE_CONFIG_DIR` directory on top of it.
+fn opencode_config_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    let default_dir = match std::env::var("XDG_CONFIG_HOME") {
+        Ok(xdg) if !xdg.is_empty() => Some(std::path::PathBuf::from(xdg).join("opencode")),
+        _ => std::env::home_dir().map(|h| h.join(".config/opencode")),
+    };
+    if let Some(dir) = default_dir {
+        dirs.push(dir);
+    }
     if let Ok(dir) = std::env::var("OPENCODE_CONFIG_DIR") {
         if !dir.is_empty() {
-            return Some(std::path::PathBuf::from(dir));
+            let dir = std::path::PathBuf::from(dir);
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(std::path::PathBuf::from(xdg).join("opencode"));
-        }
-    }
-    std::env::home_dir().map(|h| h.join(".config/opencode"))
+    dirs
 }
 
 async fn user_denies(session_cwd: &str) -> UserDenies {
     let mut out = UserDenies::default();
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(dir) = opencode_config_dir() {
+    for dir in opencode_config_dirs() {
         // v1 loads config.json from the global directory too.
         paths.push(dir.join("config.json"));
         paths.push(dir.join("opencode.json"));
@@ -610,6 +633,21 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
             continue;
         };
         collect_denies(&doc, &mut out);
+    }
+    // An inherited OPENCODE_PERMISSION is the reader's own global rules and
+    // loads over every file above; Wain replaces the variable, so read its
+    // denials here or they vanish under the stance allow.
+    if let Ok(env_rules) = std::env::var("OPENCODE_PERMISSION") {
+        let env_rules = env_rules.trim();
+        if !env_rules.is_empty() {
+            if let Ok(doc) = serde_json::from_str::<Value>(env_rules) {
+                let wrapped = match &doc {
+                    Value::String(_) => json!({"permission": doc}),
+                    _ => doc,
+                };
+                collect_denies(&wrapped, &mut out);
+            }
+        }
     }
     out
 }
@@ -1952,6 +1990,20 @@ mod tests {
         let keys: Vec<&String> = rev_auto["bash"].as_object().unwrap().keys().collect();
         assert_eq!(keys.last().map(|k| k.as_str()), Some("*"));
         assert_eq!(rev_auto["bash"]["*"], "deny");
+
+        // Shorthand forms: top-level and per-agent permission strings count
+        // as wildcard denies for that scope.
+        let short: Value = serde_json::from_str(
+            r#"{"permission": "deny", "agent": {"build": {"permission": "deny"}}}"#,
+        )
+        .unwrap();
+        let mut short_denies = UserDenies::default();
+        collect_denies(&short, &mut short_denies);
+        let mut short_auto = permission_rules(ApprovalPolicy::Auto);
+        let mut short_config = stance_config("/r.md", ApprovalPolicy::Auto, Some(&[]));
+        preserve_denies(&mut short_auto, &mut short_config, &short_denies);
+        assert_eq!(short_auto["bash"]["*"], "deny");
+        assert_eq!(short_config["agent"]["build"]["permission"]["bash"]["*"], "deny");
     }
 
     #[test]
