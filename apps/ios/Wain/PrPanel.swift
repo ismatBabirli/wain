@@ -103,11 +103,12 @@ final class PrModel {
         acting = true
         actionError = nil
         var landed = true
+        let epoch = store.dismissalEpoch(key)
         do {
             let list: [DismissedPr] = try await store.call(server, cmd,
                                                           args.merging(["sessionId": .string(key.id)]) { $1 })
             dismissed = list
-            store.setDismissedPrs(key, list)
+            store.setDismissedPrs(key, list, since: epoch)
             // The row goes at once, even if the read below fails: the write
             // landed, and keeping it would leave it on screen under a notice
             // saying it was dismissed.

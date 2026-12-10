@@ -208,13 +208,14 @@ class PrModel(val key: SessionKey) : PrSource(key.server) {
     private fun write(store: Store, cmd: String, args: Map<String, Any?>, onLanded: () -> Unit = {}) {
         acting = true
         actionError = null
+        val epoch = store.dismissalEpoch(key)
         store.scope.launch {
             try {
                 val list = decodeList<DismissedPr>(
                     store.call(key.server, cmd, JsonObject(jsonOf("sessionId" to key.id) + jsonOf(*args.toList().toTypedArray()))),
                 )
                 dismissed = list
-                store.setDismissedPrs(key, list)
+                store.setDismissedPrs(key, list, epoch)
                 // The row goes at once, even if the read below fails: the write
                 // landed, and keeping it would leave it polling under a notice
                 // saying it was dismissed.

@@ -670,7 +670,14 @@ class Store(private val context: Context) {
     }
 
     /** A dismissal write's answer, kept on the row so a reopened sheet reads the same list before the next index read. */
-    fun setDismissedPrs(key: SessionKey, prs: List<DismissedPr>) {
+    /** The epoch a dismissal write to `key` starts from, to hand its reply. */
+    fun dismissalEpoch(key: SessionKey): Int = dismissalEpochs[key] ?: 0
+
+    fun setDismissedPrs(key: SessionKey, prs: List<DismissedPr>, since: Int) {
+        // A reply sampled before another client's write loses to the event
+        // that write already applied: applying it would put that dismissal
+        // back. Untouched, its own event still carries this write (#451).
+        if ((dismissalEpochs[key] ?: 0) != since) return
         // A reply arriving before its session_changed is the live write here:
         // bump the epoch now, or the event sees equal URLs and skips its bump.
         if (items[key]?.dismissedPrs != prs) {

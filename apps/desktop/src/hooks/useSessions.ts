@@ -340,8 +340,10 @@ export function useSessions() {
     // every index write: the loaded list holds one side at a time, so a
     // settled task's dismissal otherwise has nowhere to be read from (#451).
     const [dismissedById, setDismissedById] = useState<ReadonlyMap<string, readonly string[]>>(new Map());
+    // Written synchronously by `noteDismissed`, never assigned from render:
+    // a fetch resolving ahead of the render queued by an event must still
+    // see that event's entry, or it folds its older answer back in (#451).
     const dismissedByIdRef = useRef(dismissedById);
-    dismissedByIdRef.current = dismissedById;
     // Bumped on every server's `live_state`: a fallback fetch that missed
     // because its host was down must be asked again once a host connects,
     // even when the reconnect changed no map entry (#451).
@@ -1944,13 +1946,12 @@ const attachSession = async (sessionId: string, bot: Bot) => {
 /// Records one session's dismissed PRs in the cross-side map, skipping the
 /// write when nothing changed so index events do not churn every reader.
 const noteDismissed = (sessionId: string, urls: readonly string[]) => {
-  setDismissedById((prev) => {
-    const cur = prev.get(sessionId);
-    if (cur && cur.length === urls.length && cur.every((u, i) => u === urls[i])) return prev;
-    const next = new Map(prev);
-    next.set(sessionId, urls);
-    return next;
-  });
+  const cur = dismissedByIdRef.current.get(sessionId);
+  if (cur && cur.length === urls.length && cur.every((u, i) => u === urls[i])) return;
+  const next = new Map(dismissedByIdRef.current);
+  next.set(sessionId, urls);
+  dismissedByIdRef.current = next;
+  setDismissedById(next);
 };
 
 /// The row as last applied, for spots that restore a kept list read taken
@@ -2291,7 +2292,11 @@ const askDismissed = useCallback(
   [dismissedById, connectEpoch],
 );
 
-const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[]) => {
+const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[], writesAt?: number) => {
+  // The reply left the server before another client's write to this task,
+  // whose event already applied here: the event's list is newer-or-equal
+  // and stands, or this older whole list would put its dismissal back.
+  if (writesAt !== undefined && (indexWrites.get(sessionId) ?? 0) !== writesAt) return;
   const held = latestIndexRef.current.get(sessionId);
   if (held) latestIndexRef.current.set(sessionId, { ...held, dismissedPrs });
   noteDismissed(sessionId, dismissedPrs.map((d) => d.url));
@@ -2312,6 +2317,7 @@ const dismissPr = async (
   pr: Pick<PullRequest, "url" | "number" | "title">,
 ): Promise<boolean> => {
   const fail = failUnlessLeft();
+  const writesAt = indexWrites.get(sessionId) ?? 0;
   try {
     applyDismissedPrs(
       sessionId,
@@ -2321,6 +2327,7 @@ const dismissPr = async (
         number: pr.number,
         title: pr.title,
       }),
+      writesAt,
     );
     return true;
   } catch (e) {
@@ -2331,8 +2338,9 @@ const dismissPr = async (
 
 const restorePr = async (sessionId: string, url: string) => {
   const fail = failUnlessLeft();
+  const writesAt = indexWrites.get(sessionId) ?? 0;
   try {
-    applyDismissedPrs(sessionId, await invoke<DismissedPr[]>("restore_pr", { sessionId, url }));
+    applyDismissedPrs(sessionId, await invoke<DismissedPr[]>("restore_pr", { sessionId, url }), writesAt);
   } catch (e) {
     fail(e);
   }
@@ -3583,11 +3591,14 @@ useEffect(() => {
     // settled task off the active list), so they go now; the list read and
     // transcript re-reads put back what still holds, and a card whose task
     // they miss asks its server afresh (#451).
-    setDismissedById((prev) => {
-      const next = new Map(prev);
-      for (const id of prev.keys()) if (ours(id)) next.delete(id);
-      return next.size === prev.size ? prev : next;
-    });
+    {
+      const next = new Map(dismissedByIdRef.current);
+      for (const id of next.keys()) if (ours(id)) next.delete(id);
+      if (next.size !== dismissedByIdRef.current.size) {
+        dismissedByIdRef.current = next;
+        setDismissedById(next);
+      }
+    }
     setConnectEpoch((n) => n + 1);
     readServer(server);
     if (server !== LOCAL) flushHeld(server);

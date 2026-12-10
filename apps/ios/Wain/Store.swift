@@ -1264,7 +1264,14 @@ final class Store {
 
     /// A dismissal write's answer, kept on the row: a reopened sheet reads the
     /// same list without a re-list, and the next index read agrees with it.
-    func setDismissedPrs(_ key: SessionKey, _ prs: [DismissedPr]) {
+    /// The epoch a dismissal write to `key` starts from, to hand its reply.
+    func dismissalEpoch(_ key: SessionKey) -> Int { dismissalEpochs[key] ?? 0 }
+
+    func setDismissedPrs(_ key: SessionKey, _ prs: [DismissedPr], since epoch: Int) {
+        // A reply sampled before another client's write loses to the event
+        // that write already applied: applying it would put that dismissal
+        // back. Untouched, its own event still carries this write (#451).
+        guard dismissalEpochs[key] == epoch else { return }
         // A reply arriving before its session_changed is the live write here:
         // bump the epoch now, or the event sees equal URLs and skips its bump.
         if items[key]?.dismissedPrs != prs {
