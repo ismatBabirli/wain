@@ -446,6 +446,10 @@ struct Inner {
     /// between the two): a delivered line's freshness window runs from
     /// here, not from when it was written behind a running command.
     ready_at: Option<Instant>,
+    /// A PromptStart arrived with no PromptEnd since: this integration does
+    /// not supply PromptEnd (fish), so PromptStart is its readiness mark.
+    no_prompt_end: bool,
+    prompt_cycle_open: bool,
     /// Bytes in this terminal's input worker queue, for admission bounds:
     /// stamped submissions are only as bounded as the frames carrying them.
     queued_bytes: usize,
@@ -705,15 +709,24 @@ impl Inner {
         let ack_text = if self.integrated {
             supplied.clone().or_else(|| pending_peek.as_ref().map(|p| p.1.clone()))
         } else {
-            pending_peek.as_ref().map(|p| p.1.clone())
+            None
         };
-        let matched = ack_text.as_ref().and_then(|ack| {
-            self.submitted.iter().position(|entry| {
-                entry.delivered.is_some()
-                    && !entry.unknown
-                    && (entry.text == *ack || (entry.text.len() >= 128 && ack.starts_with(&entry.text)))
+        // Unintegrated starts carry a process name, never the line: text
+        // matching there would retire a later same-named submission for the
+        // earlier different one. FIFO is the only signal — the oldest
+        // delivered submission is the one that started, and its stamp (or
+        // absence of an agent id) decides attribution below.
+        let matched = if self.integrated {
+            ack_text.as_ref().and_then(|ack| {
+                self.submitted.iter().position(|entry| {
+                    entry.delivered.is_some()
+                        && !entry.unknown
+                        && (entry.text == *ack || (entry.text.len() >= 128 && ack.starts_with(&entry.text)))
+                })
             })
-        });
+        } else {
+            self.submitted.iter().position(|entry| entry.delivered.is_some())
+        };
         let matched_agent = matched.and_then(|pos| self.submitted[pos].agent_id.clone());
         // Pending attaches to its own start only, correlated through the
         // matched submission's stamp: the agent's submission carries the
@@ -876,10 +889,19 @@ impl Inner {
             match mark {
                 ShellMark::PromptStart => {
                     self.at_prompt = false;
-                    // Prompt drawing began: for integrations that never emit
-                    // PromptEnd (fish), this is the ready moment there is;
-                    // zsh's PromptEnd overwrites it when precmd finishes.
-                    self.ready_at = Some(Instant::now());
+                    // PromptStart marks readiness only for integrations that
+                    // never emit PromptEnd (fish): a second start with no end
+                    // since is the tell. On bash/zsh this mark precedes the
+                    // precmd hooks PromptEnd waits for, so starting the grace
+                    // clock here would expire a line buffered through a slow
+                    // hook — there, ready_at stays at PromptEnd.
+                    if self.prompt_cycle_open {
+                        self.no_prompt_end = true;
+                    }
+                    self.prompt_cycle_open = true;
+                    if self.no_prompt_end {
+                        self.ready_at = Some(Instant::now());
+                    }
                 }
                 ShellMark::PromptEnd => {
                     let screen = self.screen.screen();
@@ -887,6 +909,7 @@ impl Inner {
                     let text = screen.rows(0, col).nth(row as usize).unwrap_or_default();
                     self.prompt = Some(Prompt { col, text });
                     self.at_prompt = true;
+                    self.prompt_cycle_open = false;
                     self.ready_at = Some(Instant::now());
                     self.user_typed = false;
                 }
@@ -1317,6 +1340,8 @@ impl Term {
                 submitted: Default::default(),
                 submitted_seq: 0,
                 ready_at: None,
+                no_prompt_end: false,
+                prompt_cycle_open: false,
                 queued_bytes: 0,
                 next_generation: 0,
                 opened: Instant::now(),
@@ -2901,6 +2926,15 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
                 check(&term)?;
             } else {
                 gate(&term, &check).await?;
+            }
+            // The lifecycle lock, as reader keys and agent typing take it:
+            // sleep holds it from blocker scan to cleanup, so an Enter sent
+            // through here either lands before the scan (and is stamped a
+            // blocker) or waits for the sleep and fails on the ended
+            // terminal — never submits a line nobody was shown.
+            let _lifecycle = crate::session_processes::lock(&term.session_id).await;
+            if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+                lock(&term.inner).stamp_submitted(true, 0, 0, "", true, None);
             }
             term.write(&bytes)?;
             let keep = lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent);
