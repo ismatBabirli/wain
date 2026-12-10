@@ -2022,6 +2022,7 @@ const applyIndexItem = (updated: SessionIndexItem) => {
             worktreeName: updated.worktreeName,
             worktreeRemoved: updated.worktreeRemoved,
             branch: updated.branch,
+            dismissedPrs: updated.dismissedPrs,
           }
         : s,
     ),
@@ -3784,6 +3785,7 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
   const server = item ? serverOfPath(item.cwd) : serverOfSession(sessionId);
   const kept = wokenBySend(server) && !serverConnected(server) ? keptCloudTranscript(server, sessionId) : null;
   const abort = new AbortController();
+  const writesAtLoad = indexWrites.get(sessionId) ?? 0;
   const as = readAs(server, item?.cwd);
   const above = (before: number) =>
     invoke<SessionPage>("get_session_page", { sessionId, before, turns: 1, ...as }, undefined, abort.signal);
@@ -3815,11 +3817,24 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
       // transcript page, so a late reply can be older than an event already
       // applied — and stripped to index fields: the ref outlives transcript
       // eviction, and kept rows are serialized from it (#451).
+      // A dismissal applied by event while this read was out is newer than
+      // the snapshot sampled before it: the transcript takes its list, or
+      // the header and PR panel read the old one off this copy (#451).
+      let landed = snapshot;
+      if ((indexWrites.get(sessionId) ?? 0) !== writesAtLoad) {
+        const freshRow = latestIndexRef.current.get(sessionId);
+        const urls = dismissedByIdRef.current.get(sessionId);
+        if (freshRow) landed = { ...snapshot, dismissedPrs: freshRow.dismissedPrs };
+        else if (urls) {
+          const byUrl = new Map((snapshot.dismissedPrs ?? []).map((d) => [d.url, d]));
+          landed = { ...snapshot, dismissedPrs: urls.map((u) => byUrl.get(u) ?? { url: u, number: 0, title: "" }) };
+        }
+      }
       if (!latestIndexRef.current.has(sessionId)) {
-        const { events: _events, olderBefore: _older, lite: _lite, ...row } = snapshot;
+        const { events: _events, olderBefore: _older, lite: _lite, ...row } = landed;
         latestIndexRef.current.set(sessionId, row as unknown as SessionIndexItem);
       }
-      upsertSession(snapshot);
+      upsertSession(landed);
       evictSessionsRef.current();
       return true;
     })
