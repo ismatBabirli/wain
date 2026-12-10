@@ -343,6 +343,45 @@ pub(crate) async fn mark_pending(id: &str) -> Result<()> {
     mark(id, false).await
 }
 
+/// The scope tokens already pending for `id`, for a caller about to mark
+/// more and roll back on failure (sleep, #396): marking saves scope by
+/// scope, so a failure midway leaves the earlier ones pending — and the
+/// retry loop cleans pending scopes even of a session still awake.
+pub(crate) async fn pending_tokens(id: &str) -> Result<std::collections::HashSet<String>> {
+    let dir = journal().await?;
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        Ok(scopes(&dir)
+            .scopes
+            .into_iter()
+            .filter(|scope| scope.id == id && scope.pending)
+            .map(|scope| scope.token)
+            .collect())
+    })
+    .await?
+}
+
+/// Un-marks the scopes `id` gained pending marks since `before` was taken —
+/// sleep's failed-mark rollback. Scopes pending before it are untouched:
+/// they belong to an earlier cleanup still owed.
+pub(crate) async fn unmark_new(id: &str, before: &std::collections::HashSet<String>) -> Result<()> {
+    let dir = journal().await?;
+    let (id, before) = (id.to_string(), before.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut failure = None;
+        for mut scope in scopes(&dir).scopes {
+            if scope.id == id && scope.pending && !before.contains(&scope.token) {
+                scope.pending = false;
+                if let Err(e) = scope.save(&dir) {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    })
+    .await?
+}
+
 fn old_enough(path: &Path) -> bool {
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())

@@ -1275,11 +1275,14 @@ async fn remove(term: &Arc<Term>) {
 }
 
 /// How many of the session's terminals have work of their own running —
-/// sleep's blocker list asks before it ends them (#396). A foreground
-/// command is the obvious half; the other is any live job under the shell,
-/// because a dev server started in the background reads as nothing at the
-/// prompt once it returns, and scoped cleanup would still kill it.
-pub async fn busy_terminals(session_id: &str) -> usize {
+/// sleep's blocker list asks before it ends them (#396) — and the live
+/// descendant pids behind that count, sorted, which is also the identity
+/// sleep's confirmation token binds to. A foreground command is the obvious
+/// half; the other is any live job under the shell, because a dev server
+/// started in the background reads as nothing at the prompt once it
+/// returns, and scoped cleanup would still kill it. `descendants` includes
+/// the shell itself, which is never work of its own.
+pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>) {
     let shells: Vec<(bool, Option<u32>)> = of_session(session_id)
         .iter()
         .map(|term| {
@@ -1288,16 +1291,28 @@ pub async fn busy_terminals(session_id: &str) -> usize {
         })
         .collect();
     if shells.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     tokio::task::spawn_blocking(move || {
-        shells
-            .iter()
-            .filter(|(command, pid)| {
-                *command
-                    || pid.is_some_and(|pid| !crate::local_servers::descendants(pid).is_empty())
-            })
-            .count()
+        let mut busy = 0;
+        let mut pids: Vec<u32> = Vec::new();
+        for (command, pid) in &shells {
+            let mut under: Vec<u32> = pid
+                .map(|root| {
+                    crate::local_servers::descendants(root)
+                        .into_iter()
+                        .filter(|&p| p != root)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if *command || !under.is_empty() {
+                busy += 1;
+                pids.append(&mut under);
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        (busy, pids)
     })
     .await
     .unwrap_or_default()

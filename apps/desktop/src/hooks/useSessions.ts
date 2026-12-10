@@ -2207,8 +2207,15 @@ const setSessionFlags = async (
 const applySleepOutcome = (sessionId: string, outcome: SleepOutcome) => {
   const item = outcome.item;
   if (!item) return;
-  const newest = indexModifiedRef.current.get(sessionId)
-    ?? sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId)?.modified;
+  // The newest of the synchronous map and the rendered rows: a list read
+  // can supply a newer row than any write this client applied (t3 rendered
+  // over a t1 map entry), and preferring either source alone loses to the
+  // other one's newer reading.
+  const candidates = [
+    indexModifiedRef.current.get(sessionId),
+    sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId)?.modified,
+  ].filter((m): m is string => m !== undefined);
+  const newest = candidates.length ? candidates.reduce((a, b) => (a < b ? b : a)) : undefined;
   if (newest && item.modified < newest) return;
   applyIndexItem(item);
 };
@@ -2221,7 +2228,10 @@ const sleepSession = async (sessionId: string): Promise<boolean> => {
   const fail = failUnlessLeft();
   try {
     let outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, blockedToken: null });
-    if (!outcome.sleeping && (outcome.blocked?.length ?? 0) > 0) {
+    // A confirmed call can still answer blockers — the work changed since
+    // the asking — and then the new list is put to the reader again rather
+    // than falling through as a sleep that never happened.
+    while (!outcome.sleeping && (outcome.blocked?.length ?? 0) > 0) {
       const go = await askSleep(outcome.blocked);
       if (!go) return false;
       // The token binds this go-ahead to the blocker list that was shown;
