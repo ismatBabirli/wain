@@ -1197,10 +1197,11 @@ final class Store {
 
     // MARK: Sessions
 
-    /// What the list draws, in the desktop sidebar's runs: the live sessions,
-    /// or the settled ones, narrowed to one project by name when one is picked —
-    /// by name, so a repo checked out on two machines is one project.
-    func runs(project: String?, settled: Bool = false, servers: Set<UUID>? = nil) -> [(stage: Stage, rows: [ListRow])] {
+    /// What the list draws, in the desktop sidebar's project groups (#453):
+    /// the live sessions, or the settled ones, narrowed to one project by name
+    /// when one is picked — by name, so a repo checked out on two machines is
+    /// one project.
+    func runs(project: String?, settled: Bool = false, servers: Set<UUID>? = nil) -> [SessionGroupRun] {
         // A bot's chat is its row in the Bots section, never a task row.
         let chats = Dictionary(uniqueKeysWithValues: bots.map { ($0.key, $0.value.map(\.path)) })
         let list = items.filter { key, item in
@@ -1212,7 +1213,157 @@ final class Store {
                 && !covered.contains(key.server)
                 && (servers?.contains(key.server) ?? true)
         }.map { (key: $0.key, item: $0.value) }
-        return stageRuns(list, pins: !settled) { stage($0.key, $0.item) }
+        return projectRuns(list, pins: !settled, stage: { stage($0.key, $0.item) },
+                           group: { groupOf($0, servers: servers) }, order: projectGroupOrder(servers))
+    }
+
+    /// A project's identity here, the desktop's `projectKey`: its remote where
+    /// the server reports one, else this machine's path for it.
+    private func keyOf(_ p: Project, _ server: UUID) -> String {
+        p.remote ?? "\(server.uuidString)|\(p.path)"
+    }
+
+    /// Every checkout of the group `key`, across the shown machines.
+    private func checkouts(of key: String, servers: Set<UUID>? = nil) -> [(server: UUID, project: Project)] {
+        let shown = servers ?? Set(projects.keys)
+        return self.servers.map(\.id).filter { shown.contains($0) }
+            .flatMap { s in (projects[s] ?? []).map { (s, $0) } }
+            .filter { keyOf($0.project, $0.server) == key }
+    }
+
+    /// The group a session belongs to: its project's label and collapsed state
+    /// inherited across its checkouts on the shown machines, the desktop's
+    /// `inheritGroupPrefs` — the first connected checkout is authoritative, so
+    /// an unreachable one's stale flag cannot veto an expansion.
+    private func groupOf(_ e: Entry, servers: Set<UUID>? = nil) -> (key: String, label: String, collapsed: Bool, attached: Bool, lead: ProjectKey?) {
+        let path = e.item.projectPath
+        if path.isEmpty { return ("", "No project", false, false, nil) }
+        guard let p = (projects[e.key.server] ?? []).first(where: { $0.path == path }) else {
+            return ("\(e.key.server.uuidString)|\(path)", (path as NSString).lastPathComponent, false, false, ProjectKey(server: e.key.server, path: path))
+        }
+        let key = keyOf(p, e.key.server)
+        var sibs = checkouts(of: key, servers: servers)
+        if sibs.isEmpty { sibs = checkouts(of: key) }
+        let pool = sibs.filter { serverState[$0.server] == .connected }
+        let authority = (pool.isEmpty ? sibs : pool)
+        // Each field's newest write wins, clear included (#453 review); the
+        // connected-first rule only breaks writes predating the stamps.
+        // Ranked by instant with bytewise payload ties (#453 review): a
+        // malformed or offset-formatted stamp must not outrank a valid UTC
+        // one, and equal stamps resolve as the server resolves them.
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        func labelLess(_ a: String?, _ b: String?) -> Bool {
+            let ea = [UInt8]((a ?? "").utf8), eb = [UInt8]((b ?? "").utf8)
+            for i in 0..<min(ea.count, eb.count) where ea[i] != eb[i] { return ea[i] < eb[i] }
+            return ea.count < eb.count
+        }
+        func stamped(_ at: (Project) -> String?) -> [(project: Project, date: Date)] {
+            sibs.map(\.project).compactMap { p in at(p).flatMap { fmt.date(from: $0) }.map { (p, $0) } }
+        }
+        let labelWinner = stamped(\.labelAt).max(by: { a, b in
+            a.date != b.date ? a.date < b.date : labelLess(a.project.displayName, b.project.displayName)
+        })?.project
+        let collapsedWinner = stamped(\.collapsedAt).max(by: { a, b in
+            a.date != b.date ? a.date < b.date : !(a.project.collapsed ?? false) && (b.project.collapsed ?? false)
+        })?.project
+        let connected = serverState[e.key.server] == .connected
+        let label = labelWinner.map { $0.displayName ?? $0.name }
+            ?? (connected ? p.displayName : nil)
+            ?? authority.lazy.compactMap(\.project.displayName).first
+            ?? sibs.lazy.compactMap(\.project.displayName).first
+            ?? p.name
+        let collapsed = collapsedWinner.map { $0.collapsed == true } ?? (authority.first?.project.collapsed == true)
+        return (key, label, collapsed, true, ProjectKey(server: e.key.server, path: path))
+    }
+
+    /// The merged group order as this device last arranged it (#453 review):
+    /// a per-host list cannot express A on one host ordered against B on
+    /// another, so the merged order persists here, as the desktop's does.
+    var storedGroupOrder: [String] = UserDefaults.standard.stringArray(forKey: "wain.projectGroupOrder") ?? [] {
+        didSet { UserDefaults.standard.set(storedGroupOrder, forKey: "wain.projectGroupOrder") }
+    }
+
+    /// Group keys: the stored merged order first, then any group the shown
+    /// machines' project lists first meet afterward.
+    func projectGroupOrder(_ servers: Set<UUID>? = nil) -> [String] {
+        let shown = servers ?? Set(projects.keys)
+        var order = storedGroupOrder.filter { !$0.isEmpty }
+        for s in self.servers.map(\.id) where shown.contains(s) {
+            for p in projects[s] ?? [] where !order.contains(keyOf(p, s)) { order.append(keyOf(p, s)) }
+        }
+        return order
+    }
+
+    /// One revision for a whole group action (#453 review): now, advanced
+    /// past every stamp the group already carries, so no host's clock can
+    /// let an older action win. The server advances past its own stamp again.
+    /// Revisions already handed out this session, per group (#453 review):
+    /// two edits in flight must not share one, or the tie-break would let
+    /// the earlier intent win over the later.
+    private var issuedGroupRevisions: [String: Int64] = [:]
+
+    private func nextGroupRevision(_ key: String) -> String {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        // Integer epoch milliseconds, as the server stores them: holding
+        // raw Dates could land two revisions inside one truncated stamp.
+        var ms = Int64(Date().timeIntervalSince1970 * 1000)
+        let newestMs = checkouts(of: key)
+            .flatMap { [$0.project.labelAt, $0.project.collapsedAt] }
+            .compactMap { $0 }.compactMap { fmt.date(from: $0) }
+            .map { Int64($0.timeIntervalSince1970 * 1000) }.max()
+        if let newestMs, ms <= newestMs { ms = newestMs + 1 }
+        if let issued = issuedGroupRevisions[key], ms <= issued { ms = issued + 1 }
+        issuedGroupRevisions[key] = ms
+        return fmt.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
+    }
+
+    /// Renames a group on every checkout it spans (#453); a blank name clears
+    /// back to the folder name. Display only — no path or repo moves.
+    func renameProjectGroup(_ key: String, name: String?, servers: Set<UUID>? = nil) async {
+        let at = nextGroupRevision(key)
+        for c in checkouts(of: key, servers: servers) {
+            if let list: [Project] = try? await call(c.server, "rename_project",
+                                                     ["path": .string(c.project.path), "name": name.map(JSON.string) ?? .null, "at": .string(at)]) {
+                projects[c.server] = list
+            }
+        }
+    }
+
+    /// Collapses or expands a group on every checkout it spans. Sessions keep running.
+    func setProjectCollapsed(_ key: String, _ collapsed: Bool, servers: Set<UUID>? = nil) async {
+        let at = nextGroupRevision(key)
+        for c in checkouts(of: key, servers: servers) {
+            if let list: [Project] = try? await call(c.server, "set_project_collapsed",
+                                                     ["path": .string(c.project.path), "collapsed": .bool(collapsed), "at": .string(at)]) {
+                projects[c.server] = list
+            }
+        }
+    }
+
+    /// Moves a dragged group beside `target` (#453), then each shown machine's
+    /// own list takes the same places, one checkout at a time.
+    func moveProjectGroup(_ key: String, beside target: String, after: Bool, servers: Set<UUID>? = nil) async {
+        var order = projectGroupOrder(servers)
+        guard let from = order.firstIndex(of: key), let t = order.firstIndex(of: target) else { return }
+        order.remove(at: from)
+        let at = after ? (t > from ? t : t + 1) : (t > from ? t - 1 : t)
+        order.insert(key, at: max(0, min(at, order.count)))
+        storedGroupOrder = order
+        let shown = servers ?? Set(projects.keys)
+        for s in self.servers.map(\.id) where shown.contains(s) {
+            var share = (projects[s] ?? []).map { (keyOf($0, s), $0.path) }
+            let wanted = order.flatMap { k in share.filter { $0.0 == k }.map(\.1) }
+            for (i, path) in wanted.enumerated() {
+                guard let cur = share.firstIndex(where: { $0.1 == path }), cur != i else { continue }
+                if let list: [Project] = try? await call(s, "move_project",
+                                                         ["path": .string(path), "delta": .number(Double(i - cur))]) {
+                    projects[s] = list
+                }
+                share.insert(share.remove(at: cur), at: i)
+            }
+        }
     }
 
     /// The desktop's `sessionState`: a merged PR holds its session whatever

@@ -2408,6 +2408,29 @@ path: string,
  */
 name: string,
 /**
+ * The reader's label for this project's group (#453), or `None` to read as
+ * [`Project::name`]. Display only: renaming never touches the path or repo,
+ * and a blank rename clears back to the folder name.
+ */
+displayName?: string,
+/**
+ * Whether the project's group is collapsed in the session lists (#453).
+ * `None` from files written before grouping existed, which read expanded;
+ * collapsing back writes `None` again rather than a stored false.
+ */
+collapsed?: boolean,
+/**
+ * When the label above was last written (#453 review), so an explicit
+ * clear on one machine wins over a stale label on a sibling that
+ * reconnects later. Absent from files written before it existed.
+ */
+labelAt?: string,
+/**
+ * When `collapsed` was last written, for the same reason: an expansion
+ * is a write too, and must outrank an older collapse elsewhere.
+ */
+collapsedAt?: string,
+/**
  * Which space the project belongs to, or `None` for one nobody filed.
  * The tag is the whole record of a space — there is no spaces file — so a
  * space exists exactly while some project names it, and the last project
