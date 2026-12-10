@@ -408,8 +408,11 @@ pub struct SendOutcome {
 /// A sleep asked for while work is live and not confirmed answers with
 /// `blocked` instead — one line per thing sleep would stop — and stops
 /// nothing. The client explains those lines and only then repeats the ask
-/// with `confirmed`, so nothing is interrupted before the reader has seen
-/// what it costs.
+/// with `blocked_token`, the fingerprint of the blocker list it was shown:
+/// a confirmed ask whose blockers have since changed (the warned turn
+/// ended, another started) answers the new list instead of stopping work
+/// nobody was shown. Nothing is interrupted before the reader has seen
+/// what it costs, specifically.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "events.ts")]
 #[serde(rename_all = "camelCase")]
@@ -420,7 +423,19 @@ pub struct SleepOutcome {
     pub stopped: Vec<String>,
     #[serde(default)]
     pub blocked: Vec<String>,
+    #[serde(default)]
+    pub blocked_token: String,
     pub item: Option<SessionIndexItem>,
+}
+
+/// The fingerprint of a blocker list: the same lines, the same token, and
+/// only those. A per-process hasher is enough — a token from before a
+/// restart simply mismatches and the reader is asked again.
+fn blocker_token(blocked: &[String]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    blocked.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 impl SleepOutcome {
@@ -431,13 +446,15 @@ impl SleepOutcome {
             sleeping: item.sleeping,
             stopped,
             blocked: Vec::new(),
+            blocked_token: String::new(),
             item: Some(item.clone()),
         }
     }
 
     /// This outcome refusing an unconfirmed sleep: `blocked` lines, nothing stopped.
     fn blocked(item: &SessionIndexItem, blocked: Vec<String>) -> Self {
-        Self { blocked, ..Self::new(item, Vec::new()) }
+        let blocked_token = blocker_token(&blocked);
+        Self { blocked, blocked_token, ..Self::new(item, Vec::new()) }
     }
 }
 
@@ -3182,10 +3199,11 @@ impl SessionManager {
     /// as awake rather than asleep with things still running.
     ///
     /// Unconfirmed, live work answers `blocked` lines and stops nothing: the
-    /// caller explains them and repeats the ask with `confirmed`, so the
+    /// caller explains them and repeats the ask with `blocked_token`, so the
     /// interruption is the reader's instructed choice, made with its cost
-    /// on the table — never a surprise discovered from the outcome.
-    pub async fn sleep(&self, session_id: &str, confirmed: bool, app: &Sink) -> Result<SleepOutcome> {
+    /// on the table — never a surprise discovered from the outcome, and
+    /// never the wrong turn's.
+    pub async fn sleep(&self, session_id: &str, confirmed_token: Option<&str>, app: &Sink) -> Result<SleepOutcome> {
         let _lifecycle = crate::session_processes::lock(session_id).await;
         let item = get_session_index_item(session_id)
             .await?
@@ -3224,7 +3242,7 @@ impl SessionManager {
         let mut running_terms = 0;
         #[cfg(any(feature = "serve", feature = "desktop"))]
         {
-            running_terms = crate::terminal::running_commands(session_id);
+            running_terms = crate::terminal::busy_terminals(session_id).await;
         }
 
         // What stands in sleep's way, said before anything is stopped. An
@@ -3251,9 +3269,24 @@ impl SessionManager {
                 if running_terms == 1 { "" } else { "s" }
             ));
         }
-        if !confirmed && !blocked.is_empty() {
-            return Ok(SleepOutcome::blocked(&item, blocked));
+        if !blocked.is_empty() {
+            // The token binds the confirmation to the list that was shown:
+            // work that ended and different work that started meanwhile
+            // answers the new list rather than inheriting the old consent.
+            if confirmed_token != Some(blocker_token(&blocked).as_str()) {
+                return Ok(SleepOutcome::blocked(&item, blocked));
+            }
         }
+
+        // Record the scopes before anything destructive, while every process
+        // they name is still findable — and fail here, with the turn, tasks
+        // and queues untouched, if the record cannot be made: verification
+        // below only inspects scopes that were marked, so pressing on past
+        // a failed mark could call the session asleep with an unmarked
+        // scope's processes (and its shared terminals' scopes) still running.
+        #[cfg(unix)]
+        crate::session_processes::mark_pending(session_id).await
+            .context("This session's processes could not be recorded for cleanup, so it is not asleep. Nothing was stopped.")?;
 
         // Empty both queues before interrupting: a turn ending into the
         // interrupt would otherwise flush a queued prompt to the child being
@@ -3272,6 +3305,10 @@ impl SessionManager {
         let dropped_queue = drained + restored_queue_len(session_id);
         if dropped_queue > 0 {
             forget_queue(session_id);
+            // Publish the empty queue: the flush that normally announces one
+            // returns at once on an empty queue and cannot repair this, so
+            // clients (and a reconnect's live state) kept the dropped prompts.
+            emit_queue(session_id, &[], app);
         }
 
         let mut stopped: Vec<String> = Vec::new();
@@ -3308,15 +3345,6 @@ impl SessionManager {
             None => false,
         };
 
-        // Mark the recorded scopes before the child goes, as a settle does:
-        // after it exits its jobs are reparented and unfindable. A failed
-        // mark stops the sleep here: verification below only inspects scopes
-        // that were marked, so pressing on could call the session asleep
-        // with an unmarked scope's processes still running — and the
-        // terminals' shared scopes with them.
-        #[cfg(unix)]
-        crate::session_processes::mark_pending(session_id).await
-            .context("This session's processes could not be recorded for cleanup, so it is not marked asleep. Sleep it again to retry.")?;
         let running = self.take(session_id).await;
         let agent_stopped = running.is_some();
         #[cfg(unix)]

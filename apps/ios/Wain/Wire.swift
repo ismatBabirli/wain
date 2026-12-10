@@ -295,8 +295,10 @@ struct SleepOutcome: Codable {
     /// One line per thing sleep stopped, for the reader to see.
     let stopped: [String]?
     /// What stands in sleep's way on an unconfirmed ask (#396): the client
-    /// explains these and repeats the ask confirmed, or stops nothing.
+    /// explains these and repeats the ask with `blockedToken`, or stops nothing.
     let blocked: [String]?
+    /// The shown blockers' fingerprint: work changed since the ask mismatches.
+    let blockedToken: String?
     let item: SessionItem?
 }
 

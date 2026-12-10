@@ -222,7 +222,7 @@ struct SessionList: View {
             Button("Sleep anyway", role: .destructive) {
                 let ask = store.sleepAsk
                 store.sleepAsk = nil
-                if let ask { Task { await store.sleep(ask.key, confirmed: true) } }
+                if let ask { Task { await store.sleep(ask.key, confirmedToken: ask.token) } }
             }
         } message: {
             Text((store.sleepAsk?.blocked ?? []).joined(separator: "\n"))

@@ -1274,13 +1274,33 @@ async fn remove(term: &Arc<Term>) {
     emit(REMOVED, json!({ "id": term.id, "sessionId": term.session_id }));
 }
 
-/// How many of the session's terminals have a command running — sleep's
-/// blocker list asks before it ends them (#396).
-pub fn running_commands(session_id: &str) -> usize {
-    of_session(session_id)
+/// How many of the session's terminals have work of their own running —
+/// sleep's blocker list asks before it ends them (#396). A foreground
+/// command is the obvious half; the other is any live job under the shell,
+/// because a dev server started in the background reads as nothing at the
+/// prompt once it returns, and scoped cleanup would still kill it.
+pub async fn busy_terminals(session_id: &str) -> usize {
+    let shells: Vec<(bool, Option<u32>)> = of_session(session_id)
         .iter()
-        .filter(|term| lock(&term.inner).command.is_some())
-        .count()
+        .map(|term| {
+            let inner = lock(&term.inner);
+            (inner.command.is_some(), inner.running.as_ref().and_then(|running| running.pid))
+        })
+        .collect();
+    if shells.is_empty() {
+        return 0;
+    }
+    tokio::task::spawn_blocking(move || {
+        shells
+            .iter()
+            .filter(|(command, pid)| {
+                *command
+                    || pid.is_some_and(|pid| !crate::local_servers::descendants(pid).is_empty())
+            })
+            .count()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Settling or deleting a session ends its terminals and what they started.

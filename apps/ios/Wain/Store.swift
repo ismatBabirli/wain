@@ -105,9 +105,9 @@ final class Store {
     /// What a sleep stopped (#396), shown once and cleared: an interrupted
     /// turn must not vanish without a word.
     var sleepNote: String?
-    /// A sleep waiting on the reader's word (#396): what it would stop,
-    /// shown before anything is interrupted.
-    var sleepAsk: (key: SessionKey, blocked: [String])?
+    /// A sleep waiting on the reader's word (#396): what it would stop and
+    /// its fingerprint, shown before anything is interrupted.
+    var sleepAsk: (key: SessionKey, blocked: [String], token: String?)?
     /// False while the device reaches no network, which every server shares.
     private(set) var online = true { didSet { dropOffline() } }
     /// A server that connected and then failed to read its sessions, by server.
@@ -1260,13 +1260,15 @@ final class Store {
     /// the reader first, and only then is the ask repeated confirmed. The
     /// answer's item replaces the row unless a newer write already landed,
     /// and `stopped` is shown — nothing interrupted goes unannounced.
-    func sleep(_ key: SessionKey, confirmed: Bool = false) async {
+    func sleep(_ key: SessionKey, confirmedToken: String? = nil) async {
         do {
             var args: [String: JSON] = ["sessionId": .string(key.id)]
-            if confirmed { args["confirmed"] = .bool(true) }
+            if let confirmedToken { args["blockedToken"] = .string(confirmedToken) }
             let outcome = try await call(key.server, "sleep_session", args, as: SleepOutcome.self)
-            if !confirmed, outcome.sleeping != true, let blocked = outcome.blocked, !blocked.isEmpty {
-                sleepAsk = (key, blocked)
+            if outcome.sleeping != true, let blocked = outcome.blocked, !blocked.isEmpty {
+                // Unconfirmed, or confirmed against a list that has since
+                // changed: either way the reader sees the current lines first.
+                sleepAsk = (key, blocked, outcome.blockedToken)
                 return
             }
             applySleepOutcome(key, outcome)

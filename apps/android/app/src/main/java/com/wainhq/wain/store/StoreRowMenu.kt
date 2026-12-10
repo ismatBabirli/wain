@@ -29,13 +29,15 @@ suspend fun Store.setFlags(key: SessionKey, flags: Map<String, Boolean>) {
  * item replaces the row unless a newer write already landed, and `stopped` is shown — nothing
  * interrupted goes unannounced.
  */
-suspend fun Store.sleep(key: SessionKey, confirmed: Boolean = false) {
+suspend fun Store.sleep(key: SessionKey, confirmedToken: String? = null) {
     try {
-        val extra = if (confirmed) mapOf("confirmed" to JsonPrimitive(true)) else emptyMap()
+        val extra = confirmedToken?.let { mapOf("blockedToken" to JsonPrimitive(it)) } ?: emptyMap()
         val args = JsonObject(extra + ("sessionId" to JsonPrimitive(key.id)))
         val outcome = decodeOrNull<SleepOutcome>(call(key.server, "sleep_session", args))
-        if (!confirmed && outcome?.sleeping != true && !outcome?.blocked.isNullOrEmpty()) {
-            sleepAsk = key to outcome.blocked
+        if (outcome?.sleeping != true && !outcome?.blocked.isNullOrEmpty() && confirmedToken != outcome.blockedToken) {
+            // Unconfirmed, or confirmed against a list that has since changed:
+            // either way the reader sees the current lines first.
+            sleepAsk = key to (outcome.blocked to outcome.blockedToken)
             return
         }
         applySleepOutcome(key, outcome)

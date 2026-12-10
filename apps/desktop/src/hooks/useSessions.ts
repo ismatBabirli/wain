@@ -1932,6 +1932,11 @@ const attachSession = async (sessionId: string, bot: Bot) => {
 /// the ones `wain session settle` and friends make.
 const applyIndexItem = (updated: SessionIndexItem) => {
   const { sessionId } = updated;
+  // Recorded synchronously, before any render: the sleep/wake stale guard
+  // reads this, and a render lag must not let a delayed reply win.
+  if ((indexModifiedRef.current.get(sessionId) ?? "") < updated.modified) {
+    indexModifiedRef.current.set(sessionId, updated.modified);
+  }
   // The row's own server sent it, so it says where the session lives, over
   // any note a card drawing it from elsewhere left.
   noteSession(sessionId, serverOfPath(updated.cwd));
@@ -2195,11 +2200,16 @@ const setSessionFlags = async (
 /// another client can wake after this client's sleep event, and this reply —
 /// in flight since before that wake — must not apply its older row over it.
 /// Sleep and wake both move `modified`, so the stale one loses on the string.
+/// The newest reading comes from `indexModifiedRef`, written synchronously
+/// in applyIndexItem — the rendered rows lag a wake by a frame, which is
+/// exactly the window a delayed reply arrives in — and only falls back to
+/// them for a session no write has recorded yet.
 const applySleepOutcome = (sessionId: string, outcome: SleepOutcome) => {
   const item = outcome.item;
   if (!item) return;
-  const current = sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
-  if (current && item.modified < current.modified) return;
+  const newest = indexModifiedRef.current.get(sessionId)
+    ?? sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId)?.modified;
+  if (newest && item.modified < newest) return;
   applyIndexItem(item);
 };
 
@@ -2210,11 +2220,13 @@ const applySleepOutcome = (sessionId: string, outcome: SleepOutcome) => {
 const sleepSession = async (sessionId: string): Promise<boolean> => {
   const fail = failUnlessLeft();
   try {
-    let outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, confirmed: false });
+    let outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, blockedToken: null });
     if (!outcome.sleeping && (outcome.blocked?.length ?? 0) > 0) {
       const go = await askSleep(outcome.blocked);
       if (!go) return false;
-      outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, confirmed: true });
+      // The token binds this go-ahead to the blocker list that was shown;
+      // work changed since answers a fresh list instead of inheriting it.
+      outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, blockedToken: outcome.blockedToken ?? null });
     }
     applySleepOutcome(sessionId, outcome);
     if (outcome.sleeping) {
@@ -3336,6 +3348,12 @@ useEffect(() => setShownChats([selectedSessionId, ...onScreenRef.current]), [sel
 // once, so it needs the live index to name the session that just finished, and
 // the live statuses to answer "is the one on screen still unread".
 const sessionIndexItemsRef = useRef(sessionIndexItems);
+/// Each session's newest applied `modified`, written in [`applyIndexItem`]
+/// itself — synchronously, where the state it mirrors waits for a render.
+/// A sleep reply in flight when a wake lands must lose to that wake even
+/// before React renders it, which the ref above (render-assigned) cannot
+/// promise; this map is what its guard reads.
+const indexModifiedRef = useRef(new Map<string, string>());
 sessionIndexItemsRef.current = sessionIndexItems;
 // A space is a tag on the project, so `announce` needs the live project list to
 // answer whether the session that just spoke is one the reader has put away.

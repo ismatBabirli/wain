@@ -2476,7 +2476,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             &session_id, Some(crate::bots::Act::Stopped), &sink.clone(), crate::interrupt_session(&session_id, sink),
         ).await;
         stop_task(session_id: String, task_id: String) => crate::stop_task(&session_id, &task_id).await;
-        sleep_session(session_id: String, confirmed: Option<bool>) => crate::sleep_session(&session_id, confirmed, sink).await;
+        sleep_session(session_id: String, blocked_token: Option<String>) => crate::sleep_session(&session_id, blocked_token, sink).await;
         wake_session(session_id: String) => crate::wake_session(&session_id, sink).await;
         switch_agent(
             session_id: String, harness: Harness, model: ModelId, effort: Option<Effort>,

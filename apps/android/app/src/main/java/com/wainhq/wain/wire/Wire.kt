@@ -196,9 +196,11 @@ data class SleepOutcome(
     val stopped: List<String> = emptyList(),
     /**
      * What stands in sleep's way on an unconfirmed ask (#396): the client explains these and
-     * repeats the ask confirmed, or stops nothing.
+     * repeats the ask with `blockedToken`, or stops nothing.
      */
     val blocked: List<String> = emptyList(),
+    /** The shown blockers' fingerprint: work changed since the ask mismatches. */
+    val blockedToken: String = "",
     val item: SessionItem? = null,
 )
 
