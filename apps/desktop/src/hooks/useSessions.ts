@@ -3773,8 +3773,18 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
   const copy = takeTranscript(sessionId);
   if (copy) {
     if (touch) lastViewedRef.current.set(sessionId, Date.now());
-    const item = sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
-    upsertSession(item ? { ...copy, ...item } : copy);
+    // The rendered list holds one sidebar side: a task settled off it has
+    // its fresh row only in the latest-row ref (events land there regardless
+    // of side), and its dismissals in the map when no row is held at all.
+    const item = latestIndexRef.current.get(sessionId)
+      ?? sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId);
+    const urls = dismissedByIdRef.current.get(sessionId);
+    const landed = item
+      ? { ...copy, ...item }
+      : urls
+        ? { ...copy, dismissedPrs: urls.map((u) => (copy.dismissedPrs ?? []).find((d) => d.url === u) ?? { url: u, number: 0, title: "" }) }
+        : copy;
+    upsertSession(landed);
     catchUpOrDrop(sessionId, copy.events);
     evictSessionsRef.current();
     return Promise.resolve(true);
