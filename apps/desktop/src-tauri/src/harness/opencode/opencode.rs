@@ -613,6 +613,26 @@ fn env_permission_doc(raw: &str) -> Option<Value> {
     }
 }
 
+/// Whether upstream skips project config: only `1` or case-insensitive
+/// `true` count, and the v2 name (`OPENCODE_CONFIG_PROJECT_DISABLE`) takes
+/// precedence over the older spelling when both are set.
+fn project_disabled_from(newer: Option<&str>, older: Option<&str>) -> bool {
+    fn truthy(value: &str) -> bool {
+        value == "1" || value.eq_ignore_ascii_case("true")
+    }
+    match newer {
+        Some(v) => truthy(v),
+        None => older.is_some_and(truthy),
+    }
+}
+
+fn project_config_disabled() -> bool {
+    project_disabled_from(
+        std::env::var("OPENCODE_CONFIG_PROJECT_DISABLE").ok().as_deref(),
+        std::env::var("OPENCODE_DISABLE_PROJECT_CONFIG").ok().as_deref(),
+    )
+}
+
 async fn user_denies(session_cwd: &str) -> UserDenies {
     let mut out = UserDenies::default();
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
@@ -639,8 +659,7 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
     // then the custom config dir; later sources win per action. Both project
     // walks stop at the worktree root — a parent outside it is not loaded.
     // With project config disabled, neither project walk loads at all.
-    let project_disabled =
-        std::env::var("OPENCODE_DISABLE_PROJECT_CONFIG").is_ok_and(|v| !v.is_empty());
+    let project_disabled = project_config_disabled();
     if !project_disabled {
         let mut chain: Vec<&std::path::Path> = Vec::new();
         for anc in std::path::Path::new(session_cwd).ancestors() {
@@ -2049,6 +2068,17 @@ mod tests {
         let short = env_permission_doc(r#""deny""#).unwrap();
         assert_eq!(short["permission"], "deny");
         assert!(env_permission_doc("not json").is_none());
+    }
+
+    #[test]
+    fn project_disable_flag_matches_upstream() {
+        assert!(project_disabled_from(Some("1"), None));
+        assert!(project_disabled_from(Some("TRUE"), None));
+        assert!(!project_disabled_from(Some("0"), Some("1")));
+        assert!(!project_disabled_from(Some("false"), Some("true")));
+        assert!(project_disabled_from(None, Some("true")));
+        assert!(!project_disabled_from(None, Some("0")));
+        assert!(!project_disabled_from(None, None));
     }
 
     #[test]
