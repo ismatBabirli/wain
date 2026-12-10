@@ -669,10 +669,20 @@ impl Inner {
         if self.command.is_some() {
             return;
         }
-        let pending = self.pending.take();
+        let supplied = text.filter(|t| !t.is_empty());
+        // Pending attaches to its own start only: an integrated shell that
+        // reports a different line than the agent's pending text started
+        // somebody else's submission (a reader's, typed after the agent's
+        // idle gate) — taking pending here would label that process the
+        // agent command, hand it the agent's id for wait_exit, and strand
+        // the real agent command with no pending request.
+        let take_pending = match (&self.pending, &supplied) {
+            (Some(pending), Some(line)) if self.integrated && *line != pending.text => false,
+            _ => true,
+        };
+        let pending = if take_pending { self.pending.take() } else { None };
         let from_pending = pending.is_some();
         let by = if from_pending { Who::Agent } else { Who::User };
-        let supplied = text.filter(|t| !t.is_empty());
         // The agent's own words first for the record: without integration
         // `supplied` is only a process name.
         let text = pending
@@ -1757,8 +1767,6 @@ struct InputFrame {
     data: Vec<u8>,
     replies: tokio::sync::mpsc::UnboundedSender<String>,
     reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send>,
-    /// False for all but the last chunk of a split frame: one call, one reply.
-    respond: bool,
 }
 
 /// Per-terminal FIFO workers for reader keys. Input takes the session's
@@ -1809,35 +1817,11 @@ fn count_submissions(data: &[u8], mut paste: bool) -> usize {
     lines
 }
 
-/// Splits one input frame at the admission bound, preserving order. Cuts
-/// never split a bracketed-paste marker: both halves would otherwise read
-/// as ordinary escape bytes and stamp the paste's newlines.
-fn split_input(mut data: Vec<u8>) -> Vec<Vec<u8>> {
-    const CHUNK: usize = 16 * 1024;
-    let mut out = Vec::new();
-    while data.len() > CHUNK {
-        let mut cut = CHUNK;
-        while cut > 0 {
-            let partial = (1..=5).rev().find(|&k| {
-                cut >= k
-                    && ["\x1b[200~", "\x1b[201~"]
-                        .iter()
-                        .any(|marker| marker.as_bytes().starts_with(&data[cut - k..cut]))
-            });
-            match partial {
-                Some(k) => cut -= k,
-                None => break,
-            }
-        }
-        if cut == 0 {
-            cut = CHUNK;
-        }
-        let rest = data.split_off(cut);
-        out.push(std::mem::replace(&mut data, rest));
-    }
-    out.push(data);
-    out
-}
+/// Admission bounds for one logical write, whole: queued submissions and
+/// queued bytes behind the lifecycle lock. Breaching either refuses the
+/// write whole — admitted writes are never partially queued.
+const MAX_QUEUED_LINES: usize = 128;
+const MAX_QUEUED_BYTES: usize = 1024 * 1024;
 
 fn queue_input(
     conn: u64,
@@ -1845,7 +1829,6 @@ fn queue_input(
     data: Vec<u8>,
     replies: &tokio::sync::mpsc::UnboundedSender<String>,
     reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send>,
-    respond: bool,
 ) {
     if data.is_empty() {
         let _ = replies.send(reply(Ok(Value::Null)));
@@ -1867,9 +1850,7 @@ fn queue_input(
                             let mut inner = lock(&frame.term.inner);
                             inner.queued_bytes = inner.queued_bytes.saturating_sub(frame.data.len());
                         }
-                        if frame.respond {
-                            let _ = frame.replies.send((frame.reply)(answer));
-                        }
+                        let _ = frame.replies.send((frame.reply)(answer));
                     }
                 });
                 workers.insert(term.id.clone(), sender.clone());
@@ -1885,28 +1866,9 @@ fn queue_input(
     // acknowledged, and can be stopped, separately.
     let (generation, seqs) = {
         let mut inner = lock(&term.inner);
-        // Backpressure at admission rather than eviction after it, over the
-        // whole frame: its bytes, its line count (counted before stamping,
-        // so a refused frame stamps nothing), and the bytes already queued
-        // behind the lifecycle lock. Frames carrying no Enter — paste text,
-        // long writes — are bounded by the byte arms.
-        const MAX_FRAME: usize = 64 * 1024;
-        const MAX_QUEUED_BYTES: usize = 1024 * 1024;
-        const MAX_QUEUED_LINES: usize = 128;
-        // Counted with the paste-aware scan the stamp below uses: raw
-        // CR/LF bytes would refuse a bracketed paste whose newlines submit
-        // nothing at all.
-        let frame_lines = count_submissions(&data, inner.subs.get(&conn).is_some_and(|sub| sub.paste));
-        let queued_lines = inner.submitted.iter().filter(|entry| entry.delivered.is_none()).count();
-        if data.len() > MAX_FRAME
-            || queued_lines + frame_lines > MAX_QUEUED_LINES
-            || inner.queued_bytes + data.len() > MAX_QUEUED_BYTES
-        {
-            drop(inner);
-            let _ = replies.send(reply(Err("Too much input is queued for this terminal. Try again in a moment.".into())));
-            return;
-        }
-        inner.queued_bytes += data.len();
+        // Admission already happened whole in the call arm: this frame's
+        // bytes and lines were counted (paste-aware) and booked here
+        // before anything was stamped, so nothing below can refuse.
         let generation = inner.subs.get(&conn).map_or(0, |sub| sub.generation);
         // One stamp per submitted line: a line ending outside a bracketed
         // paste. Paste newlines are text still being edited — the Enter
@@ -2010,7 +1972,7 @@ fn queue_input(
         }
         (generation, seqs)
     };
-    let _ = sender.send(InputFrame { term, conn, generation, seqs, data, replies: replies.clone(), reply, respond });
+    let _ = sender.send(InputFrame { term, conn, generation, seqs, data, replies: replies.clone(), reply });
 }
 
 /// Answers one terminal command for connection `conn`. `reply` builds the
@@ -2166,20 +2128,27 @@ pub fn call(
                 Ok(t) => t,
                 Err(e) => return send!(Err(e)),
             };
-            // Split at the admission bound and queue in order: a paste over
-            // the frame limit arrives whole (one reply, at the end) instead
-            // of being refused into silence the clients never surface.
-            let chunks = split_input(a.data.into_bytes());
-            let last = chunks.len().saturating_sub(1);
-            let mut reply = Some(reply);
-            for (i, chunk) in chunks.into_iter().enumerate() {
-                let respond = i == last;
-                let chunk_reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send> = if respond {
-                    Box::new(reply.take().unwrap())
+            // Admission is atomic over the whole logical write: counted with
+            // the paste-aware scan, booked before enqueue, refused whole
+            // with one error — never admitted in part with a later chunk
+            // refused into a reply nobody reads. One queue item carries the
+            // whole write, so its bytes stay contiguous in the terminal's
+            // FIFO even against another attached client's keys.
+            let admitted = {
+                let mut inner = lock(&term.inner);
+                let lines = count_submissions(a.data.as_bytes(), inner.subs.get(&conn).is_some_and(|sub| sub.paste));
+                let queued = inner.submitted.iter().filter(|entry| entry.delivered.is_none()).count();
+                if queued + lines > MAX_QUEUED_LINES || inner.queued_bytes + a.data.len() > MAX_QUEUED_BYTES {
+                    false
                 } else {
-                    Box::new(|_| String::new())
-                };
-                queue_input(conn, term.clone(), chunk, replies, chunk_reply, respond);
+                    inner.queued_bytes += a.data.len();
+                    true
+                }
+            };
+            if admitted {
+                queue_input(conn, term, a.data.into_bytes(), replies, Box::new(reply));
+            } else {
+                send!(Err("Too much input is queued for this terminal. Try again in a moment.".into()));
             }
         }
         "terminal_resize" => {
