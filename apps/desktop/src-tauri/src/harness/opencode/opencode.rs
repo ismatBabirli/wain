@@ -634,8 +634,16 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
     }
     // OpenCode merges direct files farthest-first, then `.opencode` files
     // nearest-first (the walk from the session upward, root applied last),
-    // then the custom config dir; later sources win per action.
-    let ancestors: Vec<&std::path::Path> = std::path::Path::new(session_cwd).ancestors().collect();
+    // then the custom config dir; later sources win per action. Both project
+    // walks stop at the worktree root — a parent outside it is not loaded.
+    let mut chain: Vec<&std::path::Path> = Vec::new();
+    for anc in std::path::Path::new(session_cwd).ancestors() {
+        chain.push(anc);
+        if anc.join(".git").exists() {
+            break;
+        }
+    }
+    let ancestors: Vec<&std::path::Path> = chain;
     for anc in ancestors.iter().rev() {
         for name in ["opencode.json", "opencode.jsonc"] {
             paths.push(anc.join(name));

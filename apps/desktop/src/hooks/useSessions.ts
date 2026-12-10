@@ -1216,6 +1216,11 @@ const handleSendMsg = async (
   // turn must not release that turn's status if it fails — the turn is still
   // running, and the failure was this prompt's alone.
   const wasBusy = statusOf(sessionId) === "in_progress";
+  // The recorded mode before this send, so the success write below can tell
+  // a server-side change (the OpenCode fallback restore, #420) from no
+  // change at all and not stamp the submitted stance back over it.
+  const modeBeforeSend = sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId)
+    ?.permissionMode;
   // Optimistic: the backend publishes the same transition once the prompt
   // reaches the child, but the composer must read busy the moment Enter lands.
   setStatusBySession((prev) => ({ ...prev, [sessionId]: "in_progress" }));
@@ -1396,7 +1401,17 @@ const handleSendMsg = async (
       setSessionIndexItems((prev) =>
         prev.map((i) =>
           i.sessionId === sessionId && i.harness === harness
-            ? { ...i, model: modelId, effort, permissionMode: stance, fast, aside: false, modified: new Date().toISOString() }
+            ? {
+                ...i,
+                model: modelId,
+                effort,
+                // A mode the server changed under this send stands; only an
+                // unchanged row takes the submitted stance.
+                permissionMode: i.permissionMode === modeBeforeSend ? stance : i.permissionMode,
+                fast,
+                aside: false,
+                modified: new Date().toISOString(),
+              }
             : i,
         ),
       );
@@ -4331,12 +4346,16 @@ const reportWorktreeFailureRef = useRef(reportWorktreeFailure);
 reportWorktreeFailureRef.current = reportWorktreeFailure;
 useEffect(() => {
   const listenerPromise = listen<SessionIndexItem>("session_changed", (event) => {
+    // Only a real stance change follows into the composer: read marks and
+    // other metadata ride this event too, and discarding an unsent pick for
+    // those would silently replace it with the recorded mode.
+    const prevMode = sessionIndexItemsRef.current.find((i) => i.sessionId === event.payload.sessionId)
+      ?.permissionMode;
     applyIndexItemRef.current(event.payload);
     followReadMarkRef.current(event.payload);
-    // A server-side stance change (the OpenCode fallback restore, #420)
-    // must reach the composer too, or the next send carries the old pick
-    // back out and undoes it.
-    followStancePickRef.current(event.payload);
+    if (prevMode !== undefined && event.payload.permissionMode !== prevMode) {
+      followStancePickRef.current(event.payload);
+    }
   });
   const verifiedArchive = listen<{ sessionId: string }>("session_archive_verified", ({ server, payload }) => {
     void retireIfDone(server, payload.sessionId);
