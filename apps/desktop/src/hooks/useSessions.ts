@@ -2827,7 +2827,15 @@ const readServer = (server: ServerId) => {
       // landing yet not yet rendered (#451).
       const items = reply.map((item) => {
         const written = (indexWrites.get(item.sessionId) ?? 0) !== (writesAtRead.get(item.sessionId) ?? 0);
-        const landed = written ? (latestIndexRef.current.get(item.sessionId) ?? item) : item;
+        // No applied row to keep (a write landed on a transcript-only task):
+        // the dismissal map holds the write; fold its URLs into this row.
+        const fromMap = (row: SessionIndexItem): SessionIndexItem => {
+          const urls = dismissedByIdRef.current.get(row.sessionId);
+          if (!urls) return row;
+          const byUrl = new Map((row.dismissedPrs ?? []).map((d) => [d.url, d]));
+          return { ...row, dismissedPrs: urls.map((u) => byUrl.get(u) ?? { url: u, number: 0, title: "" }) };
+        };
+        const landed = written ? fromMap(latestIndexRef.current.get(item.sessionId) ?? item) : item;
         latestIndexRef.current.set(item.sessionId, landed);
         return landed;
       });
@@ -3800,6 +3808,10 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
       // neighbour prefetch is not, so it is the first thing out once it stops
       // being a neighbour.
       if (touch) lastViewedRef.current.set(sessionId, Date.now());
+      // A transcript opened off-list is this session's only index copy: seed
+      // the latest-row ref, or a list read racing a dismissal write on it
+      // has no fresh row to keep and falls back to its sampled one (#451).
+      latestIndexRef.current.set(sessionId, snapshot as unknown as SessionIndexItem);
       upsertSession(snapshot);
       evictSessionsRef.current();
       return true;
