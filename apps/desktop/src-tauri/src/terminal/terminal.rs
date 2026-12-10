@@ -359,6 +359,15 @@ struct Running {
     pid: Option<u32>,
 }
 
+/// One line handed to the shell, from enqueue to acknowledgement. Queued
+/// (not yet written) entries never expire — the wait for the lifecycle lock
+/// is part of their life — delivered ones expire unacknowledged after the
+/// freshness window in `busy_terminals`.
+struct Submitted {
+    seq: u64,
+    delivered: Option<Instant>,
+}
+
 struct Inner {
     meta: Meta,
     ring: Vec<u8>,
@@ -383,9 +392,9 @@ struct Inner {
     /// acknowledged yet (no foreground process seen), oldest first: started
     /// work sleep's blocker list must still count (#396), each line
     /// individually — the shell acknowledges them in order, so a start
-    /// retires only the oldest. Several can be outstanding when lines are
-    /// queued into a busy shell.
-    submitted: std::collections::VecDeque<(Instant, u64)>,
+    /// retires only the oldest delivered one. Several can be outstanding
+    /// when lines are queued into a busy shell.
+    submitted: std::collections::VecDeque<Submitted>,
     submitted_seq: u64,
     next_generation: u64,
     /// When this process made the terminal: a shell still starting echoes
@@ -540,6 +549,27 @@ impl Inner {
         self.prompt.is_none() && self.opened.elapsed() < STARTUP
     }
 
+    /// Stamps one submitted line, returning its sequence. Bounded: the
+    /// oldest entries fall off rather than the queue growing without a shell
+    /// ever acknowledging them.
+    fn stamp_submitted(&mut self, delivered: bool) -> u64 {
+        self.submitted_seq += 1;
+        let seq = self.submitted_seq;
+        self.submitted.push_back(Submitted { seq, delivered: delivered.then(Instant::now) });
+        while self.submitted.len() > 128 {
+            self.submitted.pop_front();
+        }
+        seq
+    }
+
+    /// Drops a rejected frame's submissions, so a stale Enter never reads as
+    /// running work once its frame is refused.
+    fn drop_submitted(&mut self, seqs: &[u64]) {
+        if !seqs.is_empty() {
+            self.submitted.retain(|entry| !seqs.contains(&entry.seq));
+        }
+    }
+
     fn user_busy(&self) -> bool {
         self.user_key_at.is_some_and(|at| at.elapsed() < PAUSE) || self.user_line_dirty()
     }
@@ -549,8 +579,11 @@ impl Inner {
             return;
         }
         // The shell acknowledges lines in order: this start is the oldest
-        // outstanding submission's, and only that one retires.
-        self.submitted.pop_front();
+        // delivered submission's, and only that one retires. A merely queued
+        // entry ahead of it cannot be the one this foreground process is.
+        if self.submitted.front().is_some_and(|entry| entry.delivered.is_some()) {
+            self.submitted.pop_front();
+        }
         let pending = self.pending.take();
         let by = if pending.is_some() { Who::Agent } else { Who::User };
         // The agent's own words first: without integration `text` is only a
@@ -1324,8 +1357,11 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
                 inner
                     .submitted
                     .iter()
-                    .filter(|(at, _)| at.elapsed() < SUBMITTED_FRESH)
-                    .map(|(_, seq)| *seq)
+                    // Queued entries never expire — however long the lock
+                    // wait ahead of them; delivered ones expire when the
+                    // shell has had its window to acknowledge them.
+                    .filter(|entry| entry.delivered.is_none_or(|at| at.elapsed() < SUBMITTED_FRESH))
+                    .map(|entry| entry.seq)
                     .collect(),
                 inner.running.as_ref().and_then(|running| running.pid),
             )
@@ -1569,6 +1605,10 @@ struct InputFrame {
     /// The subscription generation this frame was queued under, rechecked
     /// after the lifecycle wait in input().
     generation: u64,
+    /// The submission sequences this frame's line endings stamped at
+    /// enqueue: marked delivered when its write lands, dropped whole when
+    /// the frame is refused.
+    seqs: Vec<u64>,
     data: Vec<u8>,
     replies: tokio::sync::mpsc::UnboundedSender<String>,
     reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send>,
@@ -1599,7 +1639,10 @@ fn queue_input(
                 let (sender, mut frames) = tokio::sync::mpsc::unbounded_channel::<InputFrame>();
                 tokio::spawn(async move {
                     while let Some(frame) = frames.recv().await {
-                        let answer = input(&frame.term, frame.conn, frame.generation, &frame.data).await.map(|()| Value::Null);
+                        let answer = input(&frame.term, frame.conn, frame.generation, &frame.seqs, &frame.data).await.map(|()| Value::Null);
+                        if answer.is_err() {
+                            lock(&frame.term.inner).drop_submitted(&frame.seqs);
+                        }
                         let _ = frame.replies.send((frame.reply)(answer));
                     }
                 });
@@ -1609,23 +1652,32 @@ fn queue_input(
         }
     };
     // Captured and stamped at enqueue, before any lock wait: the generation
-    // this frame belongs to, and — for a line-ending frame — the submission
-    // itself, so a sleep scanning blockers sees work still queued in this
-    // worker, not only work already written.
-    let generation = {
+    // this frame belongs to, and — per line ending in it — the submissions
+    // themselves, so a sleep scanning blockers sees work still queued in
+    // this worker (however long the lock wait ahead of it takes), not only
+    // work already written. A multi-line paste stamps every line: each is
+    // acknowledged, and can be stopped, separately.
+    let (generation, seqs) = {
         let mut inner = lock(&term.inner);
         let generation = inner.subs.get(&conn).map_or(0, |sub| sub.generation);
-        if data.contains(&b'\r') || data.contains(&b'\n') {
-            inner.submitted_seq += 1;
-            let seq = inner.submitted_seq;
-            inner.submitted.push_back((Instant::now(), seq));
-            while inner.submitted.len() > 128 {
-                inner.submitted.pop_front();
+        let mut seqs = Vec::new();
+        let mut i = 0;
+        while i < data.len() {
+            match data[i] {
+                b'\n' => {
+                    seqs.push(inner.stamp_submitted(false));
+                    i += 1;
+                }
+                b'\r' => {
+                    seqs.push(inner.stamp_submitted(false));
+                    i += if data.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                }
+                _ => i += 1,
             }
         }
-        generation
+        (generation, seqs)
     };
-    let _ = sender.send(InputFrame { term, conn, generation, data, replies: replies.clone(), reply: Box::new(reply) });
+    let _ = sender.send(InputFrame { term, conn, generation, seqs, data, replies: replies.clone(), reply: Box::new(reply) });
 }
 
 /// Answers one terminal command for connection `conn`. `reply` builds the
@@ -1715,8 +1767,16 @@ pub fn call(
                 let start = inner.start;
                 let sent = inner.frames(&term.id, start, 0, &mut items).unwrap_or(Sent { at: start, mark: 0 });
                 let (cols, rows) = (a.cols.unwrap_or(inner.meta.cols), a.rows.unwrap_or(inner.meta.rows));
-                inner.next_generation += 1;
-                let generation = inner.next_generation;
+                // An active subscription reattaching (a scrollback refresh)
+                // keeps its generation, so keys queued under it survive;
+                // only a fresh attachment mints one.
+                let generation = match inner.subs.get(&conn) {
+                    Some(sub) => sub.generation,
+                    None => {
+                        inner.next_generation += 1;
+                        inner.next_generation
+                    }
+                };
                 inner.subs.insert(
                     conn,
                     Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation },
@@ -1896,7 +1956,7 @@ pub fn call(
 /// that lock from its blocker check to its cleanup, so keys typed meanwhile
 /// land only after the sleep — on terminals it has already ended, which
 /// refuse them — never in work the blocker list never saw.
-async fn input(term: &Arc<Term>, conn: u64, generation: u64, bytes: &[u8]) -> Result<(), String> {
+async fn input(term: &Arc<Term>, conn: u64, generation: u64, seqs: &[u64], bytes: &[u8]) -> Result<(), String> {
     let _lifecycle = crate::session_processes::lock(&term.session_id).await;
     let (moved, stop_by) = {
         let mut inner = lock(&term.inner);
@@ -1921,11 +1981,18 @@ async fn input(term: &Arc<Term>, conn: u64, generation: u64, bytes: &[u8]) -> Re
         }
         // Stamped at enqueue (queue_input), not here: a frame still queued
         // behind this one is already visible to sleep's blocker snapshot.
+        // Delivery is marked here, at the write: from this moment the
+        // acknowledgement timeout runs, never from enqueue.
         let stop_by = (bytes.contains(&0x03)
             && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent)
             && inner.stop.is_none())
         .then(|| inner.subs.get(&conn).and_then(|s| s.name.clone()));
         inner.write(bytes).map_err(|e| e.to_string())?;
+        for entry in inner.submitted.iter_mut().filter(|entry| seqs.contains(&entry.seq)) {
+            if entry.delivered.is_none() {
+                entry.delivered = Some(Instant::now());
+            }
+        }
         (moved, stop_by)
     };
     crate::idle::touch(crate::idle::Kind::Terminal);
@@ -2158,10 +2225,9 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
         if i + 1 < lines.len() || enter {
             not_a_password(term)?;
             {
-                let mut inner = lock(&term.inner);
-                inner.submitted_seq += 1;
-                let seq = inner.submitted_seq;
-                inner.submitted.push_back((Instant::now(), seq));
+                // Delivered on stamp: type_in holds the lifecycle lock to the
+                // write below, so no queued-wait precedes it.
+                lock(&term.inner).stamp_submitted(true);
             }
             term.write(b"\r")?;
         }
