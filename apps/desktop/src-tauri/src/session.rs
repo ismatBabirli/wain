@@ -1716,7 +1716,7 @@ impl SessionManager {
             true => None,
             false => get_session_index_item(session_id).await?.filter(|i| i.harness != harness),
         };
-        let (harness, model, effort, permission_mode, fast) = match moved {
+        let (harness, model, effort, mut permission_mode, fast) = match moved {
             Some(i) => (i.harness, i.model, i.effort, i.permission_mode, i.fast),
             None => (harness, model, effort, permission_mode, fast),
         };
@@ -1775,6 +1775,19 @@ impl SessionManager {
             let item = get_session_index_item(session_id).await?.context("Session not found")?;
             if item.archived {
                 bail!("This session is settled. Unsettle it to send a message.");
+            }
+            // A fallback stance recorded on an unverified OpenCode host
+            // (#420) restores the request once the host honors delivered
+            // config again, instead of stranding the session on Bypass.
+            if harness == Harness::OpenCode {
+                if let Some(requested) = item.fallback_from {
+                    let version = crate::binpath::opencode_version_tuple().await;
+                    let honoring = (2, 4, 0) <= version && version < (2, 5, 0);
+                    if honoring {
+                        permission_mode = requested;
+                        crate::store::set_fallback_from(session_id, None).await?;
+                    }
+                }
             }
         }
         if is_new_session {
@@ -2008,16 +2021,21 @@ impl SessionManager {
             // fallback (OpenCode 2 Manual→Auto, #420) must reach the index
             // the snapshot is built from, or the row keeps naming Manual.
             if session.permission_mode != permission_mode {
-                if let Err(error) = record_picks(
-                    session_id,
-                    session.model.clone(),
-                    effort,
-                    session.permission_mode,
-                    fast,
-                    app,
-                )
-                .await
-                {
+                let written = async {
+                    record_picks(
+                        session_id,
+                        session.model.clone(),
+                        effort,
+                        session.permission_mode,
+                        fast,
+                        app,
+                    )
+                    .await?;
+                    crate::store::set_fallback_from(session_id, Some(permission_mode)).await?;
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(error) = written {
                     // Unregistered child: nothing can reach it again, so the
                     // whole tree goes rather than leaking the process.
                     let _ = session.kill_tree().await;
@@ -2539,16 +2557,21 @@ impl SessionManager {
         // record what it actually runs on, or the pick that sent it respawns
         // the child on every send and the composer keeps naming the old one.
         if session.permission_mode != permission_mode {
-            if let Err(error) = record_picks(
-                session_id,
-                session.model.clone(),
-                effort,
-                session.permission_mode,
-                fast,
-                app,
-            )
-            .await
-            {
+            let written = async {
+                record_picks(
+                    session_id,
+                    session.model.clone(),
+                    effort,
+                    session.permission_mode,
+                    fast,
+                    app,
+                )
+                .await?;
+                crate::store::set_fallback_from(session_id, Some(permission_mode)).await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = written {
                 let _ = session.kill_tree().await;
                 return Err(error);
             }
