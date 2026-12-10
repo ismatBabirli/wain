@@ -3810,8 +3810,15 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
       if (touch) lastViewedRef.current.set(sessionId, Date.now());
       // A transcript opened off-list is this session's only index copy: seed
       // the latest-row ref, or a list read racing a dismissal write on it
-      // has no fresh row to keep and falls back to its sampled one (#451).
-      latestIndexRef.current.set(sessionId, snapshot as unknown as SessionIndexItem);
+      // has no fresh row to keep and falls back to its sampled one. Only
+      // when no row is held — the server samples the index before the
+      // transcript page, so a late reply can be older than an event already
+      // applied — and stripped to index fields: the ref outlives transcript
+      // eviction, and kept rows are serialized from it (#451).
+      if (!latestIndexRef.current.has(sessionId)) {
+        const { events: _events, olderBefore: _older, lite: _lite, ...row } = snapshot;
+        latestIndexRef.current.set(sessionId, row as unknown as SessionIndexItem);
+      }
       upsertSession(snapshot);
       evictSessionsRef.current();
       return true;
