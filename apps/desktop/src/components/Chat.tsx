@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
@@ -103,10 +103,10 @@ type ChatProps = {
   /// deliberately unpersisted until it is delivered.
   queuedMessages?: QueuedPrompt[];
   onSendNow?: () => void;
-  /// Whether the chat tab is the one on screen. The transcript is hidden rather
-  /// than unmounted when another view tab is picked, so ⌘↓ has to be told to
-  /// stop listening — otherwise it scrolls a pane nobody can see.
+  /// Whether this chat owns the keyboard shortcuts and composer actions.
   active?: boolean;
+  /// Whether the transcript's tab is shown, including unfocused split panes.
+  visible?: boolean;
   /// A bot's chat: messages and the tasks it started, tool calls only as the
   /// live line while it works. See [BotTranscript].
   bot?: boolean;
@@ -269,6 +269,7 @@ export default function Chat({
   queuedMessages = [],
   onSendNow,
   active = true,
+  visible = true,
   bot = false,
   botId,
   earlier = NO_EARLIER,
@@ -551,8 +552,6 @@ export default function Chat({
     el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - at.offset;
     return true;
   };
-  const placeAtRef = useRef(placeAt);
-  placeAtRef.current = placeAt;
   // A spot met while the chat tab is hidden waits for it to have a size,
   // which the ResizeObserver below sees.
   const pendingSpot = useRef<Spot | null>(null);
@@ -774,6 +773,34 @@ export default function Chat({
     return () => cancelAnimationFrame(frame);
   }, [botFocus, oldestKey, more]);
 
+  const settleScroll = useEffectEvent(() => {
+    const scroller = scrollRef.current;
+    const content = contentRef.current;
+    if (!scroller || !content) return;
+    if (!visible || scroller.clientHeight === 0) {
+      wasHidden.current = true;
+      return;
+    }
+    const revealed = wasHidden.current;
+    wasHidden.current = false;
+    const at = pendingSpot.current;
+    pendingSpot.current = null;
+    if (at && !followRef.current) {
+      if (!placeAt(scroller, content, at)) {
+        if (sessionId) spots.delete(sessionId);
+        followRef.current = true;
+      }
+    } else if (revealed && !followRef.current) {
+      const row = visibleRow.current;
+      if (row && content.contains(row.node)) {
+        glide.current = null;
+        scroller.scrollTop += row.node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - row.offset;
+      }
+    }
+    if (followRef.current) pin(scroller);
+    syncAtBottom();
+  });
+
   // Heights change with no React commit involved — Shiki highlighting lands
   // async and grows the content, and the composer growing shrinks this pane from
   // outside. Observing both boxes is the only signal that covers all of it; the
@@ -784,34 +811,22 @@ export default function Chat({
     const content = contentRef.current;
     if (!scroller || !content) return;
     wasHidden.current = scroller.clientHeight === 0;
-    const ro = new ResizeObserver(() => {
-      if (scroller.clientHeight === 0) {
-        wasHidden.current = true;
-        return;
-      }
-      const revealed = wasHidden.current;
-      wasHidden.current = false;
-      const at = pendingSpot.current;
-      pendingSpot.current = null;
-      if (at && !followRef.current) {
-        if (!placeAtRef.current(scroller, content, at)) {
-          if (session) spots.delete(session.sessionId);
-          followRef.current = true;
-        }
-      } else if (revealed && !followRef.current) {
-        const row = visibleRow.current;
-        if (row && content.contains(row.node)) {
-          glide.current = null;
-          scroller.scrollTop += row.node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - row.offset;
-        }
-      }
-      if (followRef.current) pin(scroller);
-      syncAtBottom();
-    });
+    const ro = new ResizeObserver(() => settleScroll());
     ro.observe(scroller);
     ro.observe(content);
     return () => ro.disconnect();
-  }, [session?.sessionId]);
+  }, [sessionId]);
+
+  useLayoutEffect(() => {
+    if (!visible) {
+      wasHidden.current = true;
+      return;
+    }
+    if (!wasHidden.current) return;
+    // Both commits can fit between resize deliveries, so settle after scroll events before paint.
+    const frame = requestAnimationFrame(() => settleScroll());
+    return () => cancelAnimationFrame(frame);
+  }, [visible]);
 
   // Unfollow only on an upward gesture, not in onScroll: resize-induced clamp
   // scrolls land at the bottom and pinning writes land at the bottom, so
@@ -837,7 +852,7 @@ export default function Chat({
     const el = scrollRef.current;
     if (!el) return;
     // WebKit can reset scrollTop on reveal and deliver its scroll event before resize.
-    if (el.clientHeight === 0) {
+    if (!visible || el.clientHeight === 0) {
       wasHidden.current = true;
       return;
     }

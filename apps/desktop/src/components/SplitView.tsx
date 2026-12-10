@@ -167,6 +167,7 @@ export default function SplitView({
                       {...paneState(item.sessionId)}
                       {...chat}
                       active={active && focused}
+                      visible={active}
                     />
                   )}
                 </div>

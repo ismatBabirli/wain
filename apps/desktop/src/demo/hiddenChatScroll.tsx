@@ -7,6 +7,7 @@ import { TabBody } from "@/components/RightPanel";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import DemoThemeBar from "@/demo/ThemeBar";
+import { setOlderLoader } from "@/lib/olderPages";
 import type { AgentEvent, SessionSnapshot } from "@/types/events";
 import "../App.css";
 
@@ -71,10 +72,10 @@ const ask = (n: number): AgentEvent =>
     ],
   });
 
-const snapshot = (events: AgentEvent[]): SessionSnapshot =>
+const snapshot = (events: AgentEvent[], hasHistory: boolean): SessionSnapshot =>
   ({
     events,
-    olderBefore: null,
+    olderBefore: hasHistory ? 1 : null,
     sessionId: SESSION,
     harness: "claude_code",
     cwd: "/tmp",
@@ -103,6 +104,7 @@ function Demo() {
   const [events, setEvents] = useState(() => Array.from({ length: 6 }, (_, i) => exchange(i + 1)).flat());
   const [shown, setShown] = useState(true);
   const [bot, setBot] = useState(false);
+  const [hasHistory, setHasHistory] = useState(false);
   const [verdict, setVerdict] = useState("");
 
   const scroller = () => document.querySelector<HTMLElement>("[data-chat-box] .overflow-y-auto");
@@ -162,7 +164,16 @@ function Demo() {
     return gap();
   };
 
-  const scrolledTrip = async () => {
+  const scrolledTrip = async (rapid: boolean) => {
+    let historyRequests = 0;
+    if (rapid) {
+      // Keep every seeded turn drawn so a reset to the top reaches the history loader.
+      flushSync(() => {
+        setEvents(Array.from({ length: 16 }, (_, i) => exchange(i + 1)).flat());
+        setHasHistory(true);
+      });
+      await frames(4);
+    }
     const el = scroller();
     if (!el?.firstElementChild) throw new Error("no chat on screen");
     el.scrollTop = Math.round((el.scrollHeight - el.clientHeight) / 2);
@@ -173,17 +184,30 @@ function Demo() {
     );
     if (!row) throw new Error("no visible row");
     const offset = row.getBoundingClientRect().top - top;
-    for (let i = 0; i < 3; i++) {
-      flushSync(() => setShown(false));
-      await frames(2);
-      flushSync(() => addExchange());
-      flushSync(() => setShown(true));
-      resetOnReveal(el);
-      await frames(4);
-      const drift = row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
-      if (!row.isConnected || Math.abs(drift) > 1) throw new Error(`row moved ${Math.round(drift)}px`);
+    setOlderLoader(() => {
+      historyRequests += 1;
+    });
+    try {
+      for (let i = 0; i < 3; i++) {
+        flushSync(() => setShown(false));
+        if (el.clientHeight !== 0) throw new Error("Chat was not hidden");
+        if (!rapid) {
+          await frames(2);
+          flushSync(() => addExchange());
+        }
+        flushSync(() => setShown(true));
+        resetOnReveal(el);
+        await frames(4);
+        const drift = row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
+        if (!row.isConnected || Math.abs(drift) > (rapid ? 0 : 1) || historyRequests > 0) {
+          throw new Error(`row moved ${drift}px, ${historyRequests} history requests`);
+        }
+      }
+    } finally {
+      setOlderLoader(noop);
+      if (rapid) flushSync(() => setHasHistory(false));
     }
-    return "held";
+    return rapid ? "0 history requests, held" : "held";
   };
 
   const runCheck = async () => {
@@ -200,11 +224,13 @@ function Demo() {
           results.push(`${name}: ${(e as Error).message}`);
         }
       }
-      const name = `${isBot ? "bot" : "session"} scrolled + replies`;
-      try {
-        results.push(`${name}: ${await scrolledTrip()}`);
-      } catch (e) {
-        results.push(`${name}: ${(e as Error).message}`);
+      for (const rapid of [false, true]) {
+        const name = `${isBot ? "bot" : "session"} ${rapid ? "rapid return" : "scrolled + replies"}`;
+        try {
+          results.push(`${name}: ${await scrolledTrip(rapid)}`);
+        } catch (e) {
+          results.push(`${name}: ${(e as Error).message}`);
+        }
       }
     }
     const pass = results.every((r) => r.endsWith("pinned") || r.endsWith("held"));
@@ -253,9 +279,10 @@ function Demo() {
           <TabBody active={shown}>
             <div className="min-h-0 flex-1">
               <Chat
-                session={snapshot(events)}
+                session={snapshot(events, hasHistory)}
                 bot={bot}
                 active={shown}
+                visible={shown}
                 onOpenSubagent={noop}
                 onOpenSession={noop}
                 onOpenSubagentPanel={noop}

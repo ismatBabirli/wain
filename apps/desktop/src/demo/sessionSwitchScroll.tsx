@@ -318,6 +318,7 @@ function Demo() {
                   session={session}
                   bot={bot}
                   active={shown}
+                  visible={shown}
                   onOpenSubagent={noop}
                   onOpenSession={noop}
                   onOpenSubagentPanel={noop}
