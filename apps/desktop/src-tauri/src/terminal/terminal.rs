@@ -672,12 +672,13 @@ impl Inner {
         let pending = self.pending.take();
         let from_pending = pending.is_some();
         let by = if from_pending { Who::Agent } else { Who::User };
-        // The agent's own words first: without integration `text` is only a
-        // process name.
+        let supplied = text.filter(|t| !t.is_empty());
+        // The agent's own words first for the record: without integration
+        // `supplied` is only a process name.
         let text = pending
             .as_ref()
             .map(|p| p.text.clone())
-            .or_else(|| text.filter(|t| !t.is_empty()))
+            .or_else(|| supplied.clone())
             .unwrap_or_else(|| "command".to_string());
         // This start acknowledges one submitted line: the oldest delivered
         // entry whose text it is. A blank Enter ahead of it submitted no
@@ -687,19 +688,28 @@ impl Inner {
         // (shell editing it never modelled) are never matched by guess: they
         // leave by expiry. See the no-match arm below for when FIFO order is
         // all an unintegrated shell offers.
-        // Text matching only where the shell supplied the line: an integrated
-        // shell's CommandStart, or the agent's own pending text. A poll
-        // foreground name ("tool") would match a later "tool" submission
-        // ahead of the "tool --flag" actually starting — there, FIFO below.
-        let matched = (self.integrated || from_pending)
-            .then(|| {
-                self.submitted.iter().position(|entry| {
-                    entry.delivered.is_some()
-                        && !entry.unknown
-                        && (entry.text == text || (entry.text.len() >= 128 && text.starts_with(&entry.text)))
-                })
+        // Text matching only where the shell supplied the line, and the
+        // shell's own line first: a reader line submitted after the agent's
+        // idle gate but before its pending write starts first, so matching
+        // the pending text would retire the agent's later submission for the
+        // reader's start. Pending text matches only its own start (no
+        // supplied line). A poll foreground name ("tool") would match a
+        // later "tool" submission ahead of the "tool --flag" actually
+        // starting — there, FIFO below.
+        let ack_text = if self.integrated {
+            supplied.clone().or_else(|| pending.as_ref().map(|p| p.text.clone()))
+        } else if from_pending {
+            pending.as_ref().map(|p| p.text.clone())
+        } else {
+            None
+        };
+        let matched = ack_text.as_ref().and_then(|ack| {
+            self.submitted.iter().position(|entry| {
+                entry.delivered.is_some()
+                    && !entry.unknown
+                    && (entry.text == *ack || (entry.text.len() >= 128 && ack.starts_with(&entry.text)))
             })
-            .flatten();
+        });
         match matched {
             Some(pos) => {
                 self.submitted.remove(pos);
@@ -1747,6 +1757,8 @@ struct InputFrame {
     data: Vec<u8>,
     replies: tokio::sync::mpsc::UnboundedSender<String>,
     reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send>,
+    /// False for all but the last chunk of a split frame: one call, one reply.
+    respond: bool,
 }
 
 /// Per-terminal FIFO workers for reader keys. Input takes the session's
@@ -1797,13 +1809,48 @@ fn count_submissions(data: &[u8], mut paste: bool) -> usize {
     lines
 }
 
+/// Splits one input frame at the admission bound, preserving order. Cuts
+/// never split a bracketed-paste marker: both halves would otherwise read
+/// as ordinary escape bytes and stamp the paste's newlines.
+fn split_input(mut data: Vec<u8>) -> Vec<Vec<u8>> {
+    const CHUNK: usize = 16 * 1024;
+    let mut out = Vec::new();
+    while data.len() > CHUNK {
+        let mut cut = CHUNK;
+        while cut > 0 {
+            let partial = (1..=5).rev().find(|&k| {
+                cut >= k
+                    && ["\x1b[200~", "\x1b[201~"]
+                        .iter()
+                        .any(|marker| marker.as_bytes().starts_with(&data[cut - k..cut]))
+            });
+            match partial {
+                Some(k) => cut -= k,
+                None => break,
+            }
+        }
+        if cut == 0 {
+            cut = CHUNK;
+        }
+        let rest = data.split_off(cut);
+        out.push(std::mem::replace(&mut data, rest));
+    }
+    out.push(data);
+    out
+}
+
 fn queue_input(
     conn: u64,
     term: Arc<Term>,
     data: Vec<u8>,
     replies: &tokio::sync::mpsc::UnboundedSender<String>,
-    reply: impl FnOnce(Result<Value, String>) -> String + Send + 'static,
+    reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send>,
+    respond: bool,
 ) {
+    if data.is_empty() {
+        let _ = replies.send(reply(Ok(Value::Null)));
+        return;
+    }
     let sender = {
         let mut workers = lock(&INPUT_WORKERS);
         match workers.get(&term.id) {
@@ -1820,7 +1867,9 @@ fn queue_input(
                             let mut inner = lock(&frame.term.inner);
                             inner.queued_bytes = inner.queued_bytes.saturating_sub(frame.data.len());
                         }
-                        let _ = frame.replies.send((frame.reply)(answer));
+                        if frame.respond {
+                            let _ = frame.replies.send((frame.reply)(answer));
+                        }
                     }
                 });
                 workers.insert(term.id.clone(), sender.clone());
@@ -1961,7 +2010,7 @@ fn queue_input(
         }
         (generation, seqs)
     };
-    let _ = sender.send(InputFrame { term, conn, generation, seqs, data, replies: replies.clone(), reply: Box::new(reply) });
+    let _ = sender.send(InputFrame { term, conn, generation, seqs, data, replies: replies.clone(), reply, respond });
 }
 
 /// Answers one terminal command for connection `conn`. `reply` builds the
@@ -2117,7 +2166,21 @@ pub fn call(
                 Ok(t) => t,
                 Err(e) => return send!(Err(e)),
             };
-            queue_input(conn, term, a.data.into_bytes(), replies, reply);
+            // Split at the admission bound and queue in order: a paste over
+            // the frame limit arrives whole (one reply, at the end) instead
+            // of being refused into silence the clients never surface.
+            let chunks = split_input(a.data.into_bytes());
+            let last = chunks.len().saturating_sub(1);
+            let mut reply = Some(reply);
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                let respond = i == last;
+                let chunk_reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send> = if respond {
+                    Box::new(reply.take().unwrap())
+                } else {
+                    Box::new(|_| String::new())
+                };
+                queue_input(conn, term.clone(), chunk, replies, chunk_reply, respond);
+            }
         }
         "terminal_resize" => {
             #[derive(Deserialize)]
