@@ -883,7 +883,14 @@ class Store(private val context: Context) {
         // the row an event installed since. Dismissal writes leave `modified`
         // unchanged, so the epoch is what tells them apart.
         val held = items[key]?.takeIf { read.modified < it.modified || (dismissalEpochs[key] ?: 0) > epoch }
-        val base = if (held != null) read.copy(dismissedPrs = held.dismissedPrs) else read
+        // Sleeping rides along only on the modified-newer branch: sleep/wake
+        // writes move `modified`, so a held row newer by that clock carries
+        // the current sleeping; on the dismissal-epoch branch alone the
+        // read's own sleeping is the newer-or-equal sample and stands.
+        val base = if (held != null) {
+            if (read.modified < held.modified) read.copy(dismissedPrs = held.dismissedPrs, sleeping = held.sleeping)
+            else read.copy(dismissedPrs = held.dismissedPrs)
+        } else read
         val s = statuses[key] ?: return base
         val m = s.modified ?: return base
         return if (m >= base.modified) base.copy(status = s.status, modified = m, finished = s.finished ?: base.finished) else base

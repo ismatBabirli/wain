@@ -37,7 +37,7 @@ fn term() -> Arc<Term> {
 }
 
 /// Marks a test terminal live: a real pty's master stands in, nothing reads it.
-fn live(term: &Term) -> std::sync::mpsc::Receiver<(Vec<u64>, Vec<u8>)> {
+fn live(term: &Term) -> std::sync::mpsc::Receiver<(Vec<u64>, Vec<u8>, usize)> {
     let (input, keys) = std::sync::mpsc::channel();
     let pair = portable_pty::native_pty_system().openpty(portable_pty::PtySize::default()).unwrap();
     lock(&term.inner).running = Some(Running { master: pair.master, input, pid: None });
@@ -467,7 +467,7 @@ async fn typing_stops_at_a_password_prompt() {
     let mut typed = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !typed.ends_with(b"sudo true") && Instant::now() < deadline {
-        while let Ok((_seqs, bytes)) = keys.try_recv() {
+        while let Ok((_seqs, bytes, _reserved)) = keys.try_recv() {
             typed.extend(bytes);
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -475,7 +475,7 @@ async fn typing_stops_at_a_password_prompt() {
     lock(&term.inner).waiting = Some(Waiting::Password);
     let refused = typing.await.unwrap().unwrap_err().to_string();
     assert!(refused.contains("password"), "{refused}");
-    typed.extend(keys.try_iter().map(|(_, bytes)| bytes).flatten());
+    typed.extend(keys.try_iter().map(|(_, bytes, _)| bytes).flatten());
     assert_eq!(String::from_utf8_lossy(&typed), "sudo true");
 }
 

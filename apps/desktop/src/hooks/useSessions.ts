@@ -3993,7 +3993,11 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
       if ((indexWrites.get(sessionId) ?? 0) !== writesAtLoad) {
         const freshRow = latestIndexRef.current.get(sessionId);
         const urls = dismissedByIdRef.current.get(sessionId);
-        if (freshRow) landed = { ...snapshot, dismissedPrs: freshRow.dismissedPrs };
+        // Sleeping rides along: the server samples it before the transcript
+        // pages, so a sleep/wake landing during this load is newer than the
+        // snapshot's — the same skew dismissedPrs is guarded against, and
+        // the composer's awake/asleep state reads it off this copy.
+        if (freshRow) landed = { ...snapshot, dismissedPrs: freshRow.dismissedPrs, sleeping: freshRow.sleeping };
         else if (urls) {
           const byUrl = new Map((snapshot.dismissedPrs ?? []).map((d) => [d.url, d]));
           landed = { ...snapshot, dismissedPrs: urls.map((u) => byUrl.get(u) ?? { url: u, number: 0, title: "" }) };

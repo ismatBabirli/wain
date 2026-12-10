@@ -366,7 +366,7 @@ struct Sub {
 
 struct Running {
     master: Box<dyn portable_pty::MasterPty + Send>,
-    input: std::sync::mpsc::Sender<(Vec<u64>, Vec<u8>)>,
+    input: std::sync::mpsc::Sender<(Vec<u64>, Vec<u8>, usize)>,
     pid: Option<u32>,
 }
 
@@ -377,8 +377,8 @@ struct Running {
 /// enough to have acknowledged them by then; behind a running command the
 /// shell cannot consume the line, so it stays visible however long that
 /// command runs. `conn`/`generation` say whose subscription queued the
-/// line: once that subscription is gone (or turned), an undelivered entry
-/// can never be written and stops counting at once.
+/// line: once that subscription is gone (or turned), a still-queued entry
+/// stops counting — unless it was already handed to the PTY writer.
 /// How long a delivered submission stays visible once the shell could first
 /// consume it: an instant command can be over before the poll ever shows a
 /// foreground, and five seconds of doubt is cheaper than killing work the
@@ -388,6 +388,12 @@ const SUBMITTED_FRESH: Duration = Duration::from_secs(5);
 struct Submitted {
     seq: u64,
     delivered: Option<Instant>,
+    /// When stamped: a delivery callback racing a PromptEnd can back-date
+    /// delivery no earlier than this.
+    stamped: Instant,
+    /// Handed to the PTY writer channel: deliverable even if the reader
+    /// subscription that queued it has since gone.
+    handed: bool,
     conn: u64,
     generation: u64,
     /// The accumulator could not reconstruct this line exactly (an escape or
@@ -616,6 +622,8 @@ impl Inner {
         self.submitted.push_back(Submitted {
             seq,
             delivered: delivered.then(Instant::now),
+            stamped: Instant::now(),
+            handed: false,
             conn,
             generation,
             unknown,
@@ -633,10 +641,17 @@ impl Inner {
     /// still unable-to-consume time, not expiry time.
     fn submitted_visible(&self, entry: &Submitted) -> bool {
         match entry.delivered {
-            None => self
-                .subs
-                .get(&entry.conn)
-                .is_some_and(|sub| sub.generation == entry.generation),
+            // Cancellable only while still in the reader's queue: conn 0 is
+            // a direct agent write, and a handed entry rides the PTY writer
+            // channel — both become work whatever subscriptions do.
+            None => {
+                entry.handed
+                    || entry.conn == 0
+                    || self
+                        .subs
+                        .get(&entry.conn)
+                        .is_some_and(|sub| sub.generation == entry.generation)
+            }
             Some(at) => {
                 if self.command.is_some() || at.elapsed() < SUBMITTED_FRESH {
                     return true;
@@ -718,14 +733,27 @@ impl Inner {
         // absence of an agent id) decides attribution below.
         let matched = if self.integrated {
             ack_text.as_ref().and_then(|ack| {
-                self.submitted.iter().position(|entry| {
-                    entry.delivered.is_some()
-                        && !entry.unknown
+                let textual = |entry: &Submitted| {
+                    !entry.unknown
                         && (entry.text == *ack || (entry.text.len() >= 128 && ack.starts_with(&entry.text)))
-                })
+                };
+                // Delivered matches first, then undelivered: the output pump
+                // can process CommandStart before the writer thread records
+                // delivery (write+flush precedes its callback), and that ack
+                // is still this line's — leaving it would strand it as a
+                // phantom blocker after the command it started has finished.
+                self.submitted
+                    .iter()
+                    .position(|entry| entry.delivered.is_some() && textual(entry))
+                    .or_else(|| self.submitted.iter().position(|entry| textual(entry)))
             })
         } else {
-            self.submitted.iter().position(|entry| entry.delivered.is_some())
+            // FIFO, skipping known-empty lines: a blank Enter starts no
+            // command, so it cannot be the one this foreground process is,
+            // however fresh it sits ahead of a real line.
+            self.submitted
+                .iter()
+                .position(|entry| entry.delivered.is_some() && !(entry.text.is_empty() && !entry.unknown))
         };
         let matched_agent = matched.and_then(|pos| self.submitted[pos].agent_id.clone());
         // Pending attaches to its own start only, correlated through the
@@ -910,6 +938,10 @@ impl Inner {
                     self.prompt = Some(Prompt { col, text });
                     self.at_prompt = true;
                     self.prompt_cycle_open = false;
+                    // This integration does supply PromptEnd after all (an
+                    // interrupted redraw can restart the cycle): start-only
+                    // mode ends here, never to latch from an old gap.
+                    self.no_prompt_end = false;
                     self.ready_at = Some(Instant::now());
                     self.user_typed = false;
                 }
@@ -992,9 +1024,9 @@ impl Inner {
         Some(Sent { at: to, mark: last_mark })
     }
 
-    fn write_seqs(&self, bytes: &[u8], seqs: &[u64]) -> Result<()> {
+    fn write_seqs(&self, bytes: &[u8], seqs: &[u64], reserved: usize) -> Result<()> {
         let running = self.running.as_ref().context("this terminal has ended")?;
-        running.input.send((seqs.to_vec(), bytes.to_vec())).ok().context("this terminal has ended")
+        running.input.send((seqs.to_vec(), bytes.to_vec(), reserved)).ok().context("this terminal has ended")
     }
 
     /// Marks submitted lines delivered when the PTY writer actually writes
@@ -1002,9 +1034,17 @@ impl Inner {
     /// still be blocked behind an earlier write, and a line's visibility
     /// window must not run while it sits in that backlog.
     fn mark_delivered(&mut self, seqs: &[u64]) {
+        // The output pump can process this line's PromptEnd before this
+        // callback runs: the shell consumed it by then, so delivery is
+        // back-dated to that ready moment — never before the stamp.
+        let now = Instant::now();
+        let ready = self.ready_at;
         for entry in self.submitted.iter_mut().filter(|entry| seqs.contains(&entry.seq)) {
             if entry.delivered.is_none() {
-                entry.delivered = Some(Instant::now());
+                entry.delivered = Some(match ready {
+                    Some(at) if at >= entry.stamped && at <= now => at,
+                    _ => now,
+                });
             }
         }
     }
@@ -1199,8 +1239,8 @@ impl Term {
         }
     }
 
-    fn write(&self, bytes: &[u8], seqs: &[u64]) -> Result<()> {
-        lock(&self.inner).write_seqs(bytes, seqs)
+    fn write(&self, bytes: &[u8], seqs: &[u64], reserved: usize) -> Result<()> {
+        lock(&self.inner).write_seqs(bytes, seqs, reserved)
     }
 
     /// Marks delivered lines whose bytes the PTY writer just wrote, and
@@ -1461,7 +1501,7 @@ fn launch(session_id: &str, by: Who, name: Option<String>, cwd: String, (cols, r
         private,
     };
     let pty::Spawned { master, reader, writer, child, pid } = spawned;
-    let (input, inputs) = std::sync::mpsc::channel::<(Vec<u64>, Vec<u8>)>();
+    let (input, inputs) = std::sync::mpsc::channel::<(Vec<u64>, Vec<u8>, usize)>();
     let term = Arc::new(Term::new(meta, Vec::new(), 0, Some(Running { master, input, pid })));
     term.save();
     lock(&TERMS).insert(id.clone(), term.clone());
@@ -1673,7 +1713,7 @@ async fn stop(term: &Arc<Term>, by: Stopper, typed: bool) -> Result<String> {
         inner.add_mark(&id, MarkKind::Stopped, Some(&by), None, None);
         inner.stop = Some(Stop { command_id, by, pids });
         if !typed {
-            inner.write_seqs(b"\x03", &[])?;
+            inner.write_seqs(b"\x03", &[], 0)?;
         }
         fx.changed = true;
         fx.meta = true;
@@ -1721,8 +1761,21 @@ async fn poll() {
                         (None, true) => inner.finish_command(&id, None, &mut fx),
                         _ => {}
                     }
-                    // A command too quick for the poll to see still ran.
-                    if inner.pending.as_ref().is_some_and(|p| p.at.elapsed() > Duration::from_secs(3)) && inner.command.is_none() {
+                    // A command too quick for the poll to see still ran —
+                    // but only once its submission was actually delivered:
+                    // the pending clock starts at the Run call, and type_in
+                    // can spend it waiting for the lifecycle lock (a sleep
+                    // in flight), during which nothing was sent to finish.
+                    let pending_delivered = inner.pending.as_ref().is_some_and(|p| {
+                        inner
+                            .submitted
+                            .iter()
+                            .any(|entry| entry.delivered.is_some() && entry.agent_id.as_deref() == Some(&p.id))
+                    });
+                    if pending_delivered
+                        && inner.pending.as_ref().is_some_and(|p| p.at.elapsed() > Duration::from_secs(3))
+                        && inner.command.is_none()
+                    {
                         inner.start_command(None, &mut fx);
                         inner.finish_command(&id, None, &mut fx);
                     }
@@ -1915,7 +1968,12 @@ fn queue_input(
                     while let Some(frame) = frames.recv().await {
                         let answer = input(&frame.term, frame.conn, frame.generation, &frame.seqs, &frame.data).await.map(|()| Value::Null);
                         if answer.is_err() {
-                            lock(&frame.term.inner).drop_submitted(&frame.seqs);
+                            // Refused before the PTY write: the writer never
+                            // releases these bytes, so do it here or enough
+                            // refusals wedge the terminal at the byte cap.
+                            let mut inner = lock(&frame.term.inner);
+                            inner.drop_submitted(&frame.seqs);
+                            inner.queued_bytes = inner.queued_bytes.saturating_sub(frame.data.len());
                         }
                         // queued_bytes is released by the PTY writer when the
                         // bytes are actually written, not here at channel send.
@@ -2379,7 +2437,10 @@ async fn input(term: &Arc<Term>, conn: u64, generation: u64, seqs: &[u64], bytes
             && inner.command.as_ref().is_some_and(|c| c.by == Who::Agent)
             && inner.stop.is_none())
         .then(|| inner.subs.get(&conn).and_then(|s| s.name.clone()));
-        inner.write_seqs(bytes, seqs).map_err(|e| e.to_string())?;
+        for entry in inner.submitted.iter_mut().filter(|entry| seqs.contains(&entry.seq)) {
+            entry.handed = true;
+        }
+        inner.write_seqs(bytes, seqs, bytes.len()).map_err(|e| e.to_string())?;
         (moved, stop_by)
     };
     crate::idle::touch(crate::idle::Kind::Terminal);
@@ -2606,7 +2667,7 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
         let step = chars.len().div_ceil(TYPE_STEPS).max(1);
         for chunk in chars.chunks(step) {
             not_a_password(term)?;
-            term.write(chunk.iter().collect::<String>().as_bytes(), &[])?;
+            term.write(chunk.iter().collect::<String>().as_bytes(), &[], 0)?;
             tokio::time::sleep(TYPE_STEP).await;
         }
         if i + 1 < lines.len() || enter {
@@ -2618,7 +2679,7 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
                 let agent_id = inner.pending.as_ref().map(|pending| pending.id.clone());
                 inner.stamp_submitted(false, 0, 0, line, false, agent_id)
             };
-            term.write(b"\r", &[seq])?;
+            term.write(b"\r", &[seq], 0)?;
         }
     }
     Ok(())
@@ -2949,12 +3010,22 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             // changed while it was queued (a reader command started, a
             // prompt appeared). The write below must not use the stale pass.
             check(&term)?;
+            // Rechecked with ownership: the reader may have resumed typing
+            // during the lock wait (their worker runs ahead of this key) —
+            // an Enter here would submit their unfinished line. The
+            // own-command interrupt exception mirrors the gate above.
+            let own_interrupt = interrupts
+                && lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent);
+            if !own_interrupt && lock(&term.inner).user_busy() {
+                let name = lock(&term.inner).name();
+                bail!("The user is typing in {name} right now. Wait for their line to finish, or ask them; never type over it.");
+            }
             let seqs: Vec<u64> = if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
                 vec![lock(&term.inner).stamp_submitted(false, 0, 0, "", true, None)]
             } else {
                 Vec::new()
             };
-            term.write(&bytes, &seqs)?;
+            term.write(&bytes, &seqs, 0)?;
             let keep = lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent);
             if !keep {
                 term.set_agent(None);
