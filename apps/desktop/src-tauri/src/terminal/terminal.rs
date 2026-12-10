@@ -575,7 +575,9 @@ impl Inner {
     /// Closes the running command, leaving what the caller must do outside the lock.
     fn finish_command(&mut self, id: &str, code: Option<i32>, fx: &mut Effects) {
         let Some(command) = self.command.take() else { return };
-        self.submitted = None;
+        // A submission made while this command ran is the *next* line's: only
+        // its own acknowledgement (start_command) retires it, never this
+        // command's exit.
         let stopped = self.stop.take().filter(|s| s.command_id == command.id);
         let ran = command.since.0.elapsed();
         if ran >= LONG_RUN && stopped.is_none() {
@@ -1265,6 +1267,7 @@ pub async fn end(id: &str) -> Result<()> {
 }
 
 async fn remove(term: &Arc<Term>) {
+    lock(&INPUT_WORKERS).remove(&term.id);
     lock(&TERMS).remove(&term.id);
     {
         let mut inner = lock(&term.inner);
@@ -1299,11 +1302,12 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
     // over before it ever shows a foreground — five seconds of doubt is
     // cheaper than killing work the blocker list never showed.
     const SUBMITTED_FRESH: Duration = Duration::from_secs(5);
-    let shells: Vec<(Option<String>, Option<String>, Option<u64>, Option<u32>)> = of_session(session_id)
+    let shells: Vec<(String, Option<String>, Option<String>, Option<u64>, Option<u32>)> = of_session(session_id)
         .iter()
         .map(|term| {
             let inner = lock(&term.inner);
             (
+                term.id.clone(),
                 inner.command.as_ref().map(|command| command.id.clone()),
                 inner.pending.as_ref().map(|pending| pending.id.clone()),
                 inner
@@ -1321,7 +1325,7 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
         let mut busy = 0;
         let mut pids: Vec<u32> = Vec::new();
         let mut commands: Vec<String> = Vec::new();
-        for (command, pending, submitted, pid) in &shells {
+        for (term_id, command, pending, submitted, pid) in &shells {
             let mut under: Vec<u32> = pid
                 .map(|root| {
                     crate::local_servers::descendants(root)
@@ -1339,7 +1343,9 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) 
                     commands.push(format!("pending:{id}"));
                 }
                 if let Some(seq) = submitted {
-                    commands.push(format!("submitted:{seq}"));
+                    // Terminal-scoped: two terminals' first submissions must
+                    // not share an identity across a confirmation.
+                    commands.push(format!("submitted:{term_id}:{seq}"));
                 }
                 pids.append(&mut under);
             }
@@ -1542,21 +1548,23 @@ fn term_arg(id: &str) -> Result<Arc<Term>, String> {
     get(id).ok_or_else(|| "This terminal is gone.".to_string())
 }
 
-/// One queued key frame for a connection's input worker.
+/// One queued key frame for a terminal's input worker.
 struct InputFrame {
     term: Arc<Term>,
     conn: u64,
     data: Vec<u8>,
+    replies: tokio::sync::mpsc::UnboundedSender<String>,
     reply: Box<dyn FnOnce(Result<Value, String>) -> String + Send>,
 }
 
-/// Per-connection FIFO workers for reader keys. Input takes the session's
+/// Per-terminal FIFO workers for reader keys. Input takes the session's
 /// lifecycle lock, which a send can hold for as long as an extension answer
 /// takes — awaiting it in the serve read loop would park every later command
 /// on that socket behind one key, including the answer being waited on.
-/// One worker per connection keeps the keys' own order (later Enter cannot
-/// overtake earlier bytes) while the socket keeps dispatching.
-static INPUT_WORKERS: std::sync::LazyLock<Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<InputFrame>>>> =
+/// One worker per terminal keeps that terminal's keys in order (later Enter
+/// cannot overtake earlier bytes) while other terminals' keys — a Ctrl-C on
+/// another session — proceed, and the socket keeps dispatching.
+static INPUT_WORKERS: std::sync::LazyLock<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<InputFrame>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn queue_input(
@@ -1568,23 +1576,22 @@ fn queue_input(
 ) {
     let sender = {
         let mut workers = lock(&INPUT_WORKERS);
-        match workers.get(&conn) {
+        match workers.get(&term.id) {
             Some(sender) => sender.clone(),
             None => {
                 let (sender, mut frames) = tokio::sync::mpsc::unbounded_channel::<InputFrame>();
-                let replies = replies.clone();
                 tokio::spawn(async move {
                     while let Some(frame) = frames.recv().await {
                         let answer = input(&frame.term, frame.conn, &frame.data).await.map(|()| Value::Null);
-                        let _ = replies.send((frame.reply)(answer));
+                        let _ = frame.replies.send((frame.reply)(answer));
                     }
                 });
-                workers.insert(conn, sender.clone());
+                workers.insert(term.id.clone(), sender.clone());
                 sender
             }
         }
     };
-    let _ = sender.send(InputFrame { term, conn, data, reply: Box::new(reply) });
+    let _ = sender.send(InputFrame { term, conn, data, replies: replies.clone(), reply: Box::new(reply) });
 }
 
 /// Answers one terminal command for connection `conn`. `reply` builds the
@@ -1860,6 +1867,13 @@ async fn input(term: &Arc<Term>, conn: u64, bytes: &[u8]) -> Result<(), String> 
         if inner.running.is_none() {
             return Err("This terminal has ended.".into());
         }
+        // Checked after the lifecycle wait above, not when the frame was
+        // queued: a connection that dropped meanwhile has its queued frames
+        // drained here, unprocessed, instead of landing on a line a
+        // reconnect has since changed.
+        if !inner.subs.contains_key(&conn) {
+            return Err("This connection is gone.".into());
+        }
         let moved = inner.drive(conn);
         inner.user_key_at = Some(Instant::now());
         for &b in bytes {
@@ -1923,11 +1937,11 @@ pub fn take(outbox: &Outbox) -> Vec<String> {
     frames
 }
 
-/// A connection closed: it no longer drives or receives anything. Its input
-/// worker is dropped from the registry; frames already queued still run, in
-/// order, with nowhere left to answer.
+/// A connection closed: it no longer drives or receives anything. Its
+/// queued key frames are left in their terminal's worker, where input()
+/// refuses them now their subscription is gone (below) — undelivered, in
+/// order, never written.
 pub fn connection_closed(conn: u64) {
-    lock(&INPUT_WORKERS).remove(&conn);
     for term in lock(&TERMS).values() {
         lock(&term.inner).subs.remove(&conn);
     }
