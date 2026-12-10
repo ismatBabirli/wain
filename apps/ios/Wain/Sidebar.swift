@@ -92,26 +92,28 @@ func projectRuns(_ list: [Entry], now: Date = .now, pins: Bool = true,
         out.append(SessionGroupRun(key: "pinned", label: "Pinned", collapsed: false, attached: false, lead: nil, rows: pinnedRows))
     }
     func strongest(_ rows: [ListRow]) -> Stage { rows.map { stage(($0.key, $0.item)) }.min()! }
-    // A nest cut where a row's project changes: a child spawned explicitly in
-    // another project draws under its own, at depth 0, not its parent's (#453 review).
+    // Each nest re-forested per project (#453 review): a row keeps its parent
+    // edge only when the parent is in the same project, otherwise it roots
+    // there at depth 0. Depths come from those edges, never from subtracting
+    // a segment's first depth — a later row returning to the root's project
+    // would go negative.
     func segments(_ list: [[ListRow]]) -> [[ListRow]] {
         var out: [[ListRow]] = []
         for nest in list {
-            var seg: [ListRow] = []
-            var segKey: String?
-            func flush() {
-                guard !seg.isEmpty else { return }
-                let off = seg[0].depth
-                out.append(seg.map { ListRow(key: $0.key, item: $0.item, depth: $0.depth - off, aside: $0.aside) })
-                seg = []; segKey = nil
-            }
+            var byKey: [String: [ListRow]] = [:]
+            var order: [String] = []
+            var depthById: [SessionKey: Int] = [:]
             for row in nest {
                 let k = group((row.key, row.item)).key
-                if !seg.isEmpty && k != segKey { flush() }
-                segKey = k
-                seg.append(row)
+                let parentHere = row.item.parentSessionId.flatMap { pid in
+                    nest.first { $0.key.id == pid && group(($0.key, $0.item)).key == k }
+                }
+                let d = parentHere.flatMap { depthById[$0.key] }.map { $0 + 1 } ?? 0
+                depthById[row.key] = d
+                if byKey[k] == nil { byKey[k] = []; order.append(k) }
+                byKey[k]!.append(ListRow(key: row.key, item: row.item, depth: d, aside: row.aside))
             }
-            flush()
+            out += order.compactMap { byKey[$0] }
         }
         return out
     }

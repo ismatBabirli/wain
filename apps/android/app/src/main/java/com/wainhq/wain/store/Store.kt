@@ -928,18 +928,23 @@ class Store(private val context: Context) {
         if (sibs.isEmpty()) sibs = checkouts(key)
         val pool = sibs.filter { serverState[it.first] == ConnState.Connected }
         val authority = pool.ifEmpty { sibs }
+        // Each field's newest write wins, clear included (#453 review).
+        val labelWinner = sibs.map { it.second }.filter { it.labelAt != null }.maxByOrNull { it.labelAt ?: "" }
+        val collapsedWinner = sibs.map { it.second }.filter { it.collapsedAt != null }.maxByOrNull { it.collapsedAt ?: "" }
         val own = if (serverState[e.key.server] == ConnState.Connected) p.displayName else null
-        val label = own ?: authority.firstNotNullOfOrNull { it.second.displayName }
+        val label = labelWinner?.let { it.displayName ?: it.name }
+            ?: own ?: authority.firstNotNullOfOrNull { it.second.displayName }
             ?: sibs.firstNotNullOfOrNull { it.second.displayName } ?: p.name
-        return GroupInfo(key, label, authority.firstOrNull()?.second?.collapsed == true, true)
+        val collapsed = collapsedWinner?.collapsed ?: (authority.firstOrNull()?.second?.collapsed == true)
+        return GroupInfo(key, label, collapsed, true)
     }
 
     /** The merged group order as this device last arranged it (#453 review):
      * a per-host list cannot express A on one host ordered against B on
      * another, so the merged order persists here, as the desktop's does. */
-    private var storedGroupOrder: List<String>
-        get() = prefs.getString("projectGroupOrder", null)?.split("\u0001")?.filter { it.isNotEmpty() } ?: emptyList()
-        set(value) { prefs.edit().putString("projectGroupOrder", value.joinToString("\u0001")).apply() }
+    var storedGroupOrder by mutableStateOf(
+        prefs.getString("projectGroupOrder", null)?.split("\u0001")?.filter { it.isNotEmpty() } ?: emptyList()
+    )
 
     /** Group keys: the stored merged order first, then any group the shown
      * machines' project lists first meet afterward. */
@@ -985,6 +990,7 @@ class Store(private val context: Context) {
         val at = if (after) (if (t > from) t else t + 1) else (if (t > from) t - 1 else t)
         order.add(at.coerceIn(0, order.size), key)
         storedGroupOrder = order
+        prefs.edit().putString("projectGroupOrder", order.joinToString("\u0001")).apply()
         for (s in shown) {
             val server = s.id
             val mine = projects[server].orEmpty()

@@ -208,6 +208,7 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
             modifier = Modifier.fillMaxSize(),
         ) {
             val rows = runs.filter { filter != null || !it.collapsed }.flatMap { it.rows }
+            val visibleKeys = runs.filter { it.attached }.map { it.key }.distinct()
             val empty = !settled && !drafts && runs.isEmpty()
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp)) {
                 for (s in store.shown) {
@@ -277,7 +278,7 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                                 val mine = headerMids[run.key]
                                 if (mine != null) {
                                     val mid = mine + total
-                                    val others = headerMids.filterKeys { it != run.key }.entries.sortedBy { it.value }
+                                    val others = headerMids.filterKeys { it != run.key && it in visibleKeys }.entries.sortedBy { it.value }
                                     val past = others.takeWhile { mid > it.value }
                                     if (others.isNotEmpty() && past.size >= others.size) {
                                         dragTarget = others.last().key; dragAfter = true
@@ -293,8 +294,8 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
                             },
                             onDragCancel = { dragKey = null; dragDy = 0f; dragTarget = null },
                             onMoveStep = { scope.launch { store.moveGroupStep(run.key, it) } },
-                            canUp = store.projectGroupOrder().indexOf(run.key) > 0,
-                            canDown = store.projectGroupOrder().indexOf(run.key).let { at -> at >= 0 && at < store.projectGroupOrder().size - 1 })
+                            canUp = visibleKeys.indexOf(run.key) > 0,
+                            canDown = visibleKeys.indexOf(run.key).let { at -> at >= 0 && at < visibleKeys.size - 1 })
                     }
                     if (dragTarget == run.key && dragKey != null && dragAfter) item("insert-after-${run.key}") {
                         Box(Modifier.padding(horizontal = 14.dp, vertical = 2.dp).height(2.dp).background(Wain.accent))

@@ -337,6 +337,24 @@ describe("sessionGroups", () => {
     expect(groups[1].rows.map((r) => r.depth)).toEqual([0, 1]);
   });
 
+  it("never takes a depth negative when a nest returns to its root project", () => {
+    // A0, B1, A2, A1 in walk order: the last two share project A but the
+    // grandchild's parent is the B child, so it roots A's forest again.
+    const items = [
+      item("root", "2026-01-04T00:00:00Z", null, "/a"),
+      item("child", "2026-01-03T00:00:00Z", "root", "/b"),
+      item("grandchild", "2026-01-02T00:00:00Z", "child", "/a"),
+      item("direct", "2026-01-01T00:00:00Z", "root", "/a"),
+    ];
+    const groups = sessionGroups(items);
+    expect(shape(groups)).toEqual([
+      ["/a", ["root", "grandchild", "direct"]],
+      ["/b", ["child"]],
+    ]);
+    expect(groups[0].rows.map((r) => r.depth)).toEqual([0, 0, 1]);
+    expect(groups[0].rows.every((r) => r.depth >= 0)).toBe(true);
+  });
+
   it("opens no group for a project with no session", () => {
     // Headings come from the rows present, so nothing here can draw one for a
     // project that has no work in the list.

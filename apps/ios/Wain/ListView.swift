@@ -81,10 +81,12 @@ struct SessionList: View {
 
     /// Where a dragged header (#453) would land: beside the header its middle
     /// has crossed, judged on the frames measured at rest.
-    private func dragPlace(_ key: String, translation: CGFloat) {
+    private func dragPlace(_ key: String, translation: CGFloat, movable: [String]) {
         guard let mine = headerFrames[key] else { return }
         let mid = mine.midY + translation
-        let others = headerFrames.filter { $0.key != key }.sorted { $0.value.midY < $1.value.midY }
+        // Only currently visible movable headers are destinations: a frame
+        // measured under another filter must not receive the drop.
+        let others = headerFrames.filter { $0.key != key && movable.contains($0.key) }.sorted { $0.value.midY < $1.value.midY }
         let past = others.filter { mid > $0.value.midY }
         if past.count >= others.count, let last = others.last {
             dragTargetKey = last.key; dragAfter = true
@@ -101,6 +103,8 @@ struct SessionList: View {
         // A picked project that left the list narrows nothing.
         let filter = only ?? (names.contains { $0 == project } ? project : nil)
         let all = mode == .drafts ? [] : store.runs(project: filter, settled: mode == .settled, servers: machines)
+        var seenKeys = Set<String>()
+        let visibleKeys = all.compactMap { $0.attached && seenKeys.insert($0.key).inserted ? $0.key : nil }
         // A picked filter relaxes every group open, as on the desktop (#453).
         let relaxed = filter != nil
         let visibleCount = { (g: SessionGroupRun) in (relaxed || !g.collapsed) ? g.rows.count : 0 }
@@ -153,7 +157,7 @@ struct SessionList: View {
                         .padding(.leading, Theme.Space.xs).padding(.bottom, Theme.Space.xs)
                         .plainRow()
                 } else {
-                    groupHeader(run, folded: folded, waiting: waiting, total: full.rows.count, machines: machines)
+                    groupHeader(run, folded: folded, waiting: waiting, total: full.rows.count, machines: machines, visibleKeys: visibleKeys)
                 }
                 if dragTargetKey == run.key, dragKey != nil, dragAfter {
                     insertionLine
@@ -337,12 +341,12 @@ struct SessionList: View {
         .frame(width: 20, height: 20)
     }
 
-    private func dragGesture(_ key: String, machines: Set<UUID>) -> some Gesture {
+    private func dragGesture(_ key: String, machines: Set<UUID>, movable: [String]) -> some Gesture {
         DragGesture(minimumDistance: 6)
             .onChanged { v in
                 dragKey = key
                 dragDy = v.translation.height
-                dragPlace(key, translation: v.translation.height)
+                dragPlace(key, translation: v.translation.height, movable: movable)
             }
             .onEnded { _ in
                 if let t = dragTargetKey, t != key, dragKey == key {
@@ -357,7 +361,7 @@ struct SessionList: View {
     /// shut, and the grip a reorder drags by. An unattached group's header is
     /// a label only — there is no record to write a rename to.
     @ViewBuilder
-    private func groupHeader(_ group: SessionGroupRun, folded: Bool, waiting: Int, total: Int, machines: Set<UUID>) -> some View {
+    private func groupHeader(_ group: SessionGroupRun, folded: Bool, waiting: Int, total: Int, machines: Set<UUID>, visibleKeys: [String]) -> some View {
         let toggle = {
             if group.attached { Task { await store.setProjectCollapsed(group.key, !group.collapsed, servers: machines) } }
         }
@@ -389,7 +393,7 @@ struct SessionList: View {
             Spacer(minLength: 0)
             if group.attached {
                 gripDots
-                    .gesture(dragGesture(group.key, machines: machines))
+                    .gesture(dragGesture(group.key, machines: machines, movable: visibleKeys))
                     .accessibilityLabel("Drag to reorder \(group.label) group")
             }
         }
@@ -415,7 +419,7 @@ struct SessionList: View {
             if group.attached {
                 Button(group.collapsed ? "Expand group" : "Collapse group") { toggle() }
                 Button("Rename…") { renameText = group.label; renaming = group }
-                let order = store.projectGroupOrder(machines)
+                let order = visibleKeys
                 let at = order.firstIndex(of: group.key)
                 Button("Move up") { Task { await store.moveGroupStep(group.key, -1, servers: machines) } }
                     .disabled(at == nil || at == 0)

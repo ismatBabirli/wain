@@ -45,6 +45,17 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub collapsed: Option<bool>,
+    /// When the label above was last written (#453 review), so an explicit
+    /// clear on one machine wins over a stale label on a sibling that
+    /// reconnects later. Absent from files written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label_at: Option<String>,
+    /// When `collapsed` was last written, for the same reason: an expansion
+    /// is a write too, and must outrank an older collapse elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub collapsed_at: Option<String>,
     /// Which space the project belongs to, or `None` for one nobody filed.
     /// The tag is the whole record of a space — there is no spaces file — so a
     /// space exists exactly while some project names it, and the last project
@@ -197,6 +208,8 @@ pub async fn add_project(path: &str) -> Result<Vec<Project>, Fail> {
             name: basename(&path),
             display_name: None,
             collapsed: None,
+            label_at: None,
+            collapsed_at: None,
             path,
             space: None,
             remote: None,
@@ -274,7 +287,7 @@ pub async fn rename_project(path: &str, name: Option<String>) -> Result<Vec<Proj
     let _across = crate::store::lock_across_processes("projects.json").await;
     let mut projects = read_projects().await?;
 
-    if rename_display(&mut projects, path, name) {
+    if rename_display(&mut projects, path, name, &now_rfc3339()) {
         write_projects(&projects).await?;
     }
 
@@ -290,7 +303,7 @@ pub async fn set_project_collapsed(path: &str, collapsed: bool) -> Result<Vec<Pr
     let _across = crate::store::lock_across_processes("projects.json").await;
     let mut projects = read_projects().await?;
 
-    if set_collapsed(&mut projects, path, collapsed) {
+    if set_collapsed(&mut projects, path, collapsed, &now_rfc3339()) {
         write_projects(&projects).await?;
     }
 
@@ -299,22 +312,24 @@ pub async fn set_project_collapsed(path: &str, collapsed: bool) -> Result<Vec<Pr
 
 /// The edits [`rename_project`] and [`set_project_collapsed`] make, split from
 /// the file so they can be tested. Each answers whether anything changed.
-fn rename_display(projects: &mut [Project], path: &str, name: Option<String>) -> bool {
+fn rename_display(projects: &mut [Project], path: &str, name: Option<String>, at: &str) -> bool {
     let name = normalize_space(name);
     match projects.iter_mut().find(|p| p.path == path) {
         Some(project) if project.display_name != name => {
             project.display_name = name;
+            project.label_at = Some(at.to_string());
             true
         }
         _ => false,
     }
 }
 
-fn set_collapsed(projects: &mut [Project], path: &str, collapsed: bool) -> bool {
+fn set_collapsed(projects: &mut [Project], path: &str, collapsed: bool, at: &str) -> bool {
     let collapsed = collapsed.then_some(true);
     match projects.iter_mut().find(|p| p.path == path) {
         Some(project) if project.collapsed != collapsed => {
             project.collapsed = collapsed;
+            project.collapsed_at = Some(at.to_string());
             true
         }
         _ => false,
@@ -713,12 +728,15 @@ mod tests {
     fn renaming_a_group_trims_and_a_blank_clears_back_to_the_folder() {
         let mut projects = vec![filed("/a", None), filed("/b", None)];
 
-        assert!(rename_display(&mut projects, "/a", Some(" Wain app ".into())));
+        assert!(rename_display(&mut projects, "/a", Some(" Wain app ".into()), "2026-12-01T00:00:00Z"));
         assert_eq!(projects[0].display_name.as_deref(), Some("Wain app"));
-        assert!(!rename_display(&mut projects, "/a", Some("Wain app".into())));
-        assert!(rename_display(&mut projects, "/a", Some("  ".into())));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert!(!rename_display(&mut projects, "/a", Some("Wain app".into()), "2026-12-02T00:00:00Z"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert!(rename_display(&mut projects, "/a", Some("  ".into()), "2026-12-03T00:00:00Z"));
         assert_eq!(projects[0].display_name, None);
-        assert!(!rename_display(&mut projects, "/missing", Some("x".into())));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-03T00:00:00Z"));
+        assert!(!rename_display(&mut projects, "/missing", Some("x".into()), "2026-12-03T00:00:00Z"));
         assert_eq!(projects[1].display_name, None);
     }
 
@@ -726,11 +744,15 @@ mod tests {
     fn collapsing_a_group_leaves_the_other_projects_alone() {
         let mut projects = vec![filed("/a", None), filed("/b", None)];
 
-        assert!(set_collapsed(&mut projects, "/b", true));
+        assert!(set_collapsed(&mut projects, "/b", true, "2026-12-01T00:00:00Z"));
         assert_eq!(projects[0].collapsed, None);
         assert_eq!(projects[1].collapsed, Some(true));
-        assert!(!set_collapsed(&mut projects, "/b", true));
-        assert!(!set_collapsed(&mut projects, "/missing", true));
+        assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert!(!set_collapsed(&mut projects, "/b", true, "2026-12-02T00:00:00Z"));
+        assert!(set_collapsed(&mut projects, "/b", false, "2026-12-02T00:00:00Z"));
+        assert_eq!(projects[1].collapsed, None);
+        assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-02T00:00:00Z"));
+        assert!(!set_collapsed(&mut projects, "/missing", true, "2026-12-02T00:00:00Z"));
     }
 
     fn filed(path: &str, space: Option<&str>) -> Project {
@@ -739,6 +761,8 @@ mod tests {
             name: path.into(),
             display_name: None,
             collapsed: None,
+            label_at: None,
+            collapsed_at: None,
             space: space.map(Into::into),
             remote: None,
             last_selected: "2026-08-01T00:00:00Z".into(),

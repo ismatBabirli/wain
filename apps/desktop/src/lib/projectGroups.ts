@@ -113,29 +113,43 @@ export function soleServer(checkouts: Project[]): ServerId | null {
 export const displayNameOf = (project: Project): string => project.displayName ?? project.name;
 
 /// A group's label and collapsed state are filed per checkout (#453), so a copy
-/// attached after the rename has neither of its own. The first sibling on a
-/// reachable machine is authoritative, falling back to the first sibling at
-/// all: a write fans out to every reachable checkout, so an unreachable one's
-/// stale flag must not veto what the reachable ones now say.
+/// attached after the rename has neither of its own. Each field's newest write
+/// wins — an explicit clear is a write too, stamped like any other, so a stale
+/// sibling reconnecting later cannot resurrect either. Writes predating the
+/// stamps fall back to the first reachable sibling, then the first sibling.
 export function inheritGroupPrefs(projects: Project[]): Project[] {
   const byKey = new Map<string, Project[]>();
   for (const p of projects) {
     const key = projectKey(p);
     byKey.set(key, [...(byKey.get(key) ?? []), p]);
   }
+  const newest = (sibs: Project[], atOf: (p: Project) => string | undefined) => {
+    let best: Project | undefined;
+    for (const s of sibs) {
+      const at = atOf(s);
+      if (at && (!best || at > (atOf(best) ?? ""))) best = s;
+    }
+    return best;
+  };
   const settled = new Map<string, { displayName?: string; collapsed?: boolean }>();
   for (const [key, sibs] of byKey) {
     const reachable = sibs.filter((s) => serverConnected(serverOfPath(s.path)));
     const pool = reachable.length ? reachable : sibs;
+    const labelWinner = newest(sibs, (s) => s.labelAt);
+    const collapsedWinner = newest(sibs, (s) => s.collapsedAt);
     settled.set(key, {
-      displayName: pool.find((s) => s.displayName)?.displayName ?? sibs.find((s) => s.displayName)?.displayName,
-      collapsed: pool[0].collapsed,
+      displayName: labelWinner
+        ? labelWinner.displayName
+        : (pool.find((s) => s.displayName)?.displayName ?? sibs.find((s) => s.displayName)?.displayName),
+      collapsed: collapsedWinner ? collapsedWinner.collapsed : pool[0].collapsed,
     });
   }
   return projects.map((p) => {
     const pref = settled.get(projectKey(p))!;
     const displayName =
-      serverConnected(serverOfPath(p.path)) && p.displayName ? p.displayName : pref.displayName;
+      serverConnected(serverOfPath(p.path)) && p.displayName && !newest(byKey.get(projectKey(p))!, (s) => s.labelAt)
+        ? p.displayName
+        : pref.displayName;
     const collapsed = pref.collapsed;
     return displayName === p.displayName && collapsed === p.collapsed
       ? p

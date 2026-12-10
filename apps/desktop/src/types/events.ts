@@ -2420,6 +2420,17 @@ displayName?: string,
  */
 collapsed?: boolean,
 /**
+ * When the label above was last written (#453 review), so an explicit
+ * clear on one machine wins over a stale label on a sibling that
+ * reconnects later. Absent from files written before it existed.
+ */
+labelAt?: string,
+/**
+ * When `collapsed` was last written, for the same reason: an expansion
+ * is a write too, and must outrank an older collapse elsewhere.
+ */
+collapsedAt?: string,
+/**
  * Which space the project belongs to, or `None` for one nobody filed.
  * The tag is the whole record of a space — there is no spaces file — so a
  * space exists exactly while some project names it, and the last project

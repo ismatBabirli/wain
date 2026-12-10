@@ -89,25 +89,26 @@ fun projectRuns(
     val pinnedRows = nests(pinned).flatten()
     if (pinnedRows.isNotEmpty()) out += ProjectRun("pinned", "Pinned", false, false, pinnedRows)
     fun strongest(rows: List<ListRow>) = rows.minOf { stage(Entry(it.key, it.item)) }
-    // A nest cut where a row's project changes: a child spawned explicitly in
-    // another project draws under its own, at depth 0, not its parent's (#453 review).
+    // Each nest re-forested per project (#453 review): a row keeps its parent
+    // edge only when the parent is in the same project, otherwise it roots
+    // there at depth 0. Depths come from those edges, never from subtracting
+    // a segment's first depth — a later row returning to the root's project
+    // would go negative.
     fun segments(list: List<List<ListRow>>): List<List<ListRow>> {
         val out = mutableListOf<List<ListRow>>()
         for (nest in list) {
-            var seg = mutableListOf<ListRow>()
-            var segKey: String? = null
-            fun flush() {
-                if (seg.isEmpty()) return
-                val off = seg[0].depth
-                out += seg.map { if (off == 0) it else it.copy(depth = it.depth - off) }
-                seg = mutableListOf(); segKey = null
-            }
+            val byKey = LinkedHashMap<String, MutableList<ListRow>>()
+            val depthById = mutableMapOf<SessionKey, Int>()
             for (row in nest) {
                 val k = group(Entry(row.key, row.item)).key
-                if (seg.isNotEmpty() && k != segKey) flush()
-                segKey = k; seg += row
+                val parentHere = row.item.parentSessionId?.let { pid ->
+                    nest.firstOrNull { it.key.id == pid && group(Entry(it.key, it.item)).key == k }
+                }
+                val d = parentHere?.let { (depthById[it.key] ?: 0) + 1 } ?: 0
+                depthById[row.key] = d
+                byKey.getOrPut(k) { mutableListOf() } += if (d == row.depth) row else row.copy(depth = d)
             }
-            flush()
+            out += byKey.values
         }
         return out
     }

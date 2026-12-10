@@ -1246,20 +1246,25 @@ final class Store {
         if sibs.isEmpty { sibs = checkouts(of: key) }
         let pool = sibs.filter { serverState[$0.server] == .connected }
         let authority = (pool.isEmpty ? sibs : pool)
+        // Each field's newest write wins, clear included (#453 review); the
+        // connected-first rule only breaks writes predating the stamps.
+        let labelWinner = sibs.map(\.project).filter { $0.labelAt != nil }.max(by: { ($0.labelAt ?? "") < ($1.labelAt ?? "") })
+        let collapsedWinner = sibs.map(\.project).filter { $0.collapsedAt != nil }.max(by: { ($0.collapsedAt ?? "") < ($1.collapsedAt ?? "") })
         let connected = serverState[e.key.server] == .connected
-        let label = (connected ? p.displayName : nil)
+        let label = labelWinner.map { $0.displayName ?? $0.name }
+            ?? (connected ? p.displayName : nil)
             ?? authority.lazy.compactMap(\.project.displayName).first
             ?? sibs.lazy.compactMap(\.project.displayName).first
             ?? p.name
-        return (key, label, authority.first?.project.collapsed == true, true, ProjectKey(server: e.key.server, path: path))
+        let collapsed = collapsedWinner.map { $0.collapsed == true } ?? (authority.first?.project.collapsed == true)
+        return (key, label, collapsed, true, ProjectKey(server: e.key.server, path: path))
     }
 
     /// The merged group order as this device last arranged it (#453 review):
     /// a per-host list cannot express A on one host ordered against B on
     /// another, so the merged order persists here, as the desktop's does.
-    private var storedGroupOrder: [String] {
-        get { UserDefaults.standard.stringArray(forKey: "wain.projectGroupOrder") ?? [] }
-        set { UserDefaults.standard.set(newValue, forKey: "wain.projectGroupOrder") }
+    var storedGroupOrder: [String] = UserDefaults.standard.stringArray(forKey: "wain.projectGroupOrder") ?? [] {
+        didSet { UserDefaults.standard.set(storedGroupOrder, forKey: "wain.projectGroupOrder") }
     }
 
     /// Group keys: the stored merged order first, then any group the shown

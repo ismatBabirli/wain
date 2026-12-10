@@ -11,6 +11,11 @@ struct Project: Codable, Hashable {
     var displayName: String? = nil
     /// Whether the group is collapsed (#453); `nil` reads expanded.
     var collapsed: Bool? = nil
+    /// When the label was last written (#453 review), so an explicit clear
+    /// outranks a stale sibling label after a reconnect.
+    var labelAt: String? = nil
+    /// When `collapsed` was last written, for the same reason.
+    var collapsedAt: String? = nil
     var lastSelected: String
     /// The repository this checkout is of; `nil` from a server too old to say,
     /// or where it has no shared remote.

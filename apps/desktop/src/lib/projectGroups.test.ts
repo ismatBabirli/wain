@@ -129,6 +129,22 @@ describe("inheritGroupPrefs", () => {
     expect(second.collapsed).toBeUndefined();
   });
 
+  it("lets an explicit clear outrank a stale sibling label", () => {
+    const stale = checkout("/code/wain", { remote: REMOTE, displayName: "Old name", labelAt: "2026-01-01T00:00:00Z" });
+    const cleared = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, labelAt: "2026-02-01T00:00:00Z" });
+    const [first, second] = inheritGroupPrefs([stale, cleared]);
+    expect(first.displayName).toBeUndefined();
+    expect(second.displayName).toBeUndefined();
+  });
+
+  it("lets a newer expansion outrank a stale sibling collapse", () => {
+    const stale = checkout("/code/wain", { remote: REMOTE, collapsed: true, collapsedAt: "2026-01-01T00:00:00Z" });
+    const expanded = checkout(qualify("/srv/wain", "box"), { remote: REMOTE, collapsedAt: "2026-02-01T00:00:00Z" });
+    const [first, second] = inheritGroupPrefs([stale, expanded]);
+    expect(first.collapsed).toBeUndefined();
+    expect(second.collapsed).toBeUndefined();
+  });
+
   it("leaves an unrenamed, expanded project as it was", () => {
     expect(inheritGroupPrefs([here])[0]).toBe(here);
     expect(displayNameOf(here)).toBe("wain");

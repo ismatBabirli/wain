@@ -676,37 +676,40 @@ export function sessionGroups(
 ///
 /// A collapsed group keeps its rows in the run — the header counts them — and
 /// the render, the walk and the rail each skip them by the flag.
-/// Each nest cut where a row's project changes (#453): a parent in one project
+/// Each nest re-forested per project (#453 review): a parent in one project
 /// can spawn a child explicitly in another, and grouping by the root alone
 /// would draw that child under the wrong heading — and hide it when that
-/// group collapses. Segments re-base to depth 0; rails reaching across the
-/// cut are dropped with the levels above the segment.
+/// group collapses. Within a project a row keeps its parent edge only when
+/// the parent is in the same project; otherwise it roots a new tree there at
+/// depth 0. Flattening by encounter order with depths from those edges —
+/// never by subtracting a segment's first depth, which a later row returning
+/// to the root's project would take negative.
 function projectSegments(nests: SessionListRow[][], projects: Project[]): SessionListRow[][] {
   const out: SessionListRow[][] = [];
   for (const nest of nests) {
-    let seg: SessionListRow[] = [];
-    let segPath: string | null = null;
-    const flush = () => {
-      if (!seg.length) return;
-      const off = seg[0].depth;
-      out.push(
-        seg.map((row, i) => ({
-          ...row,
-          depth: row.depth - off,
-          guides: row.guides.slice(off),
-          opens: seg.slice(i + 1).some((r, j) => r.depth > row.depth && seg.slice(i + 1, i + 1 + j).every((x) => x.depth > row.depth)),
-        })),
-      );
-      seg = [];
-      segPath = null;
-    };
+    const byPath = new Map<string, SessionListRow[]>();
+    const depthById = new Map<string, number>();
     for (const row of nest) {
       const path = leadPath(projects, row.item.projectPath);
-      if (seg.length && path !== segPath) flush();
-      segPath = path;
-      seg.push(row);
+      const parent = row.item.parentSessionId;
+      const parentHere =
+        parent && nest.some((r) => r.item.sessionId === parent && leadPath(projects, r.item.projectPath) === path);
+      const depth = parentHere ? (depthById.get(parent!) ?? 0) + 1 : 0;
+      depthById.set(row.item.sessionId, depth);
+      const adjusted: SessionListRow = {
+        ...row,
+        depth,
+        guides: row.guides.slice(Math.max(0, row.depth - depth)),
+        opens: false,
+      };
+      byPath.set(path, [...(byPath.get(path) ?? []), adjusted]);
     }
-    flush();
+    for (const seg of byPath.values()) {
+      seg.forEach((row, i) => {
+        row.opens = seg.slice(i + 1).some((r, j) => r.depth > row.depth && seg.slice(i + 1, i + 1 + j).every((x) => x.depth > row.depth));
+      });
+      out.push(seg);
+    }
   }
   return out;
 }
@@ -1518,7 +1521,17 @@ export default function Sidebar({
     const first = checkoutsOf(projects, path)[0];
     return first ? projectKey(first) : null;
   };
-  const groupKeysOrder = useMemo(() => groupProjects(projects).map((g) => g.key), [projects]);
+  // Move up/down steps to the next header actually drawn (#453 review): the
+  // full project order can hold groups this list does not show.
+  const visibleGroupKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const g of runs) {
+      if (g.kind !== "project" && g.kind !== "drafts") continue;
+      const k = groupKeyOf(g.projectPath);
+      if (k && !keys.includes(k)) keys.push(k);
+    }
+    return keys;
+  }, [runs, projects]);
 
   // A filtered list that comes up empty is a different fact from an empty app,
   // and saying "No tasks yet" over a filter reads as data loss. The query leads
@@ -1994,17 +2007,17 @@ export default function Sidebar({
                         ? (name) => void onRenameProject?.(group.projectPath, name)
                         : undefined
                     }
-                    canMoveUp={gkey !== null && groupKeysOrder.indexOf(gkey) > 0}
+                    canMoveUp={gkey !== null && visibleGroupKeys.indexOf(gkey) > 0}
                     canMoveDown={
                       gkey !== null &&
-                      groupKeysOrder.indexOf(gkey) >= 0 &&
-                      groupKeysOrder.indexOf(gkey) < groupKeysOrder.length - 1
+                      visibleGroupKeys.indexOf(gkey) >= 0 &&
+                      visibleGroupKeys.indexOf(gkey) < visibleGroupKeys.length - 1
                     }
                     onMoveStep={
                       gkey
                         ? (delta) => {
-                            const at = groupKeysOrder.indexOf(gkey);
-                            const target = groupKeysOrder[at + delta];
+                            const at = visibleGroupKeys.indexOf(gkey);
+                            const target = visibleGroupKeys[at + delta];
                             if (target) void onMoveProjectGroup?.(gkey, target, delta > 0);
                           }
                         : undefined

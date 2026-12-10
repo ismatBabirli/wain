@@ -241,6 +241,11 @@ data class Project(
     val displayName: String? = null,
     /** Whether the group is collapsed (#453), absent where expanded. */
     val collapsed: Boolean = false,
+    /** When the label was last written (#453 review), so an explicit clear
+     * outranks a stale sibling label after a reconnect. */
+    val labelAt: String? = null,
+    /** When [collapsed] was last written, for the same reason. */
+    val collapsedAt: String? = null,
     val lastSelected: String = "",
     val remote: String? = null,
     val space: String? = null,
