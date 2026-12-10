@@ -340,6 +340,12 @@ export function useSessions() {
     // every index write: the loaded list holds one side at a time, so a
     // settled task's dismissal otherwise has nowhere to be read from (#451).
     const [dismissedById, setDismissedById] = useState<ReadonlyMap<string, readonly string[]>>(new Map());
+    const dismissedByIdRef = useRef(dismissedById);
+    dismissedByIdRef.current = dismissedById;
+    // Bumped on every server's `live_state`: a fallback fetch that missed
+    // because its host was down must be asked again once a host connects,
+    // even when the reconnect changed no map entry (#451).
+    const [connectEpoch, setConnectEpoch] = useState(0);
     // The newest index row per session, written synchronously by every
     // application below: a list reply landing before the render that carries
     // a queued write still finds the fresh row here, where the rendered
@@ -2267,6 +2273,11 @@ const askDismissed = useCallback(
       try {
         const item = await invoke<SessionIndexItem | null>("session_index_item", { sessionId: taskId }, host);
         if (item) {
+          // A write may have landed while this fetch was out: the map (fed by
+          // every event) is newer than a reply sampled before it, and wins.
+          const now = dismissedByIdRef.current.get(taskId);
+          if (now) return now.includes(url);
+          latestIndexRef.current.set(taskId, item);
           noteDismissed(taskId, (item.dismissedPrs ?? []).map((d) => d.url));
           return (item.dismissedPrs ?? []).some((d) => d.url === url);
         }
@@ -2276,7 +2287,8 @@ const askDismissed = useCallback(
     }
     return false;
   },
-  [dismissedById],
+  // connectEpoch included: a miss while down retries when a host connects.
+  [dismissedById, connectEpoch],
 );
 
 const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[]) => {
@@ -3576,6 +3588,7 @@ useEffect(() => {
       for (const id of prev.keys()) if (ours(id)) next.delete(id);
       return next.size === prev.size ? prev : next;
     });
+    setConnectEpoch((n) => n + 1);
     readServer(server);
     if (server !== LOCAL) flushHeld(server);
 
