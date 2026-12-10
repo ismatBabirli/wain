@@ -300,6 +300,9 @@ struct Done {
     code: Option<i32>,
     stopped: Option<Stopper>,
     start_at: u64,
+    /// The command never ran (its pending settled without a start): the
+    /// reason its waiter is told, instead of a fabricated exit.
+    failed: Option<String>,
 }
 
 /// Who pressed Stop: the agent itself, or the user, by name where known.
@@ -962,6 +965,46 @@ impl Inner {
             code,
             stopped: stopper,
             start_at: command.start_at,
+            failed: None,
+        });
+        fx.changed = true;
+        fx.meta = true;
+    }
+
+    /// Settles pending without a start — its write was discarded, or the
+    /// shell redrew its prompt without ever starting it (a comment-only
+    /// line, rejected syntax). The failure is carried on `last_done` under
+    /// the pending id itself, so a waiter already or later watching that
+    /// id is told the command never ran, never handed a fabricated exit.
+    fn fail_pending(&mut self, id: &str, reason: &str, fx: &mut Effects) {
+        let Some(pending) = self.pending.take() else { return };
+        self.pending_orphaned = false;
+        self.submitted.retain(|entry| entry.agent_id.as_deref() != Some(&pending.id));
+        self.agent = None;
+        fx.logs.push(AgentEventPayload::TerminalCommandEnded {
+            command_id: pending.id.clone(),
+            terminal_id: id.to_string(),
+            exit_code: None,
+            stopped: false,
+            stopped_by: None,
+        });
+        if self.waits == 0 {
+            fx.report = Some(format!(
+                "`{}` in {} never ran: {}. Read it with `wain terminal read {} --new`.",
+                pending.text,
+                self.name(),
+                reason,
+                self.meta.number
+            ));
+        }
+        self.last_done = Some(Done {
+            id: pending.id.clone(),
+            agent_id: Some(pending.id),
+            text: pending.text,
+            code: None,
+            stopped: None,
+            start_at: self.end,
+            failed: Some(reason.to_string()),
         });
         fx.changed = true;
         fx.meta = true;
@@ -1336,7 +1379,15 @@ impl Term {
     }
 
     fn write(&self, bytes: &[u8], seqs: &[u64], reserved: usize) -> Result<()> {
-        lock(&self.inner).write_seqs(bytes, seqs, reserved)
+        let result = lock(&self.inner).write_seqs(bytes, seqs, reserved);
+        // Stamp and send are one operation for direct writes: a refused
+        // send (writer closed, channel gone) never reaches the writer
+        // thread's failure bookkeeping, so the stamp leaves here or it
+        // reads as a permanent blocker on a still-live terminal.
+        if result.is_err() && !seqs.is_empty() {
+            lock(&self.inner).drop_submitted(seqs);
+        }
+        result
     }
 
     /// Marks delivered lines whose bytes the PTY writer just wrote, and
@@ -1874,22 +1925,29 @@ async fn poll() {
                 inner.prune_submitted();
                 let id = term.id.clone();
                 // Pending whose stamp was dropped (a failed write) with
-                // none left carrying its id: settle it as a finished agent
-                // command, or it pins sleep and its waiters forever.
+                // none left carrying its id: settle it with the failure
+                // carried to its waiter, or it pins sleep forever.
                 if inner.pending_orphaned && inner.pending.is_some() && inner.command.is_none() {
-                    inner.pending_orphaned = false;
-                    let pending = inner.pending.take();
-                    if let Some(pending) = pending {
-                        inner.agent = Some(AgentActivity { state: AgentState::Running, command: Some(pending.text.clone()) });
-                        inner.command = Some(Command {
-                            id: uuid::Uuid::now_v7().to_string(),
-                            text: pending.text,
-                            by: Who::Agent,
-                            since: (Instant::now(), now_rfc3339()),
-                            agent_id: Some(pending.id),
-                            start_at: inner.end,
-                        });
-                        inner.finish_command(&id, None, &mut fx);
+                    inner.fail_pending(&id, "its Enter was discarded before the shell saw it", &mut fx);
+                }
+                // Integrated twin: the line was delivered, then the shell
+                // redrew its prompt without a CommandStart — a comment-only
+                // line or rejected syntax never starts. Delivery followed
+                // by a prompt-ready moment with nothing running settles it
+                // the same way, instead of pinning sleep behind a wait
+                // that already timed out.
+                if inner.integrated && inner.pending.is_some() && inner.command.is_none() && inner.at_prompt {
+                    let settled = inner.pending.as_ref().is_some_and(|p| {
+                        let delivered_at = inner
+                            .submitted
+                            .iter()
+                            .filter(|entry| entry.agent_id.as_deref() == Some(&p.id))
+                            .filter_map(|entry| entry.delivered)
+                            .max();
+                        delivered_at.is_some_and(|at| inner.ready_at.is_some_and(|ready| ready >= at))
+                    });
+                    if settled {
+                        inner.fail_pending(&id, "the shell returned to its prompt without starting it", &mut fx);
                     }
                 }
                 if !inner.integrated {
@@ -2796,6 +2854,12 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
         let line = line.trim_end_matches('\r');
         {
             let mut inner = lock(&term.inner);
+            // Rechecked under the lifecycle lock: the gate ran before this
+            // wait, and a reader frame queued ahead of us has since run —
+            // their unfinished line is not ours to type over or submit.
+            if inner.user_busy() {
+                bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", inner.name());
+            }
             let id = term.id.clone();
             inner.add_mark(&id, MarkKind::Agent, None, None, None);
             inner.agent = Some(AgentActivity { state: AgentState::Typing, command: Some(line.to_string()) });
@@ -2815,6 +2879,9 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
             // the grace clock starts when the PTY actually receives it.
             let seq = {
                 let mut inner = lock(&term.inner);
+                if inner.user_busy() {
+                    bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", inner.name());
+                }
                 let agent_id = inner.pending.as_ref().map(|pending| pending.id.clone());
                 inner.stamp_submitted(false, 0, 0, line, false, agent_id)
             };
@@ -2950,6 +3017,9 @@ fn settled_text(term: &Term, settled: Settled, from: u64) -> String {
     let output = read_new(term, from, 60);
     let head = match settled {
         Settled::Found => "The text appeared.".to_string(),
+        Settled::Exited(done) if done.failed.is_some() => {
+            format!("`{}` never ran: {}.", done.text, done.failed.as_deref().unwrap_or_default())
+        }
         Settled::Exited(done) => match done.stopped {
             Some(Stopper::Agent) => format!("`{}` was stopped.", done.text),
             Some(Stopper::User(name)) => format!(
