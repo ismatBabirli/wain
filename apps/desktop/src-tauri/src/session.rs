@@ -445,11 +445,32 @@ pub struct SleepOutcome {
 /// confirmation given for one never stops the other. A per-process hasher
 /// is enough — a token from before a restart simply mismatches and the
 /// reader is asked again.
-fn blocker_token(epoch: u64, tasks: &[String], queued: &[String], pending: &[String], terms: &[u32]) -> String {
+fn blocker_token(
+    epoch: u64,
+    child_pid: u32,
+    tasks: &[String],
+    queued: &[String],
+    pending: &[String],
+    term_pids: &[u32],
+    term_commands: &[String],
+) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (epoch, tasks, queued, pending, terms).hash(&mut hasher);
+    (epoch, child_pid, tasks, queued, pending, term_pids, term_commands).hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// What stands in sleep's way right now (#396): the display lines for the
+/// reader, and a token over the work's identity — turn epoch and child pid
+/// (a replacement child restarts the epoch at zero, its pid does not
+/// repeat), task, queued-prompt and question ids, and terminal descendant
+/// pids with their tracked command ids.
+struct SleepBlockers {
+    turn: bool,
+    tasks: Vec<(String, String)>,
+    pending: usize,
+    lines: Vec<String>,
+    token: String,
 }
 
 impl SleepOutcome {
@@ -3204,6 +3225,77 @@ impl SessionManager {
         }
     }
 
+    /// The blockers to a sleep right now, with their fingerprint. Read at
+    /// the gate and again after the journal work, so work that changed
+    /// while the confirmation was in flight is seen rather than stopped
+    /// under the old consent. The queued count is both halves — the live
+    /// queue a child holds and the one a restart restored for the next
+    /// child — which never overlap: taking the restored one removes it
+    /// from the map.
+    async fn sleep_blockers(&self, session_id: &str) -> SleepBlockers {
+        let (turn, epoch, child_pid, tasks, queued_ids, pending_ids) = match self.existing(session_id).await {
+            Some(slot) => {
+                let guard = slot.lock().await;
+                match guard.as_ref() {
+                    Some(s) => {
+                        let tracker = s.status.lock().await;
+                        let mut pending: Vec<String> = s
+                            .pending_permissions
+                            .try_lock()
+                            .map_or_else(|_| Vec::new(), |p| p.keys().cloned().collect());
+                        pending.sort();
+                        (
+                            tracker.turn_in_flight(),
+                            tracker.epoch(),
+                            s.child.id().unwrap_or(0),
+                            tracker.background_tasks(),
+                            s.queued.lock().await.iter().map(|q| q.id.clone()).collect(),
+                            pending,
+                        )
+                    }
+                    None => (false, 0, 0, Vec::new(), Vec::new(), Vec::new()),
+                }
+            }
+            None => (false, 0, 0, Vec::new(), Vec::new(), Vec::new()),
+        };
+        let mut queued_ids = queued_ids;
+        queued_ids.extend(restored_queue_ids(session_id));
+        let queued = queued_ids.len();
+        let pending = pending_ids.len();
+        let mut running_terms = 0;
+        let mut term_pids: Vec<u32> = Vec::new();
+        let mut term_commands: Vec<String> = Vec::new();
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        {
+            (running_terms, term_pids, term_commands) = crate::terminal::busy_terminals(session_id).await;
+        }
+
+        let mut lines: Vec<String> = Vec::new();
+        if turn {
+            lines.push("Interrupt the running turn".into());
+        }
+        if !tasks.is_empty() {
+            lines.push(format!("Stop {} background task{}", tasks.len(), if tasks.len() == 1 { "" } else { "s" }));
+        }
+        if queued > 0 {
+            lines.push(format!("Drop {} queued prompt{}", queued, if queued == 1 { "" } else { "s" }));
+        }
+        if pending > 0 {
+            lines.push(format!("Drop {} unanswered question{}", pending, if pending == 1 { "" } else { "s" }));
+        }
+        if running_terms > 0 {
+            lines.push(format!(
+                "End what is running in {} terminal{} — fresh shells open on wake",
+                running_terms,
+                if running_terms == 1 { "" } else { "s" }
+            ));
+        }
+        let mut task_ids: Vec<String> = tasks.iter().map(|(id, _)| id.clone()).collect();
+        task_ids.sort();
+        let token = blocker_token(epoch, child_pid, &task_ids, &queued_ids, &pending_ids, &term_pids, &term_commands);
+        SleepBlockers { turn, tasks, pending, lines, token }
+    }
+
     /// Puts a session to sleep (#396): interrupts its turn, stops its
     /// background tasks, winds the agent child down, reaps the processes it
     /// started through the same recorded scopes a settle uses, and ends its
@@ -3229,81 +3321,18 @@ impl SessionManager {
         }
 
         // What sleep is about to stop, read before anything is touched: the
-        // outcome names it, and nothing here is interrupted unannounced.
-        // `queued` counts both halves — the live queue a child holds and the
-        // one a restart restored for the next child — which never overlap:
-        // taking the restored one removes it from the map.
-        let (turn, epoch, tasks, mut queued_ids, pending_ids) = match self.existing(session_id).await {
-            Some(slot) => {
-                let guard = slot.lock().await;
-                match guard.as_ref() {
-                    Some(s) => {
-                        let tracker = s.status.lock().await;
-                        let mut pending: Vec<String> = s
-                            .pending_permissions
-                            .try_lock()
-                            .map_or_else(|_| Vec::new(), |p| p.keys().cloned().collect());
-                        pending.sort();
-                        (
-                            tracker.turn_in_flight(),
-                            tracker.epoch(),
-                            tracker.background_tasks(),
-                            s.queued.lock().await.iter().map(|q| q.id.clone()).collect(),
-                            pending,
-                        )
-                    }
-                    None => (false, 0, Vec::new(), Vec::new(), Vec::new()),
-                }
-            }
-            None => (false, 0, Vec::new(), Vec::new(), Vec::new()),
-        };
-        queued_ids.extend(restored_queue_ids(session_id));
-        let queued = queued_ids.len();
-        let pending = pending_ids.len();
-        let mut running_terms = 0;
-        let mut term_pids: Vec<u32> = Vec::new();
-        #[cfg(any(feature = "serve", feature = "desktop"))]
-        {
-            (running_terms, term_pids) = crate::terminal::busy_terminals(session_id).await;
-        }
-
-        // What stands in sleep's way, said before anything is stopped. An
+        // outcome names it, and nothing here is interrupted unannounced. An
         // idle child is not a blocker — winding it down interrupts no work,
         // and is the ordinary sleep. An unconfirmed ask with blockers stops
-        // here; the caller explains these lines and asks again confirmed.
-        let mut blocked: Vec<String> = Vec::new();
-        if turn {
-            blocked.push("Interrupt the running turn".into());
+        // here; the caller explains these lines and asks again with the
+        // token, which binds its consent to this work specifically.
+        let snap = self.sleep_blockers(session_id).await;
+        if !snap.lines.is_empty() && confirmed_token != Some(snap.token.as_str()) {
+            return Ok(SleepOutcome::blocked(&item, snap.lines.clone(), snap.token.clone()));
         }
-        if !tasks.is_empty() {
-            blocked.push(format!("Stop {} background task{}", tasks.len(), if tasks.len() == 1 { "" } else { "s" }));
-        }
-        if queued > 0 {
-            blocked.push(format!("Drop {} queued prompt{}", queued, if queued == 1 { "" } else { "s" }));
-        }
-        if pending > 0 {
-            blocked.push(format!("Drop {} unanswered question{}", pending, if pending == 1 { "" } else { "s" }));
-        }
-        if running_terms > 0 {
-            blocked.push(format!(
-                "End what is running in {} terminal{} — fresh shells open on wake",
-                running_terms,
-                if running_terms == 1 { "" } else { "s" }
-            ));
-        }
-        if !blocked.is_empty() {
-            // The token binds the confirmation to the work that was shown —
-            // its turn epoch and its task, prompt, question and process ids,
-            // not to the display lines: replacement work behind identical
-            // lines hashes differently and answers the new list instead of
-            // inheriting the old consent.
-            let mut task_ids: Vec<String> = tasks.iter().map(|(id, _)| id.clone()).collect();
-            task_ids.sort();
-            let token = blocker_token(epoch, &task_ids, &queued_ids, &pending_ids, &term_pids);
-            if confirmed_token != Some(token.as_str()) {
-                return Ok(SleepOutcome::blocked(&item, blocked, token));
-            }
-        }
+        let turn = snap.turn;
+        let tasks = snap.tasks.clone();
+        let pending = snap.pending;
 
         // Record the scopes before anything destructive, while every process
         // they name is still findable — and fail here, with the turn, tasks
@@ -3316,15 +3345,43 @@ impl SessionManager {
         // under an awake session. Snapshot first, and un-mark exactly what
         // this attempt marked before failing.
         #[cfg(unix)]
+        let mut marked_before: Option<std::collections::HashSet<String>> = None;
+        #[cfg(unix)]
         {
             let before = crate::session_processes::pending_tokens(session_id).await
                 .context("This session's cleanup records could not be read, so it is not asleep. Nothing was stopped.")?;
             if let Err(e) = crate::session_processes::mark_pending(session_id).await {
-                if let Err(rollback) = crate::session_processes::unmark_new(session_id, &before).await {
-                    eprintln!("[sleep] could not roll back pending scopes for {session_id}: {rollback:#}");
-                }
-                return Err(e).context("This session's processes could not be recorded for cleanup, so it is not asleep. Nothing was stopped.");
+                // The rollback can fail on the same journal that interrupted
+                // the mark, and a mark that reached disk would then outlive
+                // this error — say so plainly instead of "nothing was
+                // stopped" (the processes were not, but scopes may remain
+                // pending for the next settle, delete or sleep).
+                let context = match crate::session_processes::unmark_new(session_id, &before).await {
+                    Ok(()) => "This session's processes could not be recorded for cleanup, so it is not asleep. Nothing was stopped.",
+                    Err(rollback) => {
+                        eprintln!("[sleep] could not roll back pending scopes for {session_id}: {rollback:#}");
+                        "This session's processes could not be recorded for cleanup, and the partial record could not be rolled back either, so it is not asleep. Anything it started may be cleaned up when it next settles, is deleted, or sleeps."
+                    }
+                };
+                return Err(e).context(context);
             }
+            marked_before = Some(before);
+        }
+
+        // Re-read the blockers after the journal work: sends and terminal
+        // keys take the lifecycle lock held above, so what changed in the
+        // meantime arrived on its own (a task notification's turn, a journal
+        // write's delay) — and changed work answers its new list, un-marked,
+        // rather than stopping under the old consent.
+        let again = self.sleep_blockers(session_id).await;
+        if !again.lines.is_empty() && again.token != snap.token {
+            #[cfg(unix)]
+            if let Some(before) = &marked_before {
+                if let Err(e) = crate::session_processes::unmark_new(session_id, before).await {
+                    eprintln!("[sleep] could not roll back pending scopes for {session_id}: {e:#}");
+                }
+            }
+            return Ok(SleepOutcome::blocked(&item, again.lines, again.token));
         }
 
         // Empty both queues before interrupting: a turn ending into the

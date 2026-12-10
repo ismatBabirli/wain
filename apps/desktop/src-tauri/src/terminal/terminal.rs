@@ -1275,27 +1275,33 @@ async fn remove(term: &Arc<Term>) {
 }
 
 /// How many of the session's terminals have work of their own running —
-/// sleep's blocker list asks before it ends them (#396) — and the live
-/// descendant pids behind that count, sorted, which is also the identity
-/// sleep's confirmation token binds to. A foreground command is the obvious
-/// half; the other is any live job under the shell, because a dev server
-/// started in the background reads as nothing at the prompt once it
-/// returns, and scoped cleanup would still kill it. `descendants` includes
-/// the shell itself, which is never work of its own.
-pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>) {
-    let shells: Vec<(bool, Option<u32>)> = of_session(session_id)
+/// sleep's blocker list asks before it ends them (#396) — with the identity
+/// behind that count: descendant pids and tracked command ids, sorted, for
+/// sleep's confirmation token. A foreground command is the obvious half;
+/// the other is any live job under the shell, because a dev server started
+/// in the background reads as nothing at the prompt once it returns, and
+/// scoped cleanup would still kill it. `descendants` includes the shell
+/// itself, which is never work of its own. Successive childless built-ins
+/// (`read` at a prompt) carry no pid to tell them apart — their command ids
+/// are what differs, so both ride along.
+pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) {
+    let shells: Vec<(Option<String>, Option<u32>)> = of_session(session_id)
         .iter()
         .map(|term| {
             let inner = lock(&term.inner);
-            (inner.command.is_some(), inner.running.as_ref().and_then(|running| running.pid))
+            (
+                inner.command.as_ref().map(|command| command.id.clone()),
+                inner.running.as_ref().and_then(|running| running.pid),
+            )
         })
         .collect();
     if shells.is_empty() {
-        return (0, Vec::new());
+        return (0, Vec::new(), Vec::new());
     }
     tokio::task::spawn_blocking(move || {
         let mut busy = 0;
         let mut pids: Vec<u32> = Vec::new();
+        let mut commands: Vec<String> = Vec::new();
         for (command, pid) in &shells {
             let mut under: Vec<u32> = pid
                 .map(|root| {
@@ -1305,14 +1311,18 @@ pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>) {
                         .collect()
                 })
                 .unwrap_or_default();
-            if *command || !under.is_empty() {
+            if command.is_some() || !under.is_empty() {
                 busy += 1;
+                if let Some(id) = command {
+                    commands.push(id.clone());
+                }
                 pids.append(&mut under);
             }
         }
         pids.sort_unstable();
         pids.dedup();
-        (busy, pids)
+        commands.sort();
+        (busy, pids, commands)
     })
     .await
     .unwrap_or_default()
@@ -1648,7 +1658,14 @@ pub fn call(
                 Ok(t) => t,
                 Err(e) => return send!(Err(e)),
             };
-            send!(input(&term, conn, a.data.as_bytes()).map(|()| Value::Null));
+            // Spawned like terminal_open: taking the lifecycle lock is async
+            // work in a synchronous dispatch.
+            let replies = replies.clone();
+            let data = a.data;
+            tokio::spawn(async move {
+                let answer = input(&term, conn, data.as_bytes()).await.map(|()| Value::Null);
+                let _ = replies.send(reply(answer));
+            });
         }
         "terminal_resize" => {
             #[derive(Deserialize)]
@@ -1768,7 +1785,13 @@ pub fn call(
 
 /// The reader's keys. Typing takes the terminal's size for this device, and
 /// their own Ctrl-C on the agent's command is the same as Stop.
-fn input(term: &Arc<Term>, conn: u64, bytes: &[u8]) -> Result<(), String> {
+///
+/// Typing takes the session's lifecycle lock, as a send does: sleep holds
+/// that lock from its blocker check to its cleanup, so keys typed meanwhile
+/// land only after the sleep — on terminals it has already ended, which
+/// refuse them — never in work the blocker list never saw.
+async fn input(term: &Arc<Term>, conn: u64, bytes: &[u8]) -> Result<(), String> {
+    let _lifecycle = crate::session_processes::lock(&term.session_id).await;
     let (moved, stop_by) = {
         let mut inner = lock(&term.inner);
         if inner.running.is_none() {

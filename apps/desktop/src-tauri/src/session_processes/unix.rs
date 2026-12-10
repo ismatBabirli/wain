@@ -534,14 +534,18 @@ async fn retry() -> Result<()> {
         .into_iter()
         .map(|item| (item.session_id, item.archived))
         .collect();
+    // Pending alone never cleans a session the index still holds awake: a
+    // mark whose sleep then failed (its rollback included) would otherwise
+    // stop that session's processes minutes later, unannounced. Settled and
+    // gone sessions are the retry loop's business; an awake session's
+    // pending scopes wait for its own settle, delete or sleep to clean.
     let ids: HashSet<_> = scopes
         .into_iter()
         .filter(|s| {
-            s.pending
-                || match index.get(&s.id) {
-                    Some(&archived) => archived,
-                    None => old_enough(&s.path(&dir)),
-                }
+            match index.get(&s.id) {
+                Some(&archived) => archived,
+                None => s.pending || old_enough(&s.path(&dir)),
+            }
         })
         .map(|s| s.id)
         .collect();
