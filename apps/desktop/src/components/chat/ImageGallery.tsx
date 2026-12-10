@@ -156,11 +156,17 @@ export function GalleryPicture({
   src,
   alt = "",
   slot,
+  warm = false,
+  imageRef,
+  onLoad,
   onError,
 }: {
   src: string;
   alt?: string;
   slot: MessageMediaSlot;
+  warm?: boolean;
+  imageRef?: RefCallback<HTMLImageElement>;
+  onLoad?: (image: HTMLImageElement) => void;
   onError?: () => void;
 }) {
   return (
@@ -172,10 +178,12 @@ export function GalleryPicture({
     >
       {/* Lazy, or every screenshot in a long chat decodes on mount at full size. */}
       <img
+        ref={imageRef}
         src={src}
         alt={alt}
-        loading="lazy"
-        decoding="async"
+        loading={warm ? "eager" : "lazy"}
+        decoding={warm ? "sync" : "async"}
+        onLoad={onLoad && ((event) => onLoad(event.currentTarget))}
         onError={onError}
         className={`${GALLERY_IMAGE_CLASS} transition-opacity hover:opacity-90`}
       />
