@@ -314,28 +314,32 @@ pub async fn set_project_collapsed(path: &str, collapsed: bool, at: Option<Strin
 
 /// The edits [`rename_project`] and [`set_project_collapsed`] make, split from
 /// the file so they can be tested. Each answers whether anything changed.
-/// The stamp a group write carries (#453 review): the caller's revision —
-/// one per user action, fanned out to every checkout — advanced past this
-/// checkout's own stamp, so a late delivery or a host clock ahead of the
-/// actor's cannot let an older action win. An explicit write stamps even
-/// when the value already matches locally: that stamp is what lets the
-/// clear outrank a stale sibling elsewhere.
-fn revision_after(existing: &Option<String>, at: &str) -> String {
-    let parse = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
-    match (existing.as_deref().and_then(parse), parse(at)) {
-        (Some(have), Some(want)) if have >= want => {
-            (have + chrono::Duration::milliseconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        }
-        (_, Some(want)) => want.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        _ => at.to_string(),
+/// The stamp a group write carries (#453 review), canonicalized: the
+/// caller's revision — one per user action, fanned out to every checkout —
+/// unchanged. A host never promotes a write past its own stamp: a delayed
+/// older action arriving after a newer one is rejected outright, so it
+/// cannot win by being restamped. Ties (two clients advancing past the
+/// same observed revision to the same millisecond) break on the payload,
+/// deterministically on every host.
+fn canonical_stamp(at: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(at) {
+        Ok(parsed) => parsed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        Err(_) => at.to_string(),
     }
 }
 
 fn rename_display(projects: &mut [Project], path: &str, name: Option<String>, at: &str) -> bool {
     let name = normalize_space(name);
+    let stamp = canonical_stamp(at);
     match projects.iter_mut().find(|p| p.path == path) {
         Some(project) => {
-            let stamp = revision_after(&project.label_at, at);
+            let accepted = match &project.label_at {
+                None => true,
+                Some(have) => stamp.as_str() > have.as_str() || (stamp == *have && name > project.display_name),
+            };
+            if !accepted {
+                return false;
+            }
             if project.display_name == name && project.label_at.as_deref() == Some(stamp.as_str()) {
                 return false;
             }
@@ -349,9 +353,16 @@ fn rename_display(projects: &mut [Project], path: &str, name: Option<String>, at
 
 fn set_collapsed(projects: &mut [Project], path: &str, collapsed: bool, at: &str) -> bool {
     let collapsed = collapsed.then_some(true);
+    let stamp = canonical_stamp(at);
     match projects.iter_mut().find(|p| p.path == path) {
         Some(project) => {
-            let stamp = revision_after(&project.collapsed_at, at);
+            let accepted = match &project.collapsed_at {
+                None => true,
+                Some(have) => stamp.as_str() > have.as_str() || (stamp == *have && collapsed > project.collapsed),
+            };
+            if !accepted {
+                return false;
+            }
             if project.collapsed == collapsed && project.collapsed_at.as_deref() == Some(stamp.as_str()) {
                 return false;
             }
@@ -757,17 +768,22 @@ mod tests {
 
         assert!(rename_display(&mut projects, "/a", Some(" Wain app ".into()), "2026-12-01T00:00:00Z"));
         assert_eq!(projects[0].display_name.as_deref(), Some("Wain app"));
-        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-01T00:00:00.000Z"));
         // Rewriting the same value still stamps: the stamp is what lets an
         // explicit clear on this checkout outrank a stale sibling.
         assert!(rename_display(&mut projects, "/a", Some("Wain app".into()), "2026-12-02T00:00:00Z"));
         assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-02T00:00:00.000Z"));
-        // A revision from a clock behind this checkout's stamp advances past it.
-        assert!(rename_display(&mut projects, "/a", Some("Wain app".into()), "2026-12-01T00:00:00Z"));
-        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-02T00:00:00.001Z"));
+        // A delayed older action is rejected, never promoted above the stamp.
+        assert!(!rename_display(&mut projects, "/a", Some("Old name".into()), "2026-12-01T00:00:00Z"));
+        assert_eq!(projects[0].display_name.as_deref(), Some("Wain app"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-02T00:00:00.000Z"));
+        // Same revision, greater payload wins the tie; lesser is rejected.
+        assert!(rename_display(&mut projects, "/a", Some("Zebra".into()), "2026-12-02T00:00:00Z"));
+        assert!(!rename_display(&mut projects, "/a", Some("Apple".into()), "2026-12-02T00:00:00Z"));
+        assert_eq!(projects[0].display_name.as_deref(), Some("Zebra"));
         assert!(rename_display(&mut projects, "/a", Some("  ".into()), "2026-12-03T00:00:00Z"));
         assert_eq!(projects[0].display_name, None);
-        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-03T00:00:00Z"));
+        assert_eq!(projects[0].label_at.as_deref(), Some("2026-12-03T00:00:00.000Z"));
         assert!(!rename_display(&mut projects, "/missing", Some("x".into()), "2026-12-03T00:00:00Z"));
         assert_eq!(projects[1].display_name, None);
     }
@@ -779,9 +795,12 @@ mod tests {
         assert!(set_collapsed(&mut projects, "/b", true, "2026-12-01T00:00:00Z"));
         assert_eq!(projects[0].collapsed, None);
         assert_eq!(projects[1].collapsed, Some(true));
-        assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-01T00:00:00.000Z"));
         // Restamping the same value still advances the stamp.
         assert!(set_collapsed(&mut projects, "/b", true, "2026-12-02T00:00:00Z"));
+        // A delayed older expand is rejected, not promoted above the stamp.
+        assert!(!set_collapsed(&mut projects, "/b", false, "2026-12-01T00:00:00Z"));
+        assert_eq!(projects[1].collapsed, Some(true));
         assert!(set_collapsed(&mut projects, "/b", false, "2026-12-03T00:00:00Z"));
         assert_eq!(projects[1].collapsed, None);
         assert_eq!(projects[1].collapsed_at.as_deref(), Some("2026-12-03T00:00:00.000Z"));
