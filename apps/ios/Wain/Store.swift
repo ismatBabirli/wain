@@ -1271,7 +1271,7 @@ final class Store {
         // A reply sampled before another client's write loses to the event
         // that write already applied: applying it would put that dismissal
         // back. Untouched, its own event still carries this write (#451).
-        guard dismissalEpochs[key] == epoch else { return }
+        guard (dismissalEpochs[key] ?? 0) == epoch else { return }
         // A reply arriving before its session_changed is the live write here:
         // bump the epoch now, or the event sees equal URLs and skips its bump.
         if items[key]?.dismissedPrs != prs {

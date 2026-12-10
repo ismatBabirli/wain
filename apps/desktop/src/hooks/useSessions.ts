@@ -2297,6 +2297,10 @@ const applyDismissedPrs = (sessionId: string, dismissedPrs: DismissedPr[], write
   // whose event already applied here: the event's list is newer-or-equal
   // and stands, or this older whole list would put its dismissal back.
   if (writesAt !== undefined && (indexWrites.get(sessionId) ?? 0) !== writesAt) return;
+  // This reply is now the newest write applied here: bump the counter a
+  // list read in flight compares against, or its sampled rows overwrite
+  // this list before the write's own event arrives (#451).
+  indexWrites.set(sessionId, (indexWrites.get(sessionId) ?? 0) + 1);
   const held = latestIndexRef.current.get(sessionId);
   if (held) latestIndexRef.current.set(sessionId, { ...held, dismissedPrs });
   noteDismissed(sessionId, dismissedPrs.map((d) => d.url));
