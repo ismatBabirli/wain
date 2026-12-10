@@ -358,6 +358,10 @@ struct Sub {
     /// Enter stamps, so CommandStart can match what the shell runs. Ordinary
     /// typing sends text and Enter in separate frames.
     line: Vec<u8>,
+    /// The accumulator could not reconstruct `line` exactly (an escape or
+    /// control sequence edited it in ways not modelled here, or it passed
+    /// the cap): its submission must never be ack-matched by guess.
+    line_unknown: bool,
 }
 
 struct Running {
@@ -375,11 +379,21 @@ struct Running {
 /// command runs. `conn`/`generation` say whose subscription queued the
 /// line: once that subscription is gone (or turned), an undelivered entry
 /// can never be written and stops counting at once.
+/// How long a delivered submission stays visible once the shell could first
+/// consume it: an instant command can be over before the poll ever shows a
+/// foreground, and five seconds of doubt is cheaper than killing work the
+/// blocker list never showed.
+const SUBMITTED_FRESH: Duration = Duration::from_secs(5);
+
 struct Submitted {
     seq: u64,
     delivered: Option<Instant>,
     conn: u64,
     generation: u64,
+    /// The accumulator could not reconstruct this line exactly (an escape or
+    /// control sequence edited it in ways we do not model, or it overflowed
+    /// the cap): its text must never match a CommandStart by guess.
+    unknown: bool,
     /// The line as submitted (capped), matched against the command the shell
     /// acknowledges: a blank Enter's entry must never retire a real line's.
     text: String,
@@ -575,7 +589,7 @@ impl Inner {
     /// entries are exactly the frames already waiting in the input worker,
     /// so evicting one would hide work its frame still holds — delivered
     /// ones leave by acknowledgement or expiry in `busy_terminals`.
-    fn stamp_submitted(&mut self, delivered: bool, conn: u64, generation: u64, text: &str) -> u64 {
+    fn stamp_submitted(&mut self, delivered: bool, conn: u64, generation: u64, text: &str, unknown: bool) -> u64 {
         self.submitted_seq += 1;
         let seq = self.submitted_seq;
         self.submitted.push_back(Submitted {
@@ -583,9 +597,43 @@ impl Inner {
             delivered: delivered.then(Instant::now),
             conn,
             generation,
+            unknown,
             text: text.chars().take(128).collect(),
         });
         seq
+    }
+
+    /// Whether a submitted line can still become work: queued entries never
+    /// expire except when their subscription is gone, delivered ones expire
+    /// once the shell has been able to consume them for a full window —
+    /// measured from the last prompt-ready moment after delivery, so the
+    /// gap between a command's exit and its next prompt (precmd hooks) is
+    /// still unable-to-consume time, not expiry time.
+    fn submitted_visible(&self, entry: &Submitted) -> bool {
+        match entry.delivered {
+            None => self
+                .subs
+                .get(&entry.conn)
+                .is_some_and(|sub| sub.generation == entry.generation),
+            Some(at) => {
+                self.command.is_some()
+                    || at.elapsed() < SUBMITTED_FRESH
+                    || self.ready_at.is_none_or(|ready| ready < at || ready.elapsed() < SUBMITTED_FRESH)
+            }
+        }
+    }
+
+    /// Drops submissions that can no longer become work, so an idle shell's
+    /// history does not accumulate. Called from the poll and from sleep's
+    /// blocker snapshot — one predicate, both readers.
+    fn prune_submitted(&mut self) {
+        let flags: Vec<bool> = self.submitted.iter().map(|entry| self.submitted_visible(entry)).collect();
+        let mut idx = 0;
+        self.submitted.retain(|_| {
+            let keep = flags[idx];
+            idx += 1;
+            keep
+        });
     }
 
     /// Drops a rejected frame's submissions, so a stale Enter never reads as
@@ -617,10 +665,14 @@ impl Inner {
         // entry whose text it is. A blank Enter ahead of it submitted no
         // command and retires nothing here — it expires on its own in
         // busy_terminals — so it can never consume a real line's identity.
-        // No match (a process name, not the line, on an unintegrated shell)
-        // falls back to the oldest delivered entry, in submission order.
+        // Entries whose line the accumulator could not reconstruct exactly
+        // (shell editing it never modelled) are never matched by guess: they
+        // leave by expiry, and the fallback skips them too. No match at all
+        // (a process name, not the line, on an unintegrated shell) falls
+        // back to the oldest delivered known entry, in submission order.
         let matched = self.submitted.iter().position(|entry| {
             entry.delivered.is_some()
+                && !entry.unknown
                 && (entry.text == text || (entry.text.len() >= 128 && text.starts_with(&entry.text)))
         });
         match matched {
@@ -628,8 +680,12 @@ impl Inner {
                 self.submitted.remove(pos);
             }
             None => {
-                if self.submitted.front().is_some_and(|entry| entry.delivered.is_some()) {
-                    self.submitted.pop_front();
+                if let Some(pos) = self
+                    .submitted
+                    .iter()
+                    .position(|entry| entry.delivered.is_some() && !entry.unknown)
+                {
+                    self.submitted.remove(pos);
                 }
             }
         }
@@ -1389,44 +1445,13 @@ async fn remove(term: &Arc<Term>) {
 /// (`read` at a prompt) carry no pid to tell them apart — their command ids
 /// are what differs, so both ride along.
 pub async fn busy_terminals(session_id: &str) -> (usize, Vec<u32>, Vec<String>) {
-    // A submitted line the poll has not acknowledged yet counts while it is
-    // fresh: the poll runs twice a second, and an instant command can be
-    // over before it ever shows a foreground — five seconds of doubt from
-    // when the shell could first consume the line is cheaper than killing
-    // work the blocker list never showed.
-    const SUBMITTED_FRESH: Duration = Duration::from_secs(5);
     let shells: Vec<(String, Option<String>, Option<String>, Vec<u64>, Option<u32>)> = of_session(session_id)
         .iter()
         .map(|term| {
             let mut inner = lock(&term.inner);
-            // Visible while it can still become work: queued entries never
-            // expire — however long the lock wait ahead of them — except
-            // once their subscription is gone, when they can never be
-            // written; delivered ones expire only once the shell has been
-            // able to consume them for a full window — measured from when
-            // it last became idle, not from delivery behind a running
-            // command, whose hooks can lag its exit. Expired entries are
-            // pruned here, so a stale blank line at the front can never
+            // Pruned here, so a stale blank line at the front can never
             // consume a later command's acknowledgement.
-            let busy_command = inner.command.is_some();
-            let idle_fresh = inner.ready_at.is_some_and(|at| at.elapsed() < SUBMITTED_FRESH);
-            let flags: Vec<bool> = inner
-                .submitted
-                .iter()
-                .map(|entry| match entry.delivered {
-                    None => inner
-                        .subs
-                        .get(&entry.conn)
-                        .is_some_and(|sub| sub.generation == entry.generation),
-                    Some(at) => busy_command || idle_fresh || at.elapsed() < SUBMITTED_FRESH,
-                })
-                .collect();
-            let mut idx = 0;
-            inner.submitted.retain(|_| {
-                let keep = flags[idx];
-                idx += 1;
-                keep
-            });
+            inner.prune_submitted();
             (
                 term.id.clone(),
                 inner.command.as_ref().map(|command| command.id.clone()),
@@ -1565,6 +1590,7 @@ async fn poll() {
             let mut fx = Effects::default();
             {
                 let mut inner = lock(&term.inner);
+                inner.prune_submitted();
                 let id = term.id.clone();
                 if !inner.integrated {
                     match (probe.foreground, inner.command.is_some()) {
@@ -1601,6 +1627,14 @@ async fn poll() {
                 }
             }
             term.apply(fx);
+        }
+        // Ended terminals keep no submissions: nothing they held can become
+        // work, and the deque would otherwise outlive its shell.
+        for term in lock(&TERMS).values() {
+            let mut inner = lock(&term.inner);
+            if inner.running.is_none() {
+                inner.submitted.clear();
+            }
         }
         if !busy.is_empty() {
             crate::idle::touch(crate::idle::Kind::Terminal);
@@ -1728,6 +1762,16 @@ fn queue_input(
     // acknowledged, and can be stopped, separately.
     let (generation, seqs) = {
         let mut inner = lock(&term.inner);
+        // Backpressure at admission rather than eviction after it: frame
+        // bytes only exist in memory once queued, and each carries its
+        // submissions, so refusing here bounds both by the same count a
+        // sleep would have to report.
+        const QUEUED_LIMIT: usize = 128;
+        if inner.submitted.iter().filter(|entry| entry.delivered.is_none()).count() >= QUEUED_LIMIT {
+            drop(inner);
+            let _ = replies.send(reply(Err("Too much input is queued for this terminal. Try again in a moment.".into())));
+            return;
+        }
         let generation = inner.subs.get(&conn).map_or(0, |sub| sub.generation);
         // One stamp per submitted line: a line ending outside a bracketed
         // paste. Paste newlines are text still being edited — the Enter
@@ -1737,6 +1781,7 @@ fn queue_input(
         // and Enter separately, so the Enter frame alone stamps empty. The
         // accumulated bytes are what CommandStart will report.
         let mut line: Vec<u8> = inner.subs.get(&conn).map_or_else(Vec::new, |sub| sub.line.clone());
+        let mut unknown = inner.subs.get(&conn).is_some_and(|sub| sub.line_unknown);
         let mut seqs = Vec::new();
         let mut i = 0;
         while i < data.len() {
@@ -1757,11 +1802,14 @@ fn queue_input(
                     if paste {
                         if line.len() < 512 {
                             line.push(b'\n');
+                        } else {
+                            unknown = true;
                         }
                     } else {
                         let text = String::from_utf8_lossy(&line);
-                        seqs.push(inner.stamp_submitted(false, conn, generation, &text));
+                        seqs.push(inner.stamp_submitted(false, conn, generation, &text, unknown));
                         line.clear();
+                        unknown = false;
                     }
                     i += 1;
                 }
@@ -1770,34 +1818,60 @@ fn queue_input(
                     if paste {
                         if !following && line.len() < 512 {
                             line.push(b'\n');
+                        } else if !following {
+                            unknown = true;
                         }
                     } else {
                         let text = String::from_utf8_lossy(&line);
-                        seqs.push(inner.stamp_submitted(false, conn, generation, &text));
+                        seqs.push(inner.stamp_submitted(false, conn, generation, &text, unknown));
                         line.clear();
+                        unknown = false;
                     }
                     i += if following { 2 } else { 1 };
                 }
-                0x03 => {
+                // Ctrl-C and Ctrl-U both discard the line being edited.
+                0x03 | 0x15 => {
                     line.clear();
+                    unknown = false;
                     i += 1;
                 }
                 0x7f | 0x08 => {
                     line.pop();
                     i += 1;
                 }
-                b if b >= 0x20 || b >= 0x80 => {
+                0x1b => {
+                    // An escape sequence editing the line in ways not modelled
+                    // here: the reconstructed text may be wrong, so say so and
+                    // never ack-match this line by guess.
+                    unknown = true;
+                    i += 1;
+                }
+                b'\t' => {
                     if line.len() < 512 {
-                        line.push(b);
+                        line.push(b'\t');
+                    } else {
+                        unknown = true;
                     }
                     i += 1;
                 }
-                _ => i += 1,
+                b if b >= 0x20 => {
+                    if line.len() < 512 {
+                        line.push(b);
+                    } else {
+                        unknown = true;
+                    }
+                    i += 1;
+                }
+                _ => {
+                    unknown = true;
+                    i += 1;
+                }
             }
         }
         if let Some(sub) = inner.subs.get_mut(&conn) {
             sub.paste = paste;
             sub.line = line;
+            sub.line_unknown = unknown;
         }
         (generation, seqs)
     };
@@ -1896,16 +1970,16 @@ pub fn call(
                 // refresh landing inside a paste does not turn the paste's
                 // remaining newlines into submissions. Only a fresh
                 // attachment mints a generation.
-                let (generation, paste, line) = match inner.subs.get(&conn) {
-                    Some(sub) => (sub.generation, sub.paste, sub.line.clone()),
+                let (generation, paste, line, line_unknown) = match inner.subs.get(&conn) {
+                    Some(sub) => (sub.generation, sub.paste, sub.line.clone(), sub.line_unknown),
                     None => {
                         inner.next_generation += 1;
-                        (inner.next_generation, false, Vec::new())
+                        (inner.next_generation, false, Vec::new(), false)
                     }
                 };
                 inner.subs.insert(
                     conn,
-                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste, line },
+                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste, line, line_unknown },
                 );
                 let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
                 let info = inner.info(&term.id);
@@ -2353,7 +2427,7 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
             {
                 // Delivered on stamp: type_in holds the lifecycle lock to the
                 // write below, so no queued-wait precedes it.
-                lock(&term.inner).stamp_submitted(true, 0, 0, line);
+                lock(&term.inner).stamp_submitted(true, 0, 0, line, false);
             }
             term.write(b"\r")?;
         }
