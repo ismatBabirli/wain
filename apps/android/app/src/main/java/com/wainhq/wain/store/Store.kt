@@ -980,11 +980,18 @@ class Store(private val context: Context) {
     /** One revision for a whole group action (#453 review): now, advanced
      * past every stamp the group already carries. The server stamps past
      * its own again on receipt, so no host clock can let an older action win. */
+    /** Revisions already handed out this session, per group (#453 review):
+     * two edits in flight must not share one, or the tie-break would let
+     * the earlier intent win over the later. */
+    private val issuedGroupRevisions = mutableMapOf<String, Instant>()
+
     private fun nextGroupRevision(key: String): String {
         var now = Instant.now()
         val newest = checkouts(key).flatMap { listOf(it.second.labelAt, it.second.collapsedAt) }
             .filterNotNull().mapNotNull { runCatching { Instant.parse(it) }.getOrNull() }.maxOrNull()
         if (newest != null && !now.isAfter(newest)) now = newest.plusMillis(1)
+        issuedGroupRevisions[key]?.let { if (!now.isAfter(it)) now = it.plusMillis(1) }
+        issuedGroupRevisions[key] = now
         return now.toString()
     }
 

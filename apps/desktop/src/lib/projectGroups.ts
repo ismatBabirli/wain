@@ -124,24 +124,36 @@ export function byteCompare(a: string, b: string): number {
   return ea.length - eb.length;
 }
 
+/// Instant milliseconds for a stamp, or NaN unless it is RFC3339 — the
+/// only format the server accepts. Date.parse alone also takes bare years
+/// and other shapes a malformed cache entry could carry.
+export function parseStamp(at: string | undefined): number {
+  if (!at || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(at)) return NaN;
+  return Date.parse(at);
+}
+
+/// Revisions already handed out this session, per group (#453 review): two
+/// edits submitted before the first reply must not share a revision, or
+/// the server tie-break would let the earlier intent win over the later.
+const issuedRevisions = new Map<string, number>();
+
 /// One revision for a whole group action (#453 review): now, advanced past
-/// every stamp this group already carries, so all checkouts the write fans
-/// out to stamp the same revision and no host's clock can let an older
-/// action win. The server advances past its own stamp again on receipt.
+/// every stamp this group already carries and every revision already
+/// issued for it, so all checkouts the write fans out to stamp the same
+/// revision and no host's clock can let an older action win.
 export function nextGroupRevision(projects: Project[], key: string): string {
-  // By parsed instant, malformed ignored: the largest raw string can be an
-  // offset-formatted or garbage stamp that ranks below a valid UTC one.
   let newestMs = -Infinity;
   for (const p of projects) {
     if (projectKey(p) !== key) continue;
     for (const at of [p.labelAt, p.collapsedAt]) {
-      if (!at) continue;
-      const ms = Date.parse(at);
+      const ms = parseStamp(at);
       if (!Number.isNaN(ms) && ms > newestMs) newestMs = ms;
     }
   }
-  const now = Date.now();
-  return new Date(newestMs >= now ? newestMs + 1 : now).toISOString();
+  const issued = issuedRevisions.get(key) ?? -Infinity;
+  const ms = Math.max(Date.now(), newestMs === -Infinity ? -Infinity : newestMs + 1, issued + 1);
+  issuedRevisions.set(key, ms);
+  return new Date(ms).toISOString();
 }
 
 /// A group's label and collapsed state are filed per checkout (#453), so a copy
@@ -163,9 +175,7 @@ export function inheritGroupPrefs(projects: Project[]): Project[] {
     let best: Project | undefined;
     let bestMs = NaN;
     for (const s of sibs) {
-      const at = atOf(s);
-      if (!at) continue;
-      const ms = Date.parse(at);
+      const ms = parseStamp(atOf(s));
       if (Number.isNaN(ms)) continue;
       if (!best || ms > bestMs || (ms === bestMs && payloadGt(payloadOf(s), payloadOf(best)))) {
         best = s;

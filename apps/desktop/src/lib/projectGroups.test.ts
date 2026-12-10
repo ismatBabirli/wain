@@ -185,6 +185,17 @@ describe("inheritGroupPrefs", () => {
     expect(Date.parse(revision)).toBe(Date.parse("2099-01-01T01:00:00Z") + 1);
   });
 
+  it("ignores non-RFC3339 stamps and reserves each issued revision", () => {
+    const other = "github.com/a/reserved";
+    const bogus = checkout("/code/wain", { remote: other, displayName: "Bogus", labelAt: "2100" });
+    const valid = checkout(qualify("/srv/wain", "box"), { remote: other, displayName: "Fresh", labelAt: "2099-01-01T01:00:00Z" });
+    expect(inheritGroupPrefs([bogus, valid])[0].displayName).toBe("Fresh");
+    const first = nextGroupRevision([bogus, valid], other);
+    const second = nextGroupRevision([bogus, valid], other);
+    expect(Date.parse(first)).toBe(Date.parse("2099-01-01T01:00:00Z") + 1);
+    expect(Date.parse(second)).toBe(Date.parse(first) + 1);
+  });
+
   it("leaves an unrenamed, expanded project as it was", () => {
     expect(inheritGroupPrefs([here])[0]).toBe(here);
     expect(displayNameOf(here)).toBe("wain");
