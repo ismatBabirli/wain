@@ -394,6 +394,11 @@ struct Submitted {
     /// Handed to the PTY writer channel: deliverable even if the reader
     /// subscription that queued it has since gone.
     handed: bool,
+    /// Order this frame reached the PTY writer — the order the shell
+    /// receives lines in, which stamp-creation order is not (a queued
+    /// reader frame can be stamped before an agent frame that writes
+    /// first). Acknowledgements retire by this order.
+    write_order: Option<u64>,
     conn: u64,
     generation: u64,
     /// The accumulator could not reconstruct this line exactly (an escape or
@@ -447,6 +452,14 @@ struct Inner {
     /// when lines are queued into a busy shell.
     submitted: std::collections::VecDeque<Submitted>,
     submitted_seq: u64,
+    /// Last PTY-write order handed out; see `Submitted::write_order`.
+    write_seq: u64,
+    /// The PTY writer thread failed and closed admission: no further frame
+    /// may enter its channel (a send racing the drain would be lost).
+    writer_closed: bool,
+    /// Pending's own stamp was dropped (write failure) with none left
+    /// carrying its id: the poll settles it instead of pinning forever.
+    pending_orphaned: bool,
     /// When the shell last became ready to consume a line — its next prompt
     /// drawn, not merely the previous command's exit (precmd hooks run
     /// between the two): a delivered line's freshness window runs from
@@ -624,6 +637,7 @@ impl Inner {
             delivered: delivered.then(Instant::now),
             stamped: Instant::now(),
             handed: false,
+            write_order: None,
             conn,
             generation,
             unknown,
@@ -640,6 +654,14 @@ impl Inner {
     /// gap between a command's exit and its next prompt (precmd hooks) is
     /// still unable-to-consume time, not expiry time.
     fn submitted_visible(&self, entry: &Submitted) -> bool {
+        // Pending's own stamp never expires out from under it: the poll
+        // resolves pending from this entry's delivery state, however long
+        // since delivery — expiring it first would pin pending forever.
+        if entry.agent_id.is_some()
+            && self.pending.as_ref().is_some_and(|p| entry.agent_id.as_deref() == Some(&p.id))
+        {
+            return true;
+        }
         match entry.delivered {
             // Cancellable only while still in the reader's queue: conn 0 is
             // a direct agent write, and a handed entry rides the PTY writer
@@ -691,7 +713,22 @@ impl Inner {
     /// running work once its frame is refused.
     fn drop_submitted(&mut self, seqs: &[u64]) {
         if !seqs.is_empty() {
+            let dropped_pending = self.pending.as_ref().is_some_and(|p| {
+                self.submitted
+                    .iter()
+                    .any(|entry| seqs.contains(&entry.seq) && entry.agent_id.as_deref() == Some(&p.id))
+            });
             self.submitted.retain(|entry| !seqs.contains(&entry.seq));
+            if dropped_pending
+                && self.pending.as_ref().is_some_and(|p| {
+                    !self
+                        .submitted
+                        .iter()
+                        .any(|entry| entry.agent_id.as_deref() == Some(&p.id))
+                })
+            {
+                self.pending_orphaned = true;
+            }
         }
     }
 
@@ -737,26 +774,44 @@ impl Inner {
                     !entry.unknown
                         && (entry.text == *ack || (entry.text.len() >= 128 && ack.starts_with(&entry.text)))
                 };
-                // Delivered matches first, then handed ones: the output pump
-                // can process CommandStart before the writer thread records
-                // delivery (write+flush precedes its callback), and that ack
-                // is still this line's — leaving it would strand it as a
-                // phantom blocker after the command it started has finished.
-                // Only handed entries qualify: a frame still queued in the
-                // reader worker has not reached the PTY, so this start
-                // cannot be its, however equal the text.
-                self.submitted
-                    .iter()
-                    .position(|entry| entry.delivered.is_some() && textual(entry))
-                    .or_else(|| self.submitted.iter().position(|entry| entry.handed && textual(entry)))
+                // Delivered matches first, then ones the writer has begun:
+                // the output pump can process CommandStart before the
+                // writer thread records delivery (write+flush precedes its
+                // callback), and that ack is still this line's — leaving it
+                // would strand it as a phantom blocker after the command it
+                // finished. Only write-ordered entries qualify: a frame
+                // still queued in a worker has not reached the PTY, so this
+                // start cannot be its, however equal the text. Within each
+                // class the earliest PTY write wins — stamp order is not
+                // write order (a queued reader stamp can precede an agent
+                // frame that writes first).
+                let earliest = |delivered: bool| {
+                    self.submitted
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            textual(entry)
+                                && if delivered {
+                                    entry.delivered.is_some()
+                                } else {
+                                    entry.write_order.is_some()
+                                }
+                        })
+                        .min_by_key(|(_, entry)| entry.write_order.unwrap_or(u64::MAX))
+                        .map(|(i, _)| i)
+                };
+                earliest(true).or_else(|| earliest(false))
             })
         } else {
-            // FIFO, skipping known-empty lines: a blank Enter starts no
-            // command, so it cannot be the one this foreground process is,
-            // however fresh it sits ahead of a real line.
+            // Write order, skipping known-empty lines: a blank Enter starts
+            // no command, so it cannot be the one this foreground process
+            // is, however fresh it sits ahead of a real line.
             self.submitted
                 .iter()
-                .position(|entry| entry.delivered.is_some() && !(entry.text.is_empty() && !entry.unknown))
+                .enumerate()
+                .filter(|(_, entry)| entry.write_order.is_some() && !(entry.text.is_empty() && !entry.unknown))
+                .min_by_key(|(_, entry)| entry.write_order.unwrap_or(u64::MAX))
+                .map(|(i, _)| i)
         };
         let matched_agent = matched.and_then(|pos| self.submitted[pos].agent_id.clone());
         // Pending attaches to its own start only, correlated through the
@@ -779,7 +834,7 @@ impl Inner {
                         && ack_text.is_none()
                         && self.submitted.iter().any(|entry| {
                             entry.agent_id.as_deref() == Some(pid.as_str())
-                                && (entry.delivered.is_some() || entry.handed)
+                                && (entry.delivered.is_some() || entry.write_order.is_some())
                         }))
             }
             _ => false,
@@ -808,7 +863,14 @@ impl Inner {
                 // start carries only a process name, so FIFO order is all
                 // there is: the oldest delivered entry is the one that started.
                 if !self.integrated && ack_text.is_none() {
-                    if let Some(pos) = self.submitted.iter().position(|entry| entry.delivered.is_some()) {
+                    let oldest = self
+                        .submitted
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.write_order.is_some())
+                        .min_by_key(|(_, entry)| entry.write_order.unwrap_or(u64::MAX))
+                        .map(|(i, _)| i);
+                    if let Some(pos) = oldest {
                         self.submitted.remove(pos);
                     }
                 }
@@ -1036,8 +1098,28 @@ impl Inner {
     }
 
     fn write_seqs(&self, bytes: &[u8], seqs: &[u64], reserved: usize) -> Result<()> {
+        // Checked under the same lock every caller holds here: once the
+        // writer thread has failed and closed admission, a send into its
+        // channel could still succeed into a receiver about to drop, with
+        // no delivery or failure bookkeeping ever seeing it.
+        if self.writer_closed {
+            anyhow::bail!("this terminal's writer has closed");
+        }
         let running = self.running.as_ref().context("this terminal has ended")?;
         running.input.send((seqs.to_vec(), bytes.to_vec(), reserved)).ok().context("this terminal has ended")
+    }
+
+    /// Assigns PTY-write order to a frame the writer thread has taken from
+    /// the channel: the single writer thread makes this the order bytes
+    /// reach the shell, for reader-queued and direct agent frames alike.
+    fn writer_started(&mut self, seqs: &[u64]) {
+        for entry in self.submitted.iter_mut().filter(|entry| seqs.contains(&entry.seq)) {
+            if entry.write_order.is_none() {
+                self.write_seq += 1;
+                entry.write_order = Some(self.write_seq);
+            }
+            entry.handed = true;
+        }
     }
 
     /// Marks submitted lines delivered when the PTY writer actually writes
@@ -1271,8 +1353,17 @@ impl Term {
     /// otherwise they read as sleep blockers for a shell that never saw them.
     fn writer_failed(&self, seqs: &[u64], reserved: usize) {
         let mut inner = lock(&self.inner);
+        // First failure closes admission (see `write_seqs`); the writer
+        // thread then drains the channel, and every send already in it is
+        // drained through here too.
+        inner.writer_closed = true;
         inner.drop_submitted(seqs);
         inner.queued_bytes = inner.queued_bytes.saturating_sub(reserved);
+    }
+
+    /// Marks a frame taken by the PTY writer thread: next write order.
+    fn writer_started(&self, seqs: &[u64]) {
+        lock(&self.inner).writer_started(seqs);
     }
 }
 
@@ -1423,6 +1514,9 @@ impl Term {
                 user_typed: false,
                 submitted: Default::default(),
                 submitted_seq: 0,
+                write_seq: 0,
+                writer_closed: false,
+                pending_orphaned: false,
                 ready_at: None,
                 no_prompt_end: false,
                 prompt_cycle_open: false,
@@ -1779,6 +1873,25 @@ async fn poll() {
                 let mut inner = lock(&term.inner);
                 inner.prune_submitted();
                 let id = term.id.clone();
+                // Pending whose stamp was dropped (a failed write) with
+                // none left carrying its id: settle it as a finished agent
+                // command, or it pins sleep and its waiters forever.
+                if inner.pending_orphaned && inner.pending.is_some() && inner.command.is_none() {
+                    inner.pending_orphaned = false;
+                    let pending = inner.pending.take();
+                    if let Some(pending) = pending {
+                        inner.agent = Some(AgentActivity { state: AgentState::Running, command: Some(pending.text.clone()) });
+                        inner.command = Some(Command {
+                            id: uuid::Uuid::now_v7().to_string(),
+                            text: pending.text,
+                            by: Who::Agent,
+                            since: (Instant::now(), now_rfc3339()),
+                            agent_id: Some(pending.id),
+                            start_at: inner.end,
+                        });
+                        inner.finish_command(&id, None, &mut fx);
+                    }
+                }
                 if !inner.integrated {
                     match (probe.foreground, inner.command.is_some()) {
                         (Some(name), false) => inner.start_command(Some(name), &mut fx),

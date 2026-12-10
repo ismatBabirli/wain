@@ -238,6 +238,7 @@ pub(super) fn write_loop(
 ) {
     std::thread::spawn(move || {
         while let Ok((seqs, bytes, reserved)) = inputs.recv() {
+            term.writer_started(&seqs);
             let write_started = std::time::Instant::now();
             if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
                 term.writer_failed(&seqs, reserved);

@@ -2321,12 +2321,15 @@ const setSessionFlags = async (
 const applySleepOutcome = (sessionId: string, outcome: SleepOutcome): boolean => {
   const item = outcome.item;
   if (!item) return false;
-  // The newest of the synchronous map and the rendered rows: a list read
-  // can supply a newer row than any write this client applied (t3 rendered
-  // over a t1 map entry), and preferring either source alone loses to the
-  // other one's newer reading.
+  // The newest of the synchronous map, the latest applied row and the
+  // rendered rows: a list read writes `latestIndexRef` synchronously but
+  // renders a frame later, and a wake arriving that way (t3 in the ref,
+  // t1 in the map and rows) must still beat an older sleep reply landing
+  // in the gap. Preferring any one source alone loses to another's newer
+  // reading.
   const candidates = [
     indexModifiedRef.current.get(sessionId),
+    latestIndexRef.current.get(sessionId)?.modified,
     sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId)?.modified,
   ].filter((m): m is string => m !== undefined);
   const newest = candidates.length ? candidates.reduce((a, b) => (a < b ? b : a)) : undefined;
