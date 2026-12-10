@@ -1752,7 +1752,7 @@ export default function Sidebar({
           {runs.flatMap((group, index) => {
             const folded = (group.kind === "project" || group.kind === "drafts") && group.collapsed;
             return [
-            index > 0 && <div key={`gap ${groupKeys[index]}`} aria-hidden className="h-4 shrink-0" />,
+            index > 0 && <div key={`gap ${groupKeys[index]}`} aria-hidden className="h-2 shrink-0" />,
             ...(folded
               ? []
               : group.kind === "drafts"
@@ -1977,7 +1977,7 @@ export default function Sidebar({
               // flex column shrinks to nothing the moment the list overflows,
               // so the break between runs vanished on exactly the long sidebar
               // it exists for. Every row beside it is held up by its own `min-h`.
-              index > 0 && <div key={`gap ${key}`} aria-hidden className="h-4 shrink-0" />,
+              index > 0 && <div key={`gap ${key}`} aria-hidden className="h-2 shrink-0" />,
 
               // Where a dragged header would land (#453).
               gkey !== null &&
