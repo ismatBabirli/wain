@@ -525,6 +525,10 @@ export function useSessions() {
     const rememberPick = (pick: UnsentPick) => {
       if (!selectedSessionId) return;
       unsentPicks.current.set(selectedSessionId, { ...unsentPicks.current.get(selectedSessionId), ...pick });
+      // An explicit stance choice is newer than any send still in flight:
+      // expire its submitted marker so a delayed event cannot discard this
+      // pick merely for naming the stance an old send happened to carry.
+      if (pick.permissionMode !== undefined) submittedStance.current.delete(selectedSessionId);
     };
     /// A catch handler for a *session-scoped* action starting now. Reports into
     /// the slot only while the reader has not navigated since — taken at the
@@ -1400,6 +1404,7 @@ const handleSendMsg = async (
       if (unsentPicks.current.get(sessionId) === sentPick) {
         if (sentPick?.efforts) unsentPicks.current.set(sessionId, { efforts: sentPick.efforts });
         else unsentPicks.current.delete(sessionId);
+        submittedStance.current.delete(sessionId);
       }
       // Only onto the agent the row already names: the agent itself moves on
       // the server's word (`session_changed`, `agent_switched`), never on this

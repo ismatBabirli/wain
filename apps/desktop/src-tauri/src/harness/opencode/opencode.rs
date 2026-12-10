@@ -638,22 +638,27 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
     // nearest-first (the walk from the session upward, root applied last),
     // then the custom config dir; later sources win per action. Both project
     // walks stop at the worktree root — a parent outside it is not loaded.
-    let mut chain: Vec<&std::path::Path> = Vec::new();
-    for anc in std::path::Path::new(session_cwd).ancestors() {
-        chain.push(anc);
-        if anc.join(".git").exists() {
-            break;
+    // With project config disabled, neither project walk loads at all.
+    let project_disabled =
+        std::env::var("OPENCODE_DISABLE_PROJECT_CONFIG").is_ok_and(|v| !v.is_empty());
+    if !project_disabled {
+        let mut chain: Vec<&std::path::Path> = Vec::new();
+        for anc in std::path::Path::new(session_cwd).ancestors() {
+            chain.push(anc);
+            if anc.join(".git").exists() {
+                break;
+            }
         }
-    }
-    let ancestors: Vec<&std::path::Path> = chain;
-    for anc in ancestors.iter().rev() {
-        for name in ["opencode.json", "opencode.jsonc"] {
-            paths.push(anc.join(name));
+        let ancestors: Vec<&std::path::Path> = chain;
+        for anc in ancestors.iter().rev() {
+            for name in ["opencode.json", "opencode.jsonc"] {
+                paths.push(anc.join(name));
+            }
         }
-    }
-    for anc in ancestors.iter() {
-        for name in ["opencode.json", "opencode.jsonc"] {
-            paths.push(anc.join(".opencode").join(name));
+        for anc in ancestors.iter() {
+            for name in ["opencode.json", "opencode.jsonc"] {
+                paths.push(anc.join(".opencode").join(name));
+            }
         }
     }
     // The home-level `.opencode` directory loads after the project walk.
