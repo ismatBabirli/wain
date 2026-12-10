@@ -2926,16 +2926,23 @@ pub async fn auto_merge_card(
     // A card its own task put away is hidden and counts for neither.
     let mut otherVisible = false;
     for session in &sessions {
-        let events = store::list_session_events(&session.session_id).await?;
-        for e in &events {
-            let crate::events::AgentEventPayload::MergeCard { url: u, task_id: t, .. } = &e.payload else { continue };
-            if *u != url { continue; }
-            let hidden = match CardTask::find(t).await? {
+        let mut owners = Vec::new();
+        store::visit_log_events(&session.session_id, br#""merge_card""#, |event| {
+            if let crate::events::AgentEventPayload::MergeCard { url: posted, task_id: owner, .. } = event.payload {
+                if posted == url {
+                    owners.push(owner);
+                }
+            }
+            true
+        })
+        .await?;
+        for owner in owners {
+            let hidden = match CardTask::find(&owner).await? {
                 Some(owner) => owner.row.dismissed_prs.iter().any(|d| d.url == url),
                 None => false,
             };
             if hidden { continue; }
-            if *t == task_id {
+            if owner == task_id {
                 return Ok(Some(chat.session_id.clone()));
             }
             otherVisible = true;

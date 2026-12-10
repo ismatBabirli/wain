@@ -110,6 +110,8 @@ pub mod launchd;
 // The desktop binary is the Mac's server too, run with `--serve`.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod serve;
+#[cfg(all(any(feature = "serve", feature = "desktop"), target_os = "linux", target_env = "gnu"))]
+pub mod heap;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod remote_access;
 #[cfg(any(feature = "serve", feature = "desktop"))]
