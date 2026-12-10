@@ -11,6 +11,13 @@ pub(super) struct Identity {
     born: u64,
 }
 
+impl Identity {
+    /// The kernel birth stamp, for a caller re-verifying a pid it recorded.
+    pub(super) fn born(&self) -> u64 {
+        self.born
+    }
+}
+
 pub(super) struct Process {
     pub(super) identity: Identity,
     pub(super) sid: u32,

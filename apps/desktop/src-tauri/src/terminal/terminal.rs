@@ -1282,6 +1282,20 @@ pub(crate) fn live_pids() -> Vec<u32> {
         .collect()
 }
 
+/// The shell pids of one session's running terminals, for the same walks.
+/// Off Unix only: there it feeds the descendant snapshot, where Unix scopes
+/// already hold the terminal's tree.
+#[cfg(not(unix))]
+pub(crate) fn live_pids_for(session_id: &str) -> Vec<u32> {
+    TERMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|term| term.session_id == session_id)
+        .filter_map(|term| lock(&term.inner).running.as_ref().and_then(|r| r.pid))
+        .collect()
+}
+
 /// Settling or deleting a session ends its terminals and what they started.
 pub async fn end_session(session_id: &str) {
     for term in of_session(session_id) {

@@ -12,6 +12,13 @@ mod process;
 use process::{boot, members, occupied_sessions, read, signal, Identity};
 
 pub(crate) const MARKER: &str = "WAIN_PROCESS_SCOPE";
+
+/// The kernel birth stamp for `pid` while it lives: a reused pid does not
+/// share its predecessor's, which is what lets a cleanup caller tell them
+/// apart before signalling.
+pub(crate) fn birth_of(pid: u32) -> Option<u64> {
+    process::read(pid).map(|p| p.identity.born())
+}
 const TERM_GRACE: Duration = Duration::from_secs(5);
 const VERIFY_GRACE: Duration = Duration::from_secs(1);
 // Fx can prewarm a child for a composer that has no index row for 60s.

@@ -8,6 +8,9 @@ export type LeftoverServer = {
   cwd: string | null;
   sessionId: string | null;
   sessionTitle: string | null;
+  /// Kernel birth stamp, echoed back on stop so it lands on the displayed
+  /// process, not on a replacement holding the same pid and port.
+  born: number | null;
   verified: boolean;
   /// Cleanup already ran on that machine and could not verify the exit.
   pending: boolean;

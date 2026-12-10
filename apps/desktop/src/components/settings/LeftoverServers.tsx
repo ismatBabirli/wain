@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, RotateCw, Server } from "lucide-react";
 
 import { CancelOrConfirm } from "@/components/settings/InRowConfirm";
@@ -27,15 +27,29 @@ export default function LeftoverServers({ machines }: { machines: ServerId[] }) 
   // heading either way, so a leftover is never hidden, only folded away.
   const [open, setOpen] = useState(false);
 
+  // A slow answer from the previous machine must never land on the next
+  // one's rows — and a stop confirmed against one machine's row must never
+  // fire on another's. Every read and stop carries the machine it was asked
+  // of and applies only while that machine is still the picked one.
+  const serverRef = useRef(server);
+  serverRef.current = server;
+  const readSeq = useRef(0);
+
   const read = useCallback(() => {
+    const target = server;
+    const seq = ++readSeq.current;
     setRows(null);
     setUnreachable(false);
-    invoke<LeftoverServer[]>("list_leftover_servers", {}, server)
+    invoke<LeftoverServer[]>("list_leftover_servers", {}, target)
       .then((found) => {
-        setRows(found);
-        setNotice(null);
+        if (readSeq.current === seq && serverRef.current === target) {
+          setRows(found);
+          setNotice(null);
+        }
       })
-      .catch(() => setUnreachable(true));
+      .catch(() => {
+        if (readSeq.current === seq && serverRef.current === target) setUnreachable(true);
+      });
   }, [server]);
 
   useEffect(() => {
@@ -45,16 +59,24 @@ export default function LeftoverServers({ machines }: { machines: ServerId[] }) 
 
   const stop = (row: LeftoverServer) => {
     const key = `${row.pid}:${row.port}`;
+    const target = serverRef.current;
     setConfirming(null);
     setBusy(key);
-    invoke<boolean>("stop_leftover_server", { pid: row.pid, port: row.port }, server)
+    invoke<boolean>(
+      "stop_leftover_server",
+      { pid: row.pid, port: row.port, process: row.process, cwd: row.cwd, born: row.born },
+      target,
+    )
       .then((stopped) => {
+        if (serverRef.current !== target) return;
         if (!stopped) {
           setNotice(`:${row.port} is still running. It stays listed here, and cleanup keeps retrying on that machine.`);
         }
         read();
       })
-      .catch(() => setUnreachable(true))
+      .catch(() => {
+        if (serverRef.current === target) setUnreachable(true);
+      })
       .finally(() => setBusy(null));
   };
 
