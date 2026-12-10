@@ -82,6 +82,10 @@ pub struct Mapper {
     /// approval waits included — still leaves the generation span by the
     /// measured gap instead of charging its wait to the model.
     tool_starts: std::collections::HashMap<String, std::time::Instant>,
+    /// Completed tool spans since the last message, unioned into
+    /// `tool_ms_since`: parallel tools overlap, and summing spans would
+    /// subtract the overlap twice.
+    tool_spans: Vec<(std::time::Instant, std::time::Instant)>,
     /// The running model's context window, the ring's denominator. `0` until
     /// the handshake fills it, and forever on a pi that answered `get_state`
     /// with no window on its model.
@@ -119,6 +123,29 @@ struct Outcome {
     error_message: Option<String>,
 }
 
+/// Total length of `spans` merged where they overlap: parallel tools run
+/// concurrently, and summing their spans would subtract the overlap twice.
+fn union_ms(spans: &[(std::time::Instant, std::time::Instant)]) -> u64 {
+    let mut sorted: Vec<_> = spans.iter().copied().collect();
+    sorted.sort_by_key(|(start, _)| *start);
+    let mut total = 0u64;
+    let mut open: Option<(std::time::Instant, std::time::Instant)> = None;
+    for (start, end) in sorted {
+        match open {
+            Some((s, e)) if start <= e => open = Some((s, e.max(end))),
+            Some((s, e)) => {
+                total += e.duration_since(s).as_millis() as u64;
+                open = Some((start, end));
+            }
+            None => open = Some((start, end)),
+        }
+    }
+    if let Some((s, e)) = open {
+        total += e.duration_since(s).as_millis() as u64;
+    }
+    total
+}
+
 impl Mapper {
     pub fn new(session_id: String, seq: Arc<AtomicU64>, context_window: Arc<AtomicU64>) -> Self {
         Self {
@@ -132,6 +159,7 @@ impl Mapper {
             last_msg_ts: None,
             tool_ms_since: 0,
             tool_starts: std::collections::HashMap::new(),
+            tool_spans: Vec::new(),
             context_window,
             compacted_since_usage: false,
         }
@@ -229,6 +257,8 @@ impl Mapper {
                 self.gen_ms = 0;
                 self.last_msg_ts = None;
                 self.tool_ms_since = 0;
+                self.tool_spans.clear();
+                self.tool_starts.clear();
                 let usage = summed.map(|mut u| {
                     u.context_window = window;
                     u.api_duration_ms = api_duration_ms;
@@ -320,11 +350,23 @@ impl Mapper {
                 duration_ms,
                 ..
             } => {
-                let measured_ms = self
-                    .tool_starts
-                    .remove(&tool_call_id)
-                    .map(|at| at.elapsed().as_millis() as u64);
-                self.tool_ms_since += duration_ms.or(measured_ms).unwrap_or(0);
+                // Measured span wins over the wire duration: the wire counts
+                // execution only, so an approval wait inside the local span
+                // would otherwise charge to generation.
+                match self.tool_starts.remove(&tool_call_id) {
+                    Some(at) => self.tool_spans.push((at, std::time::Instant::now())),
+                    None => {
+                        if let Some(ms) = duration_ms {
+                            let end = std::time::Instant::now();
+                            if let Some(start) =
+                                end.checked_sub(std::time::Duration::from_millis(ms))
+                            {
+                                self.tool_spans.push((start, end));
+                            }
+                        }
+                    }
+                }
+                self.tool_ms_since = union_ms(&self.tool_spans);
                 vec![self.event(AgentEventPayload::ToolCallCompleted {
                 call_id: tool_call_id,
                 result: ToolResult {
@@ -462,6 +504,7 @@ impl Mapper {
             }
             self.last_msg_ts = Some(t);
             self.tool_ms_since = 0;
+            self.tool_spans.clear();
         }
         let mut live: Option<Usage> = None;
         if let Some(u) = usage {

@@ -49,9 +49,10 @@ pub struct Mapper {
     /// When each open item started here, so its whole span — approval waits
     /// and MCP calls included — stays out of generation time.
     item_starts: std::collections::HashMap<String, std::time::Instant>,
-    /// Tool-call durations this turn, subtracted from the wall time at close
-    /// for the API-time figure (#424).
-    turn_tool_ms: u64,
+    /// Completed tool-wait spans this turn, unioned and subtracted from the
+    /// wall time at close for the API-time figure (#424). Unioned because
+    /// items can overlap, and summing would subtract the overlap twice.
+    tool_spans: Vec<(std::time::Instant, std::time::Instant)>,
     /// Item ids currently open as a streamed block, so a delta for an item we
     /// never saw start cannot mint a block the transcript has no header for.
     open_blocks: std::collections::HashSet<String>,
@@ -89,6 +90,29 @@ pub struct Mapper {
     silent_calls: std::collections::HashSet<String>,
 }
 
+/// Total length of `spans` merged where they overlap: parallel items run
+/// concurrently, and summing their spans would subtract the overlap twice.
+fn union_ms(spans: &[(std::time::Instant, std::time::Instant)]) -> u64 {
+    let mut sorted: Vec<_> = spans.iter().copied().collect();
+    sorted.sort_by_key(|(start, _)| *start);
+    let mut total = 0u64;
+    let mut open: Option<(std::time::Instant, std::time::Instant)> = None;
+    for (start, end) in sorted {
+        match open {
+            Some((s, e)) if start <= e => open = Some((s, e.max(end))),
+            Some((s, e)) => {
+                total += e.duration_since(s).as_millis() as u64;
+                open = Some((start, end));
+            }
+            None => open = Some((start, end)),
+        }
+    }
+    if let Some((s, e)) = open {
+        total += e.duration_since(s).as_millis() as u64;
+    }
+    total
+}
+
 impl Mapper {
     pub fn new(session_id: String, seq: Arc<AtomicU64>) -> Self {
         Self {
@@ -99,7 +123,7 @@ impl Mapper {
             turn_counts: None,
             prev_total: None,
             item_starts: std::collections::HashMap::new(),
-            turn_tool_ms: 0,
+            tool_spans: Vec::new(),
             open_blocks: std::collections::HashSet::new(),
             plan_updates: 0,
             subagent_threads: std::collections::HashMap::new(),
@@ -148,7 +172,7 @@ impl Mapper {
     fn turn_started(&mut self, turn: TurnNotification) -> Vec<AgentEvent> {
         self.turn_id = Some(turn.turn.id.clone());
         self.turn_counts = None;
-        self.turn_tool_ms = 0;
+        self.tool_spans.clear();
         self.item_starts.clear();
 
         vec![
@@ -184,9 +208,9 @@ impl Mapper {
         let api_duration_ms = turn
             .turn
             .duration_ms
-            .map(|wall| wall.saturating_sub(self.turn_tool_ms))
+            .map(|wall| wall.saturating_sub(union_ms(&self.tool_spans)))
             .filter(|ms| *ms > 0);
-        self.turn_tool_ms = 0;
+        self.tool_spans.clear();
         if let Some(u) = &mut usage {
             u.api_duration_ms = api_duration_ms;
         }
@@ -235,7 +259,7 @@ impl Mapper {
     }
 
     fn item_started(&mut self, started: ItemNotification) -> Vec<AgentEvent> {
-        if self.current.is_none() {
+        if self.current.is_none() && started.item.is_tool_wait() {
             if let Some(id) = started.item.id() {
                 self.item_starts
                     .insert(id.to_string(), std::time::Instant::now());
@@ -504,7 +528,7 @@ impl Mapper {
     }
 
     fn item_completed(&mut self, done: ItemNotification) -> Vec<AgentEvent> {
-        if self.current.is_none() {
+        if self.current.is_none() && done.item.is_tool_wait() {
             // Measured here, not only read off the item: wire durations cover
             // execution alone, so approval waits and MCP calls without one
             // would charge their whole wait to generation.
@@ -514,12 +538,19 @@ impl Mapper {
                 | ThreadItem::Sleep { duration_ms, .. } => *duration_ms,
                 _ => None,
             };
-            let measured_ms = done
-                .item
-                .id()
-                .and_then(|id| self.item_starts.remove(id))
-                .map(|at| at.elapsed().as_millis() as u64);
-            self.turn_tool_ms += measured_ms.or(wire_ms).unwrap_or(0);
+            match done.item.id().and_then(|id| self.item_starts.remove(id)) {
+                Some(at) => self.tool_spans.push((at, std::time::Instant::now())),
+                None => {
+                    if let Some(ms) = wire_ms {
+                        let end = std::time::Instant::now();
+                        if let Some(start) =
+                            end.checked_sub(std::time::Duration::from_millis(ms))
+                        {
+                            self.tool_spans.push((start, end));
+                        }
+                    }
+                }
+            }
         }
         match done.item {
             ThreadItem::Other => Vec::new(),
@@ -974,11 +1005,12 @@ impl Mapper {
 
     fn token_usage(&mut self, usage: TokenUsageNotification) -> Vec<AgentEvent> {
         let counts = usage.token_usage.last;
+        let mut advance = true;
         if self.current.is_none() {
             // Rate-limit updates republish the snapshot with `total`
             // unadvanced; adding its `last` again would count that call
             // twice. An unchanged total is that republish.
-            let advance = match usage.token_usage.total {
+            advance = match usage.token_usage.total {
                 Some(total) => {
                     let unchanged = self.prev_total.is_some_and(|p| {
                         p.total_tokens == total.total_tokens
@@ -1017,12 +1049,16 @@ impl Mapper {
             self.occupancy = window.clone();
         }
 
+        // An unchanged republish still carries the occupancy snapshot for
+        // the context meter, but its counts are an earlier call's — held
+        // back so they cannot read as this turn's live figures.
+        let shown = if advance { counts } else { None };
         vec![self.event(AgentEventPayload::UsageUpdate(Usage {
-            input_tokens: counts.map(|c| c.input_tokens),
-            output_tokens: counts.map(|c| c.output_tokens),
-            cached_input_tokens: counts.map(|c| c.cached_input_tokens),
-            reasoning_tokens: counts.map(|c| c.reasoning_output_tokens),
-            total_tokens: counts.map(|c| c.total_tokens),
+            input_tokens: shown.map(|c| c.input_tokens),
+            output_tokens: shown.map(|c| c.output_tokens),
+            cached_input_tokens: shown.map(|c| c.cached_input_tokens),
+            reasoning_tokens: shown.map(|c| c.reasoning_output_tokens),
+            total_tokens: shown.map(|c| c.total_tokens),
             context_window: window,
             ..Default::default()
         }))]

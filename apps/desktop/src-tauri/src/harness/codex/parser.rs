@@ -333,6 +333,26 @@ impl ThreadItem {
             ThreadItem::Other => None,
         }
     }
+
+    /// Non-generation time: a tool, search or wait the model is blocked on,
+    /// as opposed to text or reasoning it is itself producing. Background
+    /// subagent activity is neither — it overlaps generation rather than
+    /// replacing it.
+    pub fn is_tool_wait(&self) -> bool {
+        matches!(
+            self,
+            ThreadItem::CommandExecution { .. }
+                | ThreadItem::FileChange { .. }
+                | ThreadItem::WebSearch { .. }
+                | ThreadItem::ImageView { .. }
+                | ThreadItem::McpToolCall { .. }
+                | ThreadItem::Sleep { .. }
+                | ThreadItem::ImageGeneration { .. }
+                | ThreadItem::DynamicToolCall { .. }
+                | ThreadItem::CollabAgentToolCall { .. }
+                | ThreadItem::Extension { .. }
+        )
+    }
 }
 
 /// One hit from either search route. Every field optional — this is somebody
