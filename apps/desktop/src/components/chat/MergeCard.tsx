@@ -41,8 +41,10 @@ export type MergeCardHost = {
   /// Asks the task's agent to resolve the PR's conflicts and push.
   fixConflicts: (card: MergeCardPayload) => Promise<void>;
   /// Whether the task put this card's PR away itself: posted cards draw
-  /// nothing for it (#451). Optional: a host that cannot say draws as before.
-  putAway?: (taskId: string, url: string) => boolean;
+  /// nothing for it (#451). Asked, not read off the loaded list, since the
+  /// task may sit on the sidebar side not loaded. Optional: a host that
+  /// cannot say draws as before.
+  putAway?: (taskId: string, url: string) => Promise<boolean>;
 };
 
 export const MergeCardHostContext = createContext<MergeCardHost | null>(null);
@@ -98,6 +100,17 @@ export default function MergeCard({ event }: { event: AgentEvent }) {
   const payload = event.payload.type === "merge_card" ? event.payload : null;
   const repo = payload ? cardRepo(payload, event.sessionId) : "";
   const found = payload ? host?.prNumbered(repo, payload.number) : undefined;
+  const [putAway, setPutAway] = useState(false);
+  useEffect(() => {
+    let on = true;
+    const asking = payload ? host?.putAway?.(payload.taskId, payload.url) : undefined;
+    asking?.then((gone) => {
+      if (on) setPutAway(gone);
+    });
+    return () => {
+      on = false;
+    };
+  }, [host?.putAway, payload?.taskId, payload?.url]);
   useEffect(() => {
     if (payload && found === null) host?.missing(repo, payload.number);
   }, [host, repo, payload, found]);
@@ -109,7 +122,7 @@ export default function MergeCard({ event }: { event: AgentEvent }) {
   const warm = { onPointerEnter, onPointerLeave, onPointerDown };
   if (!payload) return null;
   // Put away by its task since it was posted: the card leaves with the mark.
-  if (host?.putAway?.(payload.taskId, payload.url)) return null;
+  if (putAway) return null;
   const card = { ...payload, projectPath: repo };
   // Without `machine`, the task lives where the chat does, even where no list
   // has told us yet.

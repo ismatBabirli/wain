@@ -747,13 +747,17 @@ struct MergeCardView: View {
         let pr = byBranch?.values.first { $0.number == card.number }
         let read = store.marksRead(server, card.prPath)
         let task = taskKey
+        // Put away by its task since it was posted: the card leaves with the mark (#451).
+        let putAway = task.flatMap { store.items[$0]?.dismissedPrs }?.contains { $0.url == card.url } ?? false
         let title = task.flatMap { store.items[$0]?.title }.flatMap { $0.isEmpty ? nil : $0 } ?? card.title
         let verdict = pr.map(verdictOf)
         // Said, never enforced: merging over it is the reader's call.
         let tasks = pr?.state == "MERGED" ? [] : task.flatMap { store.tasks[$0] } ?? []
         let work = runningLabel(tasks)
         Group {
-            if compact || pr?.state == "MERGED" || (read && pr == nil) {
+            if putAway {
+                EmptyView()
+            } else if compact || pr?.state == "MERGED" || (read && pr == nil) {
                 HStack(spacing: 6) {
                     if let pr { PrGlyph(mark: pr, size: 14) }
                     Link(pr?.state == "MERGED" ? "Merged #\(String(card.number))" : "#\(String(card.number))", destination: URL(string: card.url)!)

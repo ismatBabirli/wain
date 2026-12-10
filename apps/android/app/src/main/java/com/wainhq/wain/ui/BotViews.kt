@@ -563,6 +563,8 @@ fun MergeCardView(server: String, card: MergeCard, compact: Boolean, openTask: (
     // Said, never enforced: merging over it is the reader's call.
     val work = if (pr?.state == "MERGED") null else task?.let { store.tasks[it] }?.let { runningLabel(it) }
     LaunchedEffect(card.prPath) { store.ensureMarks(server, card.prPath) }
+    // Put away by its task since it was posted: the card leaves with the mark (#451).
+    if (task?.let { store.items[it]?.dismissedPrs }?.any { it.url == card.url } == true) return
 
     if (compact || pr?.state == "MERGED" || (read && pr == null)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -2933,10 +2933,12 @@ pub async fn auto_merge_card(
         return Ok(None);
     }
     // The app filtered at scheduling; recheck here, since dismissal may have
-    // landed between its look and this post. Answering the chat stops the
-    // caller's retries without posting the card (#451).
+    // landed between its look and this post. No chat is answered: the caller
+    // caches a chat answer as posted by URL, which would block the card
+    // after a restore or for another task on this branch. None retries
+    // later, and the app's own filter stops it calling again meanwhile (#451).
     if task.row.dismissed_prs.iter().any(|d| d.url == url) {
-        return Ok(Some(chat.session_id.clone()));
+        return Ok(None);
     }
     manager().post_event(&chat.session_id, chat.harness, task.card(branch, number, url), &sink).await?;
     Ok(Some(chat.session_id.clone()))
