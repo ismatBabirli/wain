@@ -1960,7 +1960,6 @@ export default function Sidebar({
                 : group.rows.filter(
                     (r) => (statusBySession[r.item.sessionId] ?? r.item.status) === "completed",
                   ).length;
-            const total = group.kind === "drafts" ? group.drafts.length : group.rows.length;
 
             const heading =
               group.kind === "pinned"
@@ -2010,7 +2009,6 @@ export default function Sidebar({
                     collapsed={folded || undefined}
                     waiting={waiting}
                     unread={unread}
-                    total={total}
                     onToggleCollapse={
                       underProject && gkey
                         ? () => void onSetProjectCollapsed?.(group.projectPath, !folded)
@@ -2846,7 +2844,6 @@ function HeadingRow({
   collapsed = false,
   waiting = 0,
   unread = 0,
-  total = 0,
   onToggleCollapse,
   onRename,
   onMoveStep,
@@ -2873,7 +2870,6 @@ function HeadingRow({
   /// Rows finished unread inside a collapsed group, said on its header for
   /// the same reason `waiting` is.
   unread?: number;
-  total?: number;
   onToggleCollapse?: () => void;
   onRename?: (name: string | null) => void;
   /// The non-drag reorder (#453): one step in the project order, drawn where
@@ -3002,11 +2998,6 @@ function HeadingRow({
             <span className="ml-2 flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
               <span aria-hidden className="size-2 rounded-full bg-accent-add" />
               {unread} unread
-            </span>
-          )}
-          {collapsed && waiting === 0 && unread === 0 && total > 0 && (
-            <span className="ml-2 shrink-0 text-[11px] text-muted-foreground/70">
-              {total} {total === 1 ? "task" : "tasks"}
             </span>
           )}
           {mark}

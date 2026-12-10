@@ -412,8 +412,6 @@ private fun ProjectHeader(
             if (folded && unread > 0) {
                 Box(Modifier.size(8.dp).clip(CircleShape).background(Wain.add))
                 Text("$unread unread", style = Wain.Font.footnote.copy(color = Wain.tertiary))
-            } else if (folded && waiting == 0 && run.rows.isNotEmpty()) {
-                Text(if (run.rows.size == 1) "1 task" else "${run.rows.size} tasks", style = Wain.Font.footnote.copy(color = Wain.tertiary))
             }
             Spacer(Modifier.weight(1f))
             if (run.attached) {

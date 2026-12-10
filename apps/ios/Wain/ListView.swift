@@ -158,7 +158,7 @@ struct SessionList: View {
                         .padding(.leading, Theme.Space.xs).padding(.bottom, Theme.Space.xs)
                         .plainRow()
                 } else {
-                    groupHeader(run, folded: folded, waiting: waiting, unread: unread, total: full.rows.count, machines: machines, visibleKeys: visibleKeys)
+                    groupHeader(run, folded: folded, waiting: waiting, unread: unread, machines: machines, visibleKeys: visibleKeys)
                 }
                 if dragTargetKey == run.key, dragKey != nil, dragAfter {
                     insertionLine
@@ -362,7 +362,7 @@ struct SessionList: View {
     /// shut, and the grip a reorder drags by. An unattached group's header is
     /// a label only — there is no record to write a rename to.
     @ViewBuilder
-    private func groupHeader(_ group: SessionGroupRun, folded: Bool, waiting: Int, unread: Int, total: Int, machines: Set<UUID>, visibleKeys: [String]) -> some View {
+    private func groupHeader(_ group: SessionGroupRun, folded: Bool, waiting: Int, unread: Int, machines: Set<UUID>, visibleKeys: [String]) -> some View {
         let toggle = {
             if group.attached { Task { await store.setProjectCollapsed(group.key, !group.collapsed, servers: machines) } }
         }
@@ -392,8 +392,6 @@ struct SessionList: View {
             if folded && unread > 0 {
                 Circle().fill(Theme.add).frame(width: 8, height: 8)
                 Text("\(unread) unread").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
-            } else if folded && waiting == 0 && total > 0 {
-                Text(total == 1 ? "1 task" : "\(total) tasks").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
             }
             Spacer(minLength: 0)
             if group.attached {
