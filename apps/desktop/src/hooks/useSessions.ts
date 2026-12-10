@@ -2987,7 +2987,12 @@ useEffect(() => {
               // Live turn stats (#424): Codex reports per-call counts, so its
               // output sums across updates; the rest report turn cumulatives.
               const lu = agentEvent.payload;
-              if (lu.outputTokens != null || lu.cachedInputTokens != null || lu.inputTokens != null) {
+              if (
+                lu.outputTokens != null ||
+                lu.cachedInputTokens != null ||
+                lu.inputTokens != null ||
+                lu.apiDurationMs != null
+              ) {
                 setLiveUsageBySession((prev) => {
                   const cur = prev[agentEvent.sessionId];
                   return {

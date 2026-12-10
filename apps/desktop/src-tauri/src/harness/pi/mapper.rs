@@ -437,20 +437,31 @@ impl Mapper {
                         self.retry_from.get_or_insert_with(std::time::Instant::now);
                     }
                 }
-                vec![self.event(AgentEventPayload::ApiRetry {
-                // Defaulted rather than dropped: the indicator's whole message
-                // is "attempt N of M", so a retry that arrives without them
-                // still has to draw something, and `1` is the honest floor for
-                // a count nobody sent.
-                attempt: attempt.unwrap_or(1),
-                max_retries: max_attempts.unwrap_or(1),
-                // pi reports no HTTP status, and a cause it could not name is
-                // one absence rather than two spellings of it — the same reading
-                // that drops Claude Code's literal `unknown` on the way in.
-                status: None,
-                reason: error_message.filter(|m| !m.trim().is_empty()),
+                let mut out = vec![self.event(AgentEventPayload::ApiRetry {
+                    // Defaulted rather than dropped: the indicator's whole
+                    // message is "attempt N of M", so a retry that arrives
+                    // without them still has to draw something, and `1` is
+                    // the honest floor for a count nobody sent.
+                    attempt: attempt.unwrap_or(1),
+                    max_retries: max_attempts.unwrap_or(1),
+                    // pi reports no HTTP status, and a cause it could not
+                    // name is one absence rather than two spellings of it —
+                    // the same reading that drops Claude Code's literal
+                    // `unknown` on the way in.
+                    status: None,
+                    reason: error_message.filter(|m| !m.trim().is_empty()),
                     message: None,
-                })]
+                })];
+                if delay_ms.is_none() {
+                    // Invalidate live TPS at the retry itself, not at the
+                    // next snapshot: a zero denominator reads as hidden, so
+                    // no stale rate survives into the recovered reply.
+                    out.push(self.event(AgentEventPayload::UsageUpdate(Usage {
+                        api_duration_ms: Some(0),
+                        ..Default::default()
+                    })));
+                }
+                out
             }
 
             PiEvent::AutoRetryEnd => {
