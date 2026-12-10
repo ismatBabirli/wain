@@ -101,21 +101,10 @@ pub struct Mapper {
     aggregate_usage: bool,
     /// A retry closed the span and generation has not resumed yet.
     retry_open: bool,
-    /// The stance this session runs on, for the unenforced-mode notice.
-    stance: crate::events::ApprovalPolicy,
-    /// This OpenCode 2 build is known to ignore delivered config (< 2.2.0,
-    /// or unread), so the stance it runs on is OpenCode's defaults.
-    config_ignored: bool,
 }
 
 impl Mapper {
-    pub fn new(
-        session_id: String,
-        seq: Arc<AtomicU64>,
-        aggregate_usage: bool,
-        stance: crate::events::ApprovalPolicy,
-        config_ignored: bool,
-    ) -> Self {
+    pub fn new(session_id: String, seq: Arc<AtomicU64>, aggregate_usage: bool) -> Self {
         Self {
             session_id,
             seq,
@@ -133,30 +122,6 @@ impl Mapper {
             last_span_ms: None,
             aggregate_usage,
             retry_open: false,
-            stance,
-            config_ignored,
-        }
-    }
-
-    /// The unenforced-mode notice text, where this build ignores delivered
-    /// config: Manual loses its cards and Auto its protected-action
-    /// approvals there. Plan's shipped agent still refuses edits, and
-    /// Bypass matches the allow-all outcome, so neither needs the warning.
-    pub fn unenforced_notice(&self) -> Option<String> {
-        if !self.config_ignored {
-            return None;
-        }
-        let prefix = "This OpenCode 2 build ignores Wain's permission config, so ";
-        match self.stance {
-            crate::events::ApprovalPolicy::Manual => Some(format!(
-                "{prefix}Ask every time is not enforced here — actions run without approval cards."
-            )),
-            crate::events::ApprovalPolicy::Auto | crate::events::ApprovalPolicy::DontAsk => {
-                Some(format!(
-                    "{prefix}Auto's protected-action approvals (outside the project, .env reads) are not enforced here."
-                ))
-            }
-            _ => None,
         }
     }
 
@@ -867,7 +832,7 @@ mod tests {
             "s".into(),
             Arc::new(AtomicU64::new(0)),
             false,
-            crate::events::ApprovalPolicy::Auto, false,
+            
         ), fixture)
     }
 
@@ -1078,7 +1043,7 @@ mod tests {
             "s".into(),
             Arc::new(AtomicU64::new(0)),
             false,
-            crate::events::ApprovalPolicy::Auto, false,
+            
         );
         let first = replay_into(&mut mapper, include_str!("fixtures/child_permission_v2.jsonl"));
         assert!(matches!(first.last().unwrap().payload, P::TurnCompleted { status: TurnStatus::Success, .. }));
@@ -1130,49 +1095,12 @@ mod tests {
     /// `_meta`. The two compaction lines are a live 2.4.2 `/compact` on a fresh
     /// session; the retry is the shape its `translate.ts` sends.
     #[test]
-    fn unenforced_notice_follows_the_ignored_config_flag() {
-        let seq = || Arc::new(AtomicU64::new(0));
-        let manual = Mapper::new(
-            "s".into(),
-            seq(),
-            true,
-            crate::events::ApprovalPolicy::Manual,
-            true,
-        );
-        assert!(manual.unenforced_notice().unwrap().contains("Ask every time"));
-        let auto = Mapper::new(
-            "s".into(),
-            seq(),
-            true,
-            crate::events::ApprovalPolicy::Auto,
-            true,
-        );
-        assert!(auto.unenforced_notice().unwrap().contains("protected-action"));
-        let plan = Mapper::new(
-            "s".into(),
-            seq(),
-            true,
-            crate::events::ApprovalPolicy::Plan,
-            true,
-        );
-        assert!(plan.unenforced_notice().is_none());
-        let enforced = Mapper::new(
-            "s".into(),
-            seq(),
-            true,
-            crate::events::ApprovalPolicy::Manual,
-            false,
-        );
-        assert!(enforced.unenforced_notice().is_none());
-    }
-
-    #[test]
     fn opencode_2_compaction_and_retry_markers_draw() {
         let mut mapper = Mapper::new(
             "s".into(),
             Arc::new(AtomicU64::new(0)),
             false,
-            crate::events::ApprovalPolicy::Auto, false,
+            
         );
         let mut map = |update: Value| {
             let note = super::super::parser::parse_notification(
@@ -1338,7 +1266,7 @@ mod tests {
             "s".into(),
             Arc::new(AtomicU64::new(0)),
             false,
-            crate::events::ApprovalPolicy::Auto, false,
+            
         );
         feed(&mut mapper, json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "read",
                                  "kind": "read", "status": "pending", "locations": [], "rawInput": {}}));

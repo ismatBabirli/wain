@@ -33,7 +33,7 @@ pub mod questions;
 pub mod service;
 
 use crate::attachments::PreparedImage;
-use crate::events::{AgentEventPayload, ApprovalPolicy, PermissionBehavior};
+use crate::events::{AgentEvent, AgentEventPayload, ApprovalPolicy, PermissionBehavior};
 use crate::harness::acp::{self, PermissionChoice};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions, PendingRequest, Reply};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
@@ -105,7 +105,7 @@ impl OpenCodeSession {
         };
         let (ready, rx) = tokio::sync::oneshot::channel();
         let _ = ready.send(self);
-        read_stdout(stdout, handles, rx, status, queued, seq, item.permission_mode).await
+        read_stdout(stdout, handles, rx, status, queued, seq).await
     }
 }
 
@@ -159,8 +159,7 @@ pub async fn init(
     } else {
         user_denies(session_cwd).await
     };
-    preserve_denies(&mut global, &denies);
-    preserve_denies(&mut config["agent"]["build"]["permission"], &denies);
+    preserve_denies(&mut global, &mut config, &denies);
     // OpenCode 2 no longer reads `OPENCODE_PERMISSION`; the config's own
     // `permission` is the global list, appended after each agent's. Its
     // content delivery is ignored upstream (#52284), so the stance also
@@ -168,8 +167,7 @@ pub async fn init(
     // build honors the path.
     let v2_delivery = if v2 {
         let mut global = children_ask(permission_mode, agents.as_deref(), &mut config);
-        preserve_denies(&mut global, &denies);
-        preserve_denies(&mut config["agent"]["build"]["permission"], &denies);
+        preserve_denies(&mut global, &mut config, &denies);
         config["permission"] = global.clone();
         // 2 ships `todowrite` off; it is what fills Wain's task list, as 1's
         // did by default.
@@ -235,7 +233,7 @@ pub async fn init(
         let (status, queued, seq) = (status.clone(), queued.clone(), seq.clone());
         async move {
             if let Err(error) =
-                read_stdout(stdout, reader, ready_rx, status, queued, seq, permission_mode).await
+                read_stdout(stdout, reader, ready_rx, status, queued, seq).await
             {
                 eprintln!("Failed to read opencode stdout: {error}");
             }
@@ -264,6 +262,35 @@ pub async fn init(
         prompt_id: Arc::new(std::sync::Mutex::new(None)),
         steers,
     };
+    // Say an unenforced stance here, before the first prompt lands, rather
+    // than mid-stream: the picker must not name a mode the host cannot hold.
+    let version = crate::binpath::opencode_version_tuple().await;
+    let honoring = (2, 4, 0) <= version && version < (2, 5, 0);
+    let config_ignored = !honoring && (v2 || version == (0, 0, 0));
+    if let Some(text) = unenforced_notice_text(permission_mode, config_ignored) {
+        let ingest = crate::session::Ingest {
+            session_id,
+            harness: OpenCode,
+            session_cwd,
+            status: &status,
+            queued: &queued,
+            flush_seq: &seq,
+            flush_transport: &Transport::OpenCode(session.clone()),
+        };
+        let notice = AgentEvent::mint(
+            session_id.to_string(),
+            OpenCode,
+            seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            None,
+            None,
+            AgentEventPayload::Notice {
+                text,
+                model: None,
+                routine: None,
+            },
+        );
+        crate::session::ingest(&ingest, notice, app).await;
+    }
     let _ = ready_tx.send(session.clone());
 
     Ok(Session {
@@ -283,6 +310,26 @@ pub async fn init(
         pending_permissions: pending,
         queued,
     })
+}
+
+/// The unenforced-mode notice for a stance on a build that ignores delivered
+/// config: Manual loses its cards and Auto its protected-action approvals
+/// there. Plan's shipped agent still refuses edits, and Bypass matches the
+/// allow-all outcome, so neither needs the warning.
+fn unenforced_notice_text(stance: ApprovalPolicy, config_ignored: bool) -> Option<String> {
+    if !config_ignored {
+        return None;
+    }
+    let prefix = "This OpenCode 2 build ignores Wain's permission config, so ";
+    match stance {
+        ApprovalPolicy::Manual => Some(format!(
+            "{prefix}Ask every time is not enforced here — actions run without approval cards."
+        )),
+        ApprovalPolicy::Auto | ApprovalPolicy::DontAsk => Some(format!(
+            "{prefix}Auto's protected-action approvals (outside the project, .env reads) are not enforced here."
+        )),
+        _ => None,
+    }
 }
 
 /// Writes this session's rules where `OPENCODE_CONFIG_CONTENT` points, fresh on
@@ -332,12 +379,21 @@ fn v2_config(config: &Value, global: &Value) -> Value {
     })
 }
 
-/// Explicit denials in the reader's own OpenCode config, which Wain's stance
-/// rules merge over and must not silently replace.
+/// One action's rule as the reader wrote it: a plain effect, or patterns in
+/// their written order (last match wins, so order is meaning).
+#[derive(Clone)]
+enum UserAction {
+    Effect(String),
+    Patterns(Vec<(String, String)>),
+}
+
+/// The reader's own OpenCode rules, per scope: what their config effectively
+/// says per action, global scope plus each named agent's. Wain's stance
+/// rules merge over these and must not silently replace them (#420 review).
 #[derive(Default)]
 struct UserDenies {
-    blanket: Vec<String>,
-    bash_patterns: Vec<String>,
+    global: std::collections::HashMap<String, UserAction>,
+    agents: std::collections::HashMap<String, std::collections::HashMap<String, UserAction>>,
 }
 
 /// JSONC to JSON: comments and trailing commas out, strings untouched.
@@ -423,78 +479,89 @@ fn strip_jsonc(text: &str) -> String {
 }
 
 fn collect_denies(doc: &Value, out: &mut UserDenies) {
-    fn note(out: &mut UserDenies, action: &str, effect: &str, resource: Option<&str>) {
-        if effect != "deny" {
-            return;
-        }
-        let action = match action {
-            "shell" => "bash",
-            other => other,
-        };
-        if !matches!(action, "edit" | "bash" | "webfetch") {
-            return;
-        }
-        match resource {
-            None | Some("*") => {
-                if !out.blanket.iter().any(|a| a == action) {
-                    out.blanket.push(action.to_string());
-                }
-            }
-            Some(pattern) if action == "bash" => {
-                if !out.bash_patterns.iter().any(|p| p == pattern) {
-                    out.bash_patterns.push(pattern.to_string());
-                }
-            }
-            _ => {}
+    type Scope = std::collections::HashMap<String, UserAction>;
+    fn key(action: &str) -> Option<String> {
+        match action {
+            "shell" => Some("bash".into()),
+            "bash" | "edit" | "webfetch" | "*" => Some(action.to_string()),
+            _ => None,
         }
     }
-    fn from_permission_obj(out: &mut UserDenies, perm: &serde_json::Map<String, Value>) {
+    fn from_permission_obj(scope: &mut Scope, perm: &serde_json::Map<String, Value>) {
         for (action, eff) in perm {
+            let Some(action) = key(action) else { continue };
             match eff {
-                Value::String(e) => note(out, action, e, None),
+                Value::String(e) => {
+                    scope.insert(action, UserAction::Effect(e.clone()));
+                }
                 Value::Object(patterns) => {
-                    for (pattern, e) in patterns {
-                        if let Some(e) = e.as_str() {
-                            note(out, action, e, Some(pattern));
-                        }
-                    }
+                    let pats = patterns
+                        .iter()
+                        .filter_map(|(p, e)| e.as_str().map(|e| (p.clone(), e.to_string())))
+                        .collect();
+                    scope.insert(action, UserAction::Patterns(pats));
                 }
                 _ => {}
             }
         }
     }
-    fn from_rules_array(out: &mut UserDenies, rules: &[Value]) {
+    fn from_rules_array(scope: &mut Scope, rules: &[Value]) {
+        let mut by_action: Vec<(String, Vec<(String, String)>)> = Vec::new();
         for rule in rules {
-            note(
-                out,
-                rule["action"].as_str().unwrap_or_default(),
-                rule["effect"].as_str().unwrap_or_default(),
-                rule["resource"].as_str(),
-            );
+            let Some(action) = rule["action"].as_str().and_then(key) else {
+                continue;
+            };
+            let Some(effect) = rule["effect"].as_str() else {
+                continue;
+            };
+            let resource = rule["resource"].as_str().unwrap_or("*").to_string();
+            match by_action.iter_mut().find(|(a, _)| *a == action) {
+                Some((_, pats)) => pats.push((resource, effect.to_string())),
+                None => by_action.push((action, vec![(resource, effect.to_string())])),
+            }
+        }
+        for (action, pats) in by_action {
+            scope.insert(action, UserAction::Patterns(pats));
         }
     }
     if let Some(perm) = doc["permission"].as_object() {
-        from_permission_obj(out, perm);
+        from_permission_obj(&mut out.global, perm);
     }
     if let Some(rules) = doc["permissions"].as_array() {
-        from_rules_array(out, rules);
+        from_rules_array(&mut out.global, rules);
     }
-    // Per-agent denials: Wain overlays the build agent's rules, so a deny
-    // written there counts exactly like a top-level one.
+    // Per-agent rules stay per-agent: a deny written for Explore alone must
+    // not become Build's, and Build's must not leak into the shared rules.
     if let Some(agents) = doc["agent"].as_object() {
-        for agent in agents.values() {
+        for (name, agent) in agents {
             if let Some(perm) = agent["permission"].as_object() {
-                from_permission_obj(out, perm);
+                from_permission_obj(out.agents.entry(name.clone()).or_default(), perm);
             }
         }
     }
     if let Some(agents) = doc["agents"].as_object() {
-        for agent in agents.values() {
+        for (name, agent) in agents {
             if let Some(rules) = agent["permissions"].as_array() {
-                from_rules_array(out, rules);
+                from_rules_array(out.agents.entry(name.clone()).or_default(), rules);
             }
         }
     }
+}
+
+/// Where the reader's global OpenCode config lives: `OPENCODE_CONFIG_DIR`
+/// wins, then `$XDG_CONFIG_HOME/opencode`, then `~/.config/opencode`.
+fn opencode_config_dir() -> Option<std::path::PathBuf> {
+    if let Ok(dir) = std::env::var("OPENCODE_CONFIG_DIR") {
+        if !dir.is_empty() {
+            return Some(std::path::PathBuf::from(dir));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(std::path::PathBuf::from(xdg).join("opencode"));
+        }
+    }
+    std::env::home_dir().map(|h| h.join(".config/opencode"))
 }
 
 async fn user_denies(session_cwd: &str) -> UserDenies {
@@ -507,14 +574,20 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
             paths.push(std::path::PathBuf::from(inherited));
         }
     }
-    if let Some(home) = std::env::home_dir() {
-        let dir = home.join(".config/opencode");
+    if let Some(dir) = opencode_config_dir() {
         paths.push(dir.join("opencode.json"));
         paths.push(dir.join("opencode.jsonc"));
     }
-    for anc in std::path::Path::new(session_cwd).ancestors() {
+    // OpenCode merges direct files farthest-first, then `.opencode` files in
+    // the same order; later sources win per action, so collect in that order.
+    let ancestors: Vec<&std::path::Path> = std::path::Path::new(session_cwd).ancestors().collect();
+    for anc in ancestors.iter().rev() {
         for name in ["opencode.json", "opencode.jsonc"] {
             paths.push(anc.join(name));
+        }
+    }
+    for anc in ancestors.iter().rev() {
+        for name in ["opencode.json", "opencode.jsonc"] {
             paths.push(anc.join(".opencode").join(name));
         }
     }
@@ -530,40 +603,75 @@ async fn user_denies(session_cwd: &str) -> UserDenies {
     out
 }
 
-/// Re-stamp explicit user denials onto a stance rule object: blanket denies
-/// replace the action, shell pattern denies ride after the stance value so
-/// they still win the last match.
-fn preserve_denies(rules: &mut Value, denies: &UserDenies) {
+/// Overlay one scope of the reader's effective rules onto a stance rule
+/// object: their value wins per action, patterns keep their written order
+/// after the stance base. A second pass merges in place, never nestling.
+fn preserve_scope(rules: &mut Value, scope: &std::collections::HashMap<String, UserAction>) {
     let Some(map) = rules.as_object_mut() else {
         return;
     };
-    for action in &denies.blanket {
-        if map.contains_key(action.as_str()) {
-            map.insert(action.clone(), json!("deny"));
-        }
-    }
-    if !denies.bash_patterns.is_empty() {
-        match map.get_mut("bash") {
-            // Already a pattern map (a second pass): merge denies in place
-            // rather than nesting the map under "*".
-            Some(Value::Object(obj)) => {
-                for pattern in &denies.bash_patterns {
-                    if !obj.contains_key(pattern.as_str()) {
-                        obj.insert(pattern.clone(), json!("deny"));
+    for action in ["edit", "bash", "webfetch"] {
+        let wildcard = scope.get("*").cloned();
+        let user = scope.get(action).cloned().or_else(|| wildcard.clone());
+        let Some(user) = user else { continue };
+        let stance = map.get(action).cloned().unwrap_or_else(|| json!("allow"));
+        let merged = match user {
+            UserAction::Effect(effect) => json!(effect),
+            UserAction::Patterns(patterns) => {
+                // A wildcard-action effect is the base the patterns refine:
+                // `*` deny with a `git status` allow keeps both, in order.
+                let base = match wildcard {
+                    Some(UserAction::Effect(effect)) => json!(effect),
+                    _ => stance.clone(),
+                };
+                let mut obj = match stance {
+                    Value::Object(existing) => existing,
+                    _ => {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("*".into(), base.clone());
+                        obj
                     }
+                };
+                if matches!(base, Value::String(_))
+                    && matches!(obj.get("*"), Some(Value::String(_)))
+                    && base != obj["*"]
+                {
+                    obj.insert("*".into(), base);
                 }
-            }
-            Some(current) if *current != json!("deny") => {
-                let current = current.clone();
-                let mut obj = serde_json::Map::new();
-                obj.insert("*".into(), current);
-                for pattern in &denies.bash_patterns {
-                    obj.insert(pattern.clone(), json!("deny"));
+                for (pattern, effect) in patterns {
+                    obj.insert(pattern, json!(effect));
                 }
-                map.insert("bash".into(), Value::Object(obj));
+                Value::Object(obj)
             }
-            _ => {}
+        };
+        map.insert(action.into(), merged);
+    }
+}
+
+/// Every scope the reader configured: global onto the shared rules, their
+/// build-agent rules onto build's, any other named agent's onto its own
+/// entry (created from the shared rules when Wain wrote none for it).
+fn preserve_denies(rules: &mut Value, config: &mut Value, denies: &UserDenies) {
+    preserve_scope(rules, &denies.global);
+    let build_scope = denies
+        .agents
+        .get("build")
+        .cloned()
+        .unwrap_or_default();
+    preserve_scope(&mut config["agent"]["build"]["permission"], &denies.global);
+    preserve_scope(&mut config["agent"]["build"]["permission"], &build_scope);
+    for (name, scope) in &denies.agents {
+        if name == "build" || name == "plan" {
+            if name == "plan" {
+                preserve_scope(&mut config["agent"]["plan"]["permission"], &denies.global);
+                preserve_scope(&mut config["agent"]["plan"]["permission"], scope);
+            }
+            continue;
         }
+        if config["agent"][name].get("permission").is_none() {
+            config["agent"][name] = json!({"permission": {}});
+        }
+        preserve_scope(&mut config["agent"][name]["permission"], scope);
     }
 }
 
@@ -1012,24 +1120,10 @@ async fn read_stdout(
     status: Arc<Mutex<StatusTracker>>,
     queued: QueuedMessages,
     seq: Arc<AtomicU64>,
-    stance: ApprovalPolicy,
 ) -> Result<()> {
     let mut lines = BufReader::new(stdout).lines();
     let aggregate_usage = crate::binpath::opencode_v2().await;
-    // Enforcement is verified only for the 2.4.x line (its ACP captures
-    // prompt through delivered config). Older builds ignore it (#52284),
-    // 2.5.x ignored every channel in our probes, and an unread version
-    // warns too — visibility over silence.
-    let version = crate::binpath::opencode_version_tuple().await;
-    let honoring = (2, 4, 0) <= version && version < (2, 5, 0);
-    let config_ignored = !honoring && (aggregate_usage || version == (0, 0, 0));
-    let mut mapper = mapper::Mapper::new(
-        handles.session_id.clone(),
-        seq.clone(),
-        aggregate_usage,
-        stance,
-        config_ignored,
-    );
+    let mut mapper = mapper::Mapper::new(handles.session_id.clone(), seq.clone(), aggregate_usage);
     let mut ready = Some(ready);
     let mut transport: Option<Transport> = None;
     // Set once OpenCode's own title has been read back, so later turns ask
@@ -1098,26 +1192,6 @@ async fn read_stdout(
                     Ok(session) => {
                         transport = Some(Transport::OpenCode(session));
                         ready = None;
-                        // OpenCode 2 builds that ignore delivered config
-                        // leave Manual/Plan unenforced: say so in the
-                        // transcript instead of letting the pick lie.
-                        if let Some(text) = mapper.unenforced_notice() {
-                            let ingest = crate::session::Ingest {
-                                session_id: &handles.session_id,
-                                harness: OpenCode,
-                                session_cwd: &handles.session_cwd,
-                                status: &status,
-                                queued: &queued,
-                                flush_seq: &seq,
-                                flush_transport: transport.as_ref().unwrap(),
-                            };
-                            let notice = mapper.synthesize(AgentEventPayload::Notice {
-                                text,
-                                model: None,
-                                routine: None,
-                            });
-                            crate::session::ingest(&ingest, notice, &handles.app).await;
-                        }
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => ready = None,
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
@@ -1522,7 +1596,6 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
-            ApprovalPolicy::Auto,
         ));
 
         peer.write_all(concat!(
@@ -1719,20 +1792,31 @@ mod tests {
             r#"{
                 // the reader's own rules
                 "permission": {"bash": {"rm *": "deny"}, "edit": "deny"},
-                "permissions": [{"action": "shell", "resource": "sudo *", "effect": "deny"}],
             }"#,
         ))
         .unwrap();
+        let doc2: Value = serde_json::from_str(
+            r#"{"permissions": [{"action": "shell", "resource": "sudo *", "effect": "deny"}]}"#,
+        )
+        .unwrap();
         let mut denies = UserDenies::default();
         collect_denies(&doc, &mut denies);
-        assert_eq!(denies.blanket, ["edit"]);
-        assert_eq!(denies.bash_patterns, ["rm *", "sudo *"]);
+        collect_denies(&doc2, &mut denies);
+        assert!(matches!(
+            denies.global.get("edit"),
+            Some(UserAction::Effect(e)) if e == "deny"
+        ));
+        assert!(matches!(
+            denies.global.get("bash"),
+            Some(UserAction::Patterns(p)) if p == &[("sudo *".to_string(), "deny".to_string())]
+        ));
 
         let mut rules = permission_rules(ApprovalPolicy::Auto);
-        preserve_denies(&mut rules, &denies);
+        let mut config = stance_config("/r.md", ApprovalPolicy::Auto, Some(&[]));
+        preserve_denies(&mut rules, &mut config, &denies);
         assert_eq!(rules["edit"], "deny");
         assert_eq!(rules["bash"]["*"], "allow");
-        assert_eq!(rules["bash"]["rm *"], "deny");
+        assert!(rules["bash"]["rm *"].is_null());
         assert_eq!(rules["bash"]["sudo *"], "deny");
         assert_eq!(rules["external_directory"], "ask");
     }
@@ -1750,20 +1834,69 @@ mod tests {
         .unwrap();
         let mut denies = UserDenies::default();
         collect_denies(&doc, &mut denies);
-        assert_eq!(denies.blanket, ["bash"]);
-        assert_eq!(denies.bash_patterns, ["rm *"]);
+        assert!(matches!(
+            denies.global.get("bash"),
+            Some(UserAction::Effect(e)) if e == "deny"
+        ));
+        assert!(matches!(
+            denies.agents.get("build").and_then(|a| a.get("bash")),
+            Some(UserAction::Patterns(p)) if p == &[("rm *".to_string(), "deny".to_string())]
+        ));
 
-        // Preserving twice (v1 pass, then v2 pass) must not nest the map.
+        // Preserving twice (v1 pass, then v2 pass) must not nest the map,
+        // and a per-agent deny stays on its own agent.
         let mut rules = permission_rules(ApprovalPolicy::Auto);
+        let mut config = stance_config("/r.md", ApprovalPolicy::Auto, Some(&["explore".to_string()]));
         let pattern_denies = UserDenies {
-            blanket: Vec::new(),
-            bash_patterns: vec!["rm *".to_string()],
+            global: [(
+                "bash".to_string(),
+                UserAction::Patterns(vec![("rm *".to_string(), "deny".to_string())]),
+            )]
+            .into(),
+            agents: [(
+                "explore".to_string(),
+                [(
+                    "bash".to_string(),
+                    UserAction::Effect("deny".to_string()),
+                )]
+                .into(),
+            )]
+            .into(),
         };
-        preserve_denies(&mut rules, &pattern_denies);
-        preserve_denies(&mut rules, &pattern_denies);
+        preserve_denies(&mut rules, &mut config, &pattern_denies);
+        preserve_denies(&mut rules, &mut config, &pattern_denies);
         assert_eq!(rules["bash"]["*"], "allow");
         assert_eq!(rules["bash"]["rm *"], "deny");
         assert!(rules["bash"].as_object().unwrap().values().all(|v| v.is_string()));
+        // Explore's deny lands on Explore only; Build keeps the allowance.
+        assert_eq!(config["agent"]["explore"]["permission"]["bash"], "deny");
+        assert_eq!(config["agent"]["build"]["permission"]["bash"]["*"], "allow");
+
+        // A wildcard-action deny expands over the routine actions, and an
+        // allow exception after it keeps its place.
+        let wild: Value = serde_json::from_str(
+            r#"{"permission": {"*": "deny", "bash": {"git status *": "allow"}}}"#,
+        )
+        .unwrap();
+        let mut wild_denies = UserDenies::default();
+        collect_denies(&wild, &mut wild_denies);
+        let mut auto = permission_rules(ApprovalPolicy::Auto);
+        let mut auto_config = stance_config("/r.md", ApprovalPolicy::Auto, Some(&[]));
+        preserve_denies(&mut auto, &mut auto_config, &wild_denies);
+        assert_eq!(auto["edit"], "deny");
+        assert_eq!(auto["webfetch"], "deny");
+        assert_eq!(auto["bash"]["*"], "deny");
+        assert_eq!(auto["bash"]["git status *"], "allow");
+    }
+
+    #[test]
+    fn unenforced_notice_names_only_unenforced_stances() {
+        use ApprovalPolicy::*;
+        assert!(unenforced_notice_text(Manual, true).unwrap().contains("Ask every time"));
+        assert!(unenforced_notice_text(Auto, true).unwrap().contains("protected-action"));
+        assert!(unenforced_notice_text(Plan, true).is_none());
+        assert!(unenforced_notice_text(BypassPermissions, true).is_none());
+        assert!(unenforced_notice_text(Manual, false).is_none());
     }
 
     /// `edit` is never global while OpenCode can name its agents: it puts the
