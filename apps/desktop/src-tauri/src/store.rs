@@ -6354,9 +6354,10 @@ mod page_tests {
         .unwrap();
         assert!(!found);
 
-        let reply = text(2, false).replace("assistant_text", r"assistant_\u0074ext");
+        let reply: AgentEvent = serde_json::from_str(&text(2, false)).unwrap();
+        let reply = serde_json::to_string(&reply).unwrap().replace("assistant_text", r"assistant_\u0074ext");
         log.get_mut().extend_from_slice(br#"{"id":"interrupted"#);
-        log.get_mut().extend_from_slice(reply.trim_end().as_bytes());
+        log.get_mut().extend_from_slice(reply.as_bytes());
         visit_events(&mut log, 7, br#""assistant_text""#, |e| {
             found = matches(e);
             !found
