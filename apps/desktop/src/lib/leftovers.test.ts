@@ -9,7 +9,7 @@ const row = (patch: Partial<LeftoverServer>): LeftoverServer => ({
   cwd: "/repo/app",
   sessionId: "s1",
   sessionTitle: "Fix the header",
-  born: 12345,
+  born: "12345",
   verified: false,
   pending: false,
   ...patch,

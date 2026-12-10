@@ -3196,7 +3196,11 @@ impl SessionManager {
             };
             // No scope journal off Unix: verify the snapshotted descendants
             // (agent and this session's terminals alike) actually exited,
-            // and journal any survivor for the retry loop.
+            // and journal any survivor for the retry loop. Terminals end
+            // first: their descendants are legitimately alive until then,
+            // and verifying before the stop would refuse healthy ends.
+            #[cfg(any(feature = "serve", feature = "desktop"))]
+            crate::terminal::end_session(session_id).await;
             match killed {
                 Ok(()) => crate::local_servers::verify_gone(&leftovers.descendants, verify_cleanup).await,
                 Err(e) => {

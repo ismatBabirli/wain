@@ -19,6 +19,11 @@ pub(crate) const MARKER: &str = "WAIN_PROCESS_SCOPE";
 pub(crate) fn birth_of(pid: u32) -> Option<u64> {
     process::read(pid).map(|p| p.identity.born())
 }
+
+/// Identity-bound signal for a pid recorded by birth stamp alone.
+pub(crate) fn signal_born(pid: u32, born: u64, how: i32) -> bool {
+    process::signal_birth(pid, born, how)
+}
 const TERM_GRACE: Duration = Duration::from_secs(5);
 const VERIFY_GRACE: Duration = Duration::from_secs(1);
 // Fx can prewarm a child for a composer that has no index row for 60s.

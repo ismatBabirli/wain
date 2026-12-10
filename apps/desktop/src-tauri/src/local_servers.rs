@@ -402,7 +402,8 @@ pub struct LeftoverServer {
     pub session_title: Option<String>,
     /// Kernel birth stamp, echoed back on Stop so the stop re-verifies the
     /// exact process that was displayed, not whichever holds the pid/port now.
-    pub born: Option<u64>,
+    /// Decimal text: a Windows FILETIME overflows JS's exact-integer range.
+    pub born: Option<String>,
     pub verified: bool,
     /// Cleanup already ran and could not verify this one's exit.
     pub pending: bool,
@@ -416,7 +417,7 @@ pub(crate) struct SessionEndSnapshot {
     /// Agent and task-terminal descendants, for the non-Unix verify: no
     /// scope journal records them there, so only this snapshot can check.
     #[cfg(not(unix))]
-    descendants: Vec<OwnedRecord>,
+    pub(crate) descendants: Vec<OwnedRecord>,
 }
 
 /// The journal of cleanup that could not verify an exit, one file per session
@@ -527,19 +528,32 @@ fn pid_gone(pid: u32) -> bool {
     false
 }
 
-/// Signals one process: TERM where the platform has one, hard kill on Windows.
-fn signal_pid(pid: u32, terminate: bool) {
+/// Signals one process: TERM where the platform has one, hard kill on
+/// Windows. With a birth stamp the check lives inside the signal path
+/// (audit token / pidfd), so a pid reused between check and kill is never
+/// signalled; without one the stamp is re-read immediately before.
+fn signal_pid(pid: u32, born: Option<u64>, terminate: bool) {
     if pid <= 1 || pid == std::process::id() {
         return;
     }
     #[cfg(unix)]
-    unsafe {
-        libc::kill(pid as libc::pid_t, if terminate { libc::SIGTERM } else { libc::SIGKILL });
+    {
+        let how = if terminate { libc::SIGTERM } else { libc::SIGKILL };
+        match born {
+            Some(b) => {
+                crate::session_processes::signal_born(pid, b, how);
+            }
+            None => unsafe {
+                libc::kill(pid as libc::pid_t, how);
+            },
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = terminate;
-        crate::platform::kill(pid);
+        if born.map_or(true, |b| birth_of(pid) == Some(b)) {
+            crate::platform::kill(pid);
+        }
     }
 }
 
@@ -561,7 +575,7 @@ fn terminate_tree(tree: &HashMap<u32, Option<u64>>) -> bool {
     };
     for (&pid, &born) in tree {
         if identity_alive(pid, born) {
-            signal_pid(pid, true);
+            signal_pid(pid, born, true);
         }
     }
     let mut waited = Duration::ZERO;
@@ -572,7 +586,7 @@ fn terminate_tree(tree: &HashMap<u32, Option<u64>>) -> bool {
     if alive(tree) > 0 {
         for (&pid, &born) in tree {
             if identity_alive(pid, born) {
-                signal_pid(pid, false);
+                signal_pid(pid, born, false);
             }
         }
         waited = Duration::ZERO;
@@ -584,65 +598,110 @@ fn terminate_tree(tree: &HashMap<u32, Option<u64>>) -> bool {
     alive(tree) == 0
 }
 
+/// What a stop attempt settled. `survivors` are descendants still alive
+/// after the listener itself died: once the parent is gone they reparent
+/// and no later walk can find them, so their identities are captured here,
+/// while the tree is still walked, and journaled by the caller.
+struct TerminateOutcome {
+    done: bool,
+    survivors: Vec<OwnedRecord>,
+}
+
+impl TerminateOutcome {
+    fn done() -> Self {
+        Self { done: true, survivors: Vec::new() }
+    }
+    fn pending() -> Self {
+        Self { done: false, survivors: Vec::new() }
+    }
+}
+
 /// Re-verifies one record against the live process table, then stops its
 /// tree. Identity is held across the whole stop:
 ///
-/// - a birth mismatch (or a different process name where no stamp exists)
-///   means the recorded process already exited and the pid is a stranger's:
-///   the record is done, and nothing is signalled;
-/// - an unreadable cwd or a failed listener enumeration proves nothing, so
-///   the record stays pending instead of being dropped or signalled blind;
+/// - a positively different birth or name means the recorded process
+///   already exited and the pid is a stranger's: the record is done, and
+///   nothing is signalled;
+/// - an unreadable birth, cwd or listener enumeration proves nothing, so
+///   the record stays pending instead of being dropped or signalled blind —
+///   a birthless record needs a positive name match before any signal;
 /// - every signal round re-checks birth stamps (see [`terminate_tree`]).
-fn terminate_record(record: &OwnedRecord) -> bool {
+fn terminate_record(record: &OwnedRecord) -> TerminateOutcome {
     if pid_gone(record.pid) {
-        return true;
+        return TerminateOutcome::done();
     }
-    if let Some(born) = record.born {
-        if birth_of(record.pid) != Some(born) {
-            return true;
-        }
+    match record.born {
+        Some(born) => match birth_of(record.pid) {
+            Some(b) if b == born => {}
+            // Another process holds the pid now: the recorded one is gone.
+            Some(_) => return TerminateOutcome::done(),
+            // Unreadable: inconclusive, neither dropped nor signalled.
+            None => return TerminateOutcome::pending(),
+        },
+        None => {}
     }
     let listeners = listening_checked();
-    if record.port != 0 {
-        if let Some(list) = &listeners {
-            if !record.process.is_empty() {
-                if let Some((_, name, _)) =
-                    list.iter().find(|(pid, _, port)| *pid == record.pid && *port == record.port)
-                {
-                    if *name != record.process {
-                        return true;
+    if record.born.is_none() {
+        // No stamp to hold (the read failed at snapshot time): only a
+        // positive identification from this read authorizes any signal.
+        if record.port != 0 {
+            match &listeners {
+                Some(list) => {
+                    let Some((_, name, _)) =
+                        list.iter().find(|(pid, _, port)| *pid == record.pid && *port == record.port)
+                    else {
+                        return TerminateOutcome::pending();
+                    };
+                    if !record.process.is_empty() && *name != record.process {
+                        return TerminateOutcome::done();
                     }
                 }
+                None => return TerminateOutcome::pending(),
             }
-        }
-    } else if record.born.is_none() && !record.process.is_empty() {
-        // No stamp to hold (the read failed at snapshot time): fall back to
-        // the image name so a reused pid is not signalled on sight alone.
-        let procs = processes();
-        let current = procs.args.get(&record.pid).cloned().unwrap_or_default();
-        if !current.is_empty() && current != record.process {
-            return true;
+        } else {
+            let procs = processes();
+            match procs.args.get(&record.pid) {
+                Some(current) if *current == record.process => {}
+                Some(_) => return TerminateOutcome::done(),
+                None => return TerminateOutcome::pending(),
+            }
         }
     }
     if let Some(cwd) = &record.cwd {
         let now = cwd_of(vec![record.pid]);
         match now.get(&record.pid) {
             Some(p) if resolved(p) == resolved(cwd) => {}
-            _ => return false,
+            _ => return TerminateOutcome::pending(),
         }
     }
     let mut tree: HashMap<u32, Option<u64>> =
         descendants(record.pid).into_iter().map(|p| (p, birth_of(p))).collect();
     tree.insert(record.pid, record.born.or_else(|| birth_of(record.pid)));
-    if !terminate_tree(&tree) {
-        return false;
+    let all_dead = terminate_tree(&tree);
+    let procs = processes();
+    let survivors: Vec<OwnedRecord> = tree
+        .iter()
+        .filter(|(&pid, &born)| pid != record.pid && identity_alive(pid, born))
+        .map(|(&pid, &born)| OwnedRecord {
+            session_id: record.session_id.clone(),
+            pid,
+            port: 0,
+            process: procs.args.get(&pid).cloned().unwrap_or_default(),
+            cwd: None,
+            born,
+        })
+        .collect();
+    if !all_dead || !survivors.is_empty() {
+        return TerminateOutcome { done: false, survivors };
     }
     if record.port == 0 {
-        return true;
+        return TerminateOutcome::done();
     }
     match listening_checked() {
-        Some(list) => !list.iter().any(|(pid, _, port)| *pid == record.pid && *port == record.port),
-        None => false,
+        Some(list) if !list.iter().any(|(pid, _, port)| *pid == record.pid && *port == record.port) => {
+            TerminateOutcome::done()
+        }
+        _ => TerminateOutcome::pending(),
     }
 }
 
@@ -654,8 +713,11 @@ fn pending_matches(
     port: u16,
     births: &HashMap<u32, Option<u64>>,
 ) -> bool {
-    record.pid == pid
-        && record.port == port
+    // Port 0 records are snapshotted descendants (Windows, where no scope
+    // journal exists): they match their listener by pid and birth alone, so
+    // a surviving descendant that holds a real port still surfaces.
+    (record.port == port || record.port == 0)
+        && record.pid == pid
         && record.born.map_or(true, |born| births.get(&pid).copied().flatten() == Some(born))
 }
 
@@ -688,7 +750,7 @@ fn classify(
                 cwd: cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 session_id: Some(record.session_id.clone()),
                 session_title: ended.iter().find(|(id, _, _)| *id == record.session_id).map(|(_, t, _)| t.clone()),
-                born: births.get(pid).copied().flatten(),
+                born: births.get(pid).copied().flatten().map(|b| b.to_string()),
                 verified: true,
                 pending: true,
             });
@@ -709,7 +771,7 @@ fn classify(
             cwd: Some(cwd.to_string_lossy().into_owned()),
             session_id: Some(session_id.clone()),
             session_title: Some(title.clone()),
-            born: births.get(pid).copied().flatten(),
+            born: births.get(pid).copied().flatten().map(|b| b.to_string()),
             verified: false,
             pending: false,
         });
@@ -788,7 +850,7 @@ pub async fn stop_leftover_server(
     port: u16,
     process: String,
     cwd: Option<String>,
-    born: Option<u64>,
+    born: Option<String>,
 ) -> Result<bool, String> {
     let (items, roots) = live_roots().await;
     let home = crate::store::get_home_app_dir().await.map_err(|e| e.to_string())?;
@@ -815,7 +877,9 @@ pub async fn stop_leftover_server(
         // replacement that took the pid/port since: every echoed evidence
         // field has to match the fresh classification exactly.
         if row.process != process || row.cwd != cwd || row.born != born {
-            return Ok(false);
+            // Changed since displayed: no retry is queued for a process
+            // nobody has verified as the leftover.
+            return Err("changed".into());
         }
         let record = pending
             .iter()
@@ -829,11 +893,17 @@ pub async fn stop_leftover_server(
                 cwd: row.cwd.as_ref().map(PathBuf::from),
                 born: births.get(&pid).copied().flatten(),
             });
-        if terminate_record(&record) {
+        let outcome = terminate_record(&record);
+        if outcome.done {
             drop_pending(&home2, &record.session_id, std::slice::from_ref(&record));
+            if !outcome.survivors.is_empty() {
+                record_pending(&home2, &outcome.survivors);
+            }
             Ok(true)
         } else {
-            record_pending(&home2, std::slice::from_ref(&record));
+            let mut journal = vec![record.clone()];
+            journal.extend(outcome.survivors);
+            record_pending(&home2, &journal);
             Ok(false)
         }
     })
@@ -951,14 +1021,25 @@ pub(crate) async fn stop_cwd_owned(
     }
     let records = snapshot.cwd_owned.clone();
     let home = crate::store::get_home_app_dir().await?;
-    let survivors = tokio::task::spawn_blocking(move || {
-        records.iter().filter(|r| !terminate_record(r)).cloned().collect::<Vec<_>>()
+    let (survivors, pending) = tokio::task::spawn_blocking(move || {
+        let mut survivors = Vec::new();
+        let mut pending = Vec::new();
+        for r in &records {
+            let outcome = terminate_record(r);
+            if !outcome.done {
+                pending.push(r.clone());
+            }
+            survivors.extend(outcome.survivors);
+        }
+        (survivors, pending)
     })
     .await
     .unwrap_or_default();
-    if !survivors.is_empty() {
-        record_pending(&home, &survivors);
-        let ports: Vec<String> = survivors.iter().map(|r| r.port.to_string()).collect();
+    if !pending.is_empty() || !survivors.is_empty() {
+        let mut journal = pending.clone();
+        journal.extend(survivors);
+        record_pending(&home, &journal);
+        let ports: Vec<String> = pending.iter().map(|r| r.port.to_string()).collect();
         if verify {
             anyhow::bail!(
                 "Could not stop every dev server of session {}. Still listening: {}. Its data was kept.",
@@ -1023,10 +1104,13 @@ pub(crate) async fn verify_gone(records: &[OwnedRecord], verify: bool) -> anyhow
     for record in &survivors {
         if record.port != 0 {
             let record = record.clone();
-            let stopped = tokio::task::spawn_blocking(move || terminate_record(&record))
+            let outcome = tokio::task::spawn_blocking(move || terminate_record(&record))
                 .await
-                .unwrap_or(false);
-            if stopped {
+                .unwrap_or_else(|_| TerminateOutcome::pending());
+            if !outcome.survivors.is_empty() {
+                still.extend(outcome.survivors);
+            }
+            if outcome.done {
                 continue;
             }
         }
@@ -1061,40 +1145,39 @@ pub(crate) async fn run_leftover_retry() {
     loop {
         tick.tick().await;
         let Ok(home) = crate::store::get_home_app_dir().await else { continue };
-        let (items, roots) = live_roots().await;
-        let live_owned = tokio::task::spawn_blocking(move || owned_under(&roots))
-            .await
-            .unwrap_or_default();
-        let live_trees: Vec<PathBuf> = items
-            .iter()
-            .filter(|i| !i.archived)
-            .map(|i| resolved(Path::new(&i.cwd)))
-            .collect();
-        let active: HashMap<String, bool> = items
-            .into_iter()
-            .map(|i| (i.session_id, i.archived))
-            .collect();
         let mut by_session: HashMap<String, Vec<OwnedRecord>> = HashMap::new();
         for record in load_pending(&home) {
             by_session.entry(record.session_id.clone()).or_default().push(record);
         }
         for (session_id, records) in by_session {
-            match active.get(&session_id) {
+            // Eligibility is read under the lifecycle lock: a reopen that
+            // commits first (it takes the same lock) must win over a retry
+            // that decided from a snapshot taken before it.
+            let _lifecycle = crate::session_processes::lock(&session_id).await;
+            let item = match crate::store::get_session_index_item(&session_id).await {
+                Ok(item) => item,
+                // An unreadable index proves nothing about the end: skip
+                // this tick rather than signalling on a stale snapshot.
+                Err(_) => continue,
+            };
+            if item.as_ref().is_some_and(|i| !i.archived) {
                 // Live again (unsettled, or its end never committed): its
                 // processes are its own once more, so the record is moot.
-                Some(false) => {
-                    drop_pending(&home, &session_id, &records);
-                    continue;
-                }
-                // Archived or deleted: the end stands, retry may proceed.
-                Some(true) | None => {}
+                drop_pending(&home, &session_id, &records);
+                continue;
             }
-            let _lifecycle = crate::session_processes::lock(&session_id).await;
-            let live_owned = live_owned.clone();
-            let live_trees = live_trees.clone();
+            let (items, roots) = live_roots().await;
+            let live_owned = tokio::task::spawn_blocking(move || owned_under(&roots))
+                .await
+                .unwrap_or_default();
+            let live_trees: Vec<PathBuf> = items
+                .iter()
+                .filter(|i| !i.archived)
+                .map(|i| resolved(Path::new(&i.cwd)))
+                .collect();
             let home2 = home.clone();
             let records2 = records.clone();
-            let done = tokio::task::spawn_blocking(move || {
+            let (done, fresh) = tokio::task::spawn_blocking(move || {
                 let excluded = |r: &OwnedRecord| {
                     if live_owned.contains(&r.pid) {
                         return true;
@@ -1107,15 +1190,26 @@ pub(crate) async fn run_leftover_retry() {
                         None => false,
                     }
                 };
-                records2
-                    .iter()
-                    .filter(|r| !excluded(r) && terminate_record(r))
-                    .cloned()
-                    .collect::<Vec<_>>()
+                let mut done = Vec::new();
+                let mut fresh = Vec::new();
+                for r in &records2 {
+                    if excluded(r) {
+                        continue;
+                    }
+                    let outcome = terminate_record(r);
+                    if outcome.done {
+                        done.push(r.clone());
+                    }
+                    fresh.extend(outcome.survivors);
+                }
+                (done, fresh)
             })
             .await
             .unwrap_or_default();
             drop_pending(&home2, &session_id, &done);
+            if !fresh.is_empty() {
+                record_pending(&home2, &fresh);
+            }
         }
     }
 }
@@ -1637,7 +1731,7 @@ mod tests {
             cwd: Some(PathBuf::from(&dir)),
             born: None,
         };
-        let stopped = terminate_record(&record);
+        let stopped = terminate_record(&record).done;
         // Read before any cleanup kill below: the assertion must judge what
         // production stopped, not what this test then kills itself.
         let kid_gone = pid_gone(kid);

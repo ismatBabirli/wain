@@ -164,6 +164,17 @@ pub(super) fn signal(p: Identity, sid: u32, how: i32) -> bool {
     os::signal(p, sid, how)
 }
 
+/// Signals the process `pid` only if it is still the one `born` describes,
+/// with the identity check inside the signal path itself (audit token on
+/// macOS, pidfd on Linux) rather than a caller-side check-then-kill race.
+pub(super) fn signal_birth(pid: u32, born: u64, how: i32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let Some(p) = read(pid) else { return false };
+    p.identity.born == born && signal(p.identity, p.sid, how)
+}
+
 /// Whether this host can signal a descendant by its kernel identity.
 pub(super) fn scoped_signals_available() -> bool {
     #[cfg(target_os = "macos")]

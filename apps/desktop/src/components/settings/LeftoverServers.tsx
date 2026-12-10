@@ -44,7 +44,6 @@ export default function LeftoverServers({ machines }: { machines: ServerId[] }) 
       .then((found) => {
         if (readSeq.current === seq && serverRef.current === target) {
           setRows(found);
-          setNotice(null);
         }
       })
       .catch(() => {
@@ -54,6 +53,7 @@ export default function LeftoverServers({ machines }: { machines: ServerId[] }) 
 
   useEffect(() => {
     setConfirming(null);
+    setNotice(null);
     read();
   }, [read]);
 
@@ -74,8 +74,14 @@ export default function LeftoverServers({ machines }: { machines: ServerId[] }) 
         }
         read();
       })
-      .catch(() => {
-        if (serverRef.current === target) setUnreachable(true);
+      .catch((e) => {
+        if (serverRef.current !== target) return;
+        if (String(e).includes("changed")) {
+          setNotice("That process changed since it was listed. Refresh and review it again.");
+          read();
+        } else {
+          setUnreachable(true);
+        }
       })
       .finally(() => setBusy(null));
   };
