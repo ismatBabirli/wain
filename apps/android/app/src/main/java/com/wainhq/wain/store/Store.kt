@@ -888,7 +888,10 @@ class Store(private val context: Context) {
         // the current sleeping; on the dismissal-epoch branch alone the
         // read's own sleeping is the newer-or-equal sample and stands.
         val base = if (held != null) {
-            if (read.modified < held.modified) read.copy(dismissedPrs = held.dismissedPrs, sleeping = held.sleeping)
+            // The preserved sleeping carries held's modified with it: the
+            // stale-reply guard compares timestamps, so keeping the stale
+            // read's would let the next older sample overwrite this wake.
+            if (read.modified < held.modified) read.copy(dismissedPrs = held.dismissedPrs, sleeping = held.sleeping, modified = held.modified)
             else read.copy(dismissedPrs = held.dismissedPrs)
         } else read
         val s = statuses[key] ?: return base

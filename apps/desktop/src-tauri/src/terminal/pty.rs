@@ -238,14 +238,19 @@ pub(super) fn write_loop(
 ) {
     std::thread::spawn(move || {
         while let Ok((seqs, bytes, reserved)) = inputs.recv() {
+            let write_started = std::time::Instant::now();
             if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
+                term.writer_failed(&seqs, reserved);
+                while let Ok((seqs, _bytes, reserved)) = inputs.try_recv() {
+                    term.writer_failed(&seqs, reserved);
+                }
                 break;
             }
             // Delivery is here, not at the channel send: the line becomes
             // visible to sleep's grace clock only once its bytes are written,
             // and only the bytes admission reserved are released — unreserved
             // agent/Stop writes must not drain reader backlog on paper.
-            term.writer_delivered(&seqs, reserved);
+            term.writer_delivered(&seqs, reserved, write_started);
         }
     });
 }

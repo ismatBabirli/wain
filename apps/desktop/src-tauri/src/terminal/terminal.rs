@@ -737,15 +737,18 @@ impl Inner {
                     !entry.unknown
                         && (entry.text == *ack || (entry.text.len() >= 128 && ack.starts_with(&entry.text)))
                 };
-                // Delivered matches first, then undelivered: the output pump
+                // Delivered matches first, then handed ones: the output pump
                 // can process CommandStart before the writer thread records
                 // delivery (write+flush precedes its callback), and that ack
                 // is still this line's — leaving it would strand it as a
                 // phantom blocker after the command it started has finished.
+                // Only handed entries qualify: a frame still queued in the
+                // reader worker has not reached the PTY, so this start
+                // cannot be its, however equal the text.
                 self.submitted
                     .iter()
                     .position(|entry| entry.delivered.is_some() && textual(entry))
-                    .or_else(|| self.submitted.iter().position(|entry| textual(entry)))
+                    .or_else(|| self.submitted.iter().position(|entry| entry.handed && textual(entry)))
             })
         } else {
             // FIFO, skipping known-empty lines: a blank Enter starts no
@@ -767,9 +770,17 @@ impl Inner {
         // contradict.
         let take_pending = match (&pending_peek, &matched_agent, matched) {
             (Some((pid, _)), Some(aid), _) => pid == aid,
-            (Some((_, ptext)), None, None) => {
+            (Some((pid, ptext)), None, None) => {
                 ack_text.as_ref().is_some_and(|ack| is_prefix_command(ptext, ack))
-                    || (!self.integrated && ack_text.is_none())
+                    // Unintegrated foreground probe: only once pending's own
+                    // submission reached the PTY — before that, the process
+                    // in the foreground is not pending's to claim.
+                    || (!self.integrated
+                        && ack_text.is_none()
+                        && self.submitted.iter().any(|entry| {
+                            entry.agent_id.as_deref() == Some(pid.as_str())
+                                && (entry.delivered.is_some() || entry.handed)
+                        }))
             }
             _ => false,
         };
@@ -1033,16 +1044,19 @@ impl Inner {
     /// them — the channel send in `input` is not delivery: the writer can
     /// still be blocked behind an earlier write, and a line's visibility
     /// window must not run while it sits in that backlog.
-    fn mark_delivered(&mut self, seqs: &[u64]) {
+    fn mark_delivered(&mut self, seqs: &[u64], write_started: Instant) {
         // The output pump can process this line's PromptEnd before this
         // callback runs: the shell consumed it by then, so delivery is
-        // back-dated to that ready moment — never before the stamp.
+        // back-dated to that ready moment. Bounded by this write's start,
+        // not the enqueue stamp: a prompt ready before this frame reached
+        // the head of the writer backlog belongs to an earlier command,
+        // and back-dating to it could expire this line on arrival.
         let now = Instant::now();
         let ready = self.ready_at;
         for entry in self.submitted.iter_mut().filter(|entry| seqs.contains(&entry.seq)) {
             if entry.delivered.is_none() {
                 entry.delivered = Some(match ready {
-                    Some(at) if at >= entry.stamped && at <= now => at,
+                    Some(at) if at >= entry.stamped && at >= write_started && at <= now => at,
                     _ => now,
                 });
             }
@@ -1245,10 +1259,20 @@ impl Term {
 
     /// Marks delivered lines whose bytes the PTY writer just wrote, and
     /// releases their queued-byte budget at the same moment.
-    fn writer_delivered(&self, seqs: &[u64], len: usize) {
+    fn writer_delivered(&self, seqs: &[u64], len: usize, write_started: Instant) {
         let mut inner = lock(&self.inner);
-        inner.mark_delivered(seqs);
+        inner.mark_delivered(seqs, write_started);
         inner.queued_bytes = inner.queued_bytes.saturating_sub(len);
+    }
+
+    /// A failed PTY write: the frame and everything behind it in the writer
+    /// channel will never be delivered (the receiver drops with this
+    /// thread), so their stamps and byte reservations leave with it —
+    /// otherwise they read as sleep blockers for a shell that never saw them.
+    fn writer_failed(&self, seqs: &[u64], reserved: usize) {
+        let mut inner = lock(&self.inner);
+        inner.drop_submitted(seqs);
+        inner.queued_bytes = inner.queued_bytes.saturating_sub(reserved);
     }
 }
 
@@ -1762,18 +1786,20 @@ async fn poll() {
                         _ => {}
                     }
                     // A command too quick for the poll to see still ran —
-                    // but only once its submission was actually delivered:
-                    // the pending clock starts at the Run call, and type_in
-                    // can spend it waiting for the lifecycle lock (a sleep
-                    // in flight), during which nothing was sent to finish.
-                    let pending_delivered = inner.pending.as_ref().is_some_and(|p| {
+                    // but the clock is the pending submission's delivery,
+                    // not the Run call: type_in can spend the Run clock
+                    // waiting for the lifecycle lock (a sleep in flight),
+                    // and the first poll after a late delivery must not
+                    // report finished a command the shell has barely seen.
+                    let pending_delivered_at = inner.pending.as_ref().and_then(|p| {
                         inner
                             .submitted
                             .iter()
-                            .any(|entry| entry.delivered.is_some() && entry.agent_id.as_deref() == Some(&p.id))
+                            .filter(|entry| entry.agent_id.as_deref() == Some(&p.id))
+                            .filter_map(|entry| entry.delivered)
+                            .max()
                     });
-                    if pending_delivered
-                        && inner.pending.as_ref().is_some_and(|p| p.at.elapsed() > Duration::from_secs(3))
+                    if pending_delivered_at.is_some_and(|at| at.elapsed() > Duration::from_secs(3))
                         && inner.command.is_none()
                     {
                         inner.start_command(None, &mut fx);
