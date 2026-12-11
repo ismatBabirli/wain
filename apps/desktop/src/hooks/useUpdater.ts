@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { onFocusChange } from "@/lib/focus";
-import { invoke, listen } from "@/lib/transport";
+import type { LiveState } from "@/lib/resync";
+import { invoke, listen, LOCAL, serverOfPath, serverOfSession } from "@/lib/transport";
 
 import { useLocalStorage } from "@/hooks/useLocalStorage";
-import type { InstallError, UpdateChannel, UpdateStatus } from "@/types/events";
+import type { InstallError, SessionIndexItem, SessionStatus, UpdateChannel, UpdateStatus } from "@/types/events";
 
 // A release should reach a window left open within the hour, and a check that
 // finds nothing is one small manifest read.
@@ -60,6 +61,18 @@ export function updateFailure(manual: ManualCheck): string | null {
   return null;
 }
 
+/// A local turn holds the app update. Older local servers need the index as a fallback.
+export function localTurnRunning(
+  statuses: Record<string, SessionStatus>,
+  fallbackRows: readonly Pick<SessionIndexItem, "sessionId" | "cwd" | "status">[] = [],
+): boolean {
+  return Object.entries(statuses).some(([id, status]) =>
+    status === "in_progress" && serverOfSession(id) === LOCAL,
+  ) || fallbackRows.some(({ sessionId, cwd, status }) =>
+    status === "in_progress" && !Object.hasOwn(statuses, sessionId) && serverOfPath(cwd) === LOCAL,
+  );
+}
+
 /// Checks for an update on launch, every hour, and when the window regains
 /// focus 15 minutes after the last check, and holds what the backend reports
 /// back.
@@ -74,7 +87,7 @@ export function updateFailure(manual: ManualCheck): string | null {
 /// `channel` is what re-arms the effect below, the change would take on the
 /// next launch and not before. The same trap `useTheme` became a module store
 /// to escape; one owner and a prop is enough for two surfaces.
-export function useUpdater() {
+export function useUpdater(blocked: boolean) {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
   const [manual, setManual] = useState<ManualCheck>("idle");
   const [channel, setChannel] = useLocalStorage<UpdateChannel>(
@@ -87,6 +100,10 @@ export function useUpdater() {
   // whole bundle has downloaded.
   const statusRef = useRef(status);
   statusRef.current = status;
+
+  // A local turn can start while the server update dialog is open.
+  const blockedRef = useRef(blocked);
+  blockedRef.current = blocked;
 
   // A check runs the download too, so a second one overlapping the first would
   // fetch the same bundle twice. StrictMode's double effect makes that the
@@ -182,7 +199,10 @@ export function useUpdater() {
   // rejection — the IPC itself failing — reads as `install`, the safe half:
   // claiming a swap that never happened sends the reader to quit for nothing,
   // where the other way round costs one press of a button that then works.
-  const install = useCallback(() => {
+  const install = useCallback(async () => {
+    if (blockedRef.current) return;
+    const live = await invoke<Pick<LiveState, "running">>("live_state", {}, LOCAL).catch(() => null);
+    if (blockedRef.current || live?.running?.length) return;
     setManual("idle");
     return invoke("install_update").catch((e: unknown) => {
       console.error("[update install]", e);

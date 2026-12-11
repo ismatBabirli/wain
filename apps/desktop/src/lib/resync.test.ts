@@ -1,8 +1,27 @@
 import { describe, expect, it } from "vitest";
-import type { AgentEvent } from "@/types/events";
-import { appendLive, mergeMissed, missedEvents } from "./resync";
+import type { AgentEvent, SessionStatus } from "@/types/events";
+import { appendLive, mergeMissed, missedEvents, restoreRunning } from "./resync";
 
 const ev = (id: string, seq: number) => ({ id, seq, payload: { type: "x" } }) as unknown as AgentEvent;
+
+describe("restoreRunning", () => {
+  const withoutLocal = (statuses: Record<string, SessionStatus>) =>
+    Object.fromEntries(Object.entries(statuses).filter(([id]) => id === "remote"));
+
+  it("restores a local turn missed during a reconnect and clears the old one", () => {
+    const statuses = { oldLocal: "in_progress", remote: "in_progress" } as const;
+    expect(restoreRunning(statuses, withoutLocal, ["newLocal"])).toEqual({
+      newLocal: "in_progress",
+      remote: "in_progress",
+    });
+    expect(restoreRunning(statuses, withoutLocal, [])).toEqual({ remote: "in_progress" });
+  });
+
+  it("keeps received statuses when a requested snapshot arrives late", () => {
+    expect(restoreRunning({ finished: "idle", started: "in_progress" }, withoutLocal, ["finished", "unseen"], true))
+      .toEqual({ finished: "idle", started: "in_progress", unseen: "in_progress" });
+  });
+});
 
 describe("mergeMissed", () => {
   it("puts what the read returned ahead of what arrived live during it", () => {

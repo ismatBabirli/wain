@@ -2670,9 +2670,10 @@ pub fn reconnect_servers() {
     }
     announce();
     tokio::spawn(async {
-        let Ok(state) = server_invoke(LOCAL.into(), "live_state".into(), Value::Null, None).await else {
+        let Ok(Value::Object(mut state)) = server_invoke(LOCAL.into(), "live_state".into(), Value::Null, None).await else {
             return;
         };
+        state.insert("replayed".into(), Value::Bool(true));
         if let Some(sink) = SINK.get() {
             let _ = sink.emit("server_event", json!({ "server": LOCAL, "event": "live_state", "payload": state }));
         }

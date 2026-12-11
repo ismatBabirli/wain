@@ -1088,8 +1088,8 @@ struct Call {
 
 /// What lives in this process's memory and in no log, sent to every client as
 /// it connects: open questions and permission requests, and each session's
-/// background tasks. Status needs no copy here — every change is written to
-/// the index, which a reconnecting client re-reads.
+/// background tasks. Running turns are included so the desktop's restart
+/// guard can recover before its next index read, even in the archived view.
 ///
 /// The retire rules are the frontend's own, so a client seeing this snapshot
 /// draws what one connected the whole time would have: a decision answers its
@@ -1207,7 +1207,7 @@ impl Live {
         let app_browser = host_browser();
         // Held by the terminal module, which outlives every connection.
         let terminals = crate::terminal::infos();
-        json!({ "asks": self.asks, "tasks": tasks, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "signIns": sign_ins, "browsers": browsers, "appBrowser": app_browser, "terminals": terminals })
+        json!({ "asks": self.asks, "tasks": tasks, "running": self.running, "queued": queued, "serving": serving, "boat": self.boat, "stalls": stalls, "usage": usage, "secrets": secrets, "logins": logins, "signIns": sign_ins, "browsers": browsers, "appBrowser": app_browser, "terminals": terminals })
     }
 
     fn flags(&self) -> LiveFlags {
@@ -3219,6 +3219,17 @@ mod tests {
         assert!(open(&live).is_empty());
         assert!(live.tasks.is_empty());
         assert!(live.snapshot().contains("\"live_state\""));
+    }
+
+    #[test]
+    fn live_state_restores_running_turns_without_a_subscriber() {
+        let hub = Hub::default();
+        hub.publish("session_status", &json!({ "sessionId": "active", "status": "in_progress" }));
+        let snapshot = || hub.live.lock().unwrap().payload();
+        assert_eq!(snapshot()["running"], json!(["active"]));
+
+        hub.publish("session_status", &json!({ "sessionId": "active", "status": "completed" }));
+        assert_eq!(snapshot()["running"], json!([]));
     }
 
     #[test]

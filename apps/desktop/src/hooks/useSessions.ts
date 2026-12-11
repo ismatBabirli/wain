@@ -64,7 +64,7 @@ import { EMPTY_TASKS } from "@/lib/transcript";
 import { stanceFor, taskStance } from "@/lib/permission";
 import { carryImages, isProvisional, nextMainSeq, provisionalId, takeOverLogged } from "@/lib/provisional";
 import { questionDrafts } from "@/lib/questionDrafts";
-import { appendLive, mergeMissed, missedEvents, type LiveState } from "@/lib/resync";
+import { appendLive, mergeMissed, missedEvents, restoreRunning, type LiveState } from "@/lib/resync";
 import { forgetTranscript, keepTranscript, takeTranscript } from "@/lib/keptTranscripts";
 import { playNotification } from "@/lib/sound";
 import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KEY, SPACE_KEY, SPACE_LIST_KEY, SPACE_MIGRATED_KEY } from "@/lib/space";
@@ -458,6 +458,7 @@ export function useSessions() {
     // snapshot pushed a moment later carries the `idle` it was indexed with. The
     // sidebar's dot never appeared for the session that most needed it.
     const [statusBySession, setStatusBySession] = useState<Record<string, SessionStatus>>({});
+    const [localRunningKnown, setLocalRunningKnown] = useState(false);
     // Sessions whose replies were unread when a turn of their own began.
     // `completed` is the unread mark and the new turn overwrites it, so the
     // mark is held here until the session is read — a bot row keeps its count
@@ -3603,6 +3604,11 @@ useEffect(() => {
   });
   const listenerPromise = listen<LiveState>("live_state", ({ payload, server }) => {
     const { asks, tasks, secrets = [], logins = [], signIns = [] } = payload;
+    const running = server === LOCAL ? payload.running : undefined;
+    if (server === LOCAL) {
+      setLocalRunningKnown(running !== undefined);
+      for (const id of running ?? []) noteSession(id, LOCAL);
+    }
     for (const e of [...asks, ...tasks]) noteSession(e.sessionId, server);
     const ours = (sessionId: string) => serverOfSession(sessionId) === server;
     const without = <T,>(map: Record<string, T>): Record<string, T> =>
@@ -3647,10 +3653,9 @@ useEffect(() => {
         tasks.flatMap((t) => (t.payload.type === "background_tasks_changed" ? [[t.sessionId, t.payload.tasks]] : [])),
       ),
     }));
-    // Status is written to the index on every change, so the re-read below is
-    // the server's answer; a live reading held from before the drop would
-    // outrank it.
-    setStatusBySession(without);
+    // Restore local turns before the index returns. The index only reads one
+    // side of the archived split, so it can miss a turn the updater must hold.
+    setStatusBySession((prev) => restoreRunning(prev, without, running, payload.replayed));
     // Absent from a server older than `queue_changed`, which says nothing.
     if (payload.queued) {
       const held = Object.fromEntries(payload.queued.map((q) => [q.sessionId, q.queued]));
@@ -4884,6 +4889,6 @@ const turnStatsView = turnLive
     ? { settled: settledStats }
     : null;
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, renameProjectGroup, setProjectCollapsedGroup, moveProjectGroup, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, localRunningKnown, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, renameProjectGroup, setProjectCollapsedGroup, moveProjectGroup, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

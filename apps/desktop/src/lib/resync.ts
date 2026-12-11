@@ -1,4 +1,4 @@
-import type { AgentEvent, QueueChangedEvent, SessionServingEvent } from "@/types/events";
+import type { AgentEvent, QueueChangedEvent, SessionServingEvent, SessionStatus } from "@/types/events";
 import { isReaderPrompt, retireOldestProvisional } from "@/lib/provisional";
 
 /// What a `wain-serve` sends on every connect: what lives in its memory and in
@@ -10,6 +10,10 @@ export type LiveState = {
   asks: AgentEvent[];
   /// The newest `background_tasks_changed` per session, which replaces.
   tasks: AgentEvent[];
+  /// Every running turn. Absent from a server that predates it.
+  running?: string[];
+  /// The app requested this snapshot on an already open local connection.
+  replayed?: boolean;
   /// Every non-empty queue. Absent from a server that predates it.
   queued?: QueueChangedEvent[];
   /// Every session left only serving. Absent from a server that predates it.
@@ -22,6 +26,19 @@ export type LiveState = {
   /// Open Cloud sign-in cards in bot chats (#257), likewise.
   signIns?: AgentEvent[];
 };
+
+/// An ordered reconnect replaces this server's statuses. A requested snapshot
+/// can arrive after a live status, so use it to fill in sessions we haven't heard.
+export function restoreRunning(
+  statuses: Record<string, SessionStatus>,
+  withoutServer: (statuses: Record<string, SessionStatus>) => Record<string, SessionStatus>,
+  running?: string[],
+  replayed?: boolean,
+): Record<string, SessionStatus> {
+  const next = running && replayed ? { ...statuses } : withoutServer(statuses);
+  for (const id of running ?? []) next[id] ??= "in_progress";
+  return next;
+}
 
 /// The logged events a client missed: everything in `fetched` (a log tail, in
 /// log order) after the newest event it already `held`. `null` where the tail
