@@ -482,11 +482,11 @@ struct Inner {
     pending_missed_ready_at: u64,
     /// Prompt-ready moments seen (PromptEnd, or PromptStart where an
     /// integration never emits PromptEnd): the clock the missed-start
-    /// protection above runs on, fish included. One per prompt cycle —
-    /// `ready_counted` latches within a cycle (reset at PromptStart) so
-    /// a redraw carrying duplex markers counts once, not twice.
+    /// protection above runs on, fish included. Counted on the rising
+    /// edge into readiness (`is_ready`), so a redraw carrying duplex
+    /// markers counts once, not twice.
     prompt_ready_count: u64,
-    ready_counted: bool,
+    is_ready: bool,
     /// When the shell last became ready to consume a line — its next prompt
     /// drawn, not merely the previous command's exit (precmd hooks run
     /// between the two): a delivered line's freshness window runs from
@@ -773,6 +773,20 @@ impl Inner {
     /// program consumed those keys, so they are not a reader line being
     /// edited at the next prompt. Lines typed at the prompt itself keep
     /// counting. Called at command exit and at PromptEnd.
+    /// Retires submissions the shell consumed without a start at this
+    /// prompt boundary — comment lines never emit CommandStart — so a
+    /// skipped stamp cannot sit ahead of later lines and throw off their
+    /// acknowledgements. Pending's own stamp stays: the idle settle
+    /// resolves it from its delivery state.
+    fn retire_skipped(&mut self) {
+        let pending_id = self.pending.as_ref().map(|p| p.id.clone());
+        self.submitted.retain(|entry| {
+            let skipped = entry.text.trim_start().starts_with('#')
+                && (entry.delivered.is_some() || entry.write_order.is_some());
+            !(skipped && entry.agent_id.as_deref() != pending_id.as_deref())
+        });
+    }
+
     fn retire_foreground_lines(&mut self) {
         let mut retired = false;
         for sub in self.subs.values_mut() {
@@ -861,11 +875,12 @@ impl Inner {
                 ordered.sort_by_key(|&i| self.submitted[i].write_order.unwrap_or(u64::MAX));
                 // Scan in write order and stop at the first unknown stamp:
                 // past it, a textual match belongs to a later line than the
-                // start this unknown line is about to produce. But the
-                // unknown boundary itself is not assigned over an earlier
+                // start this unknown line is about to produce. But stopping
+                // there must not assign the unknown stamp over an earlier
                 // unresolved known line (a history-expanded agent line
                 // whose stamp needs no textual match): the earliest entry
-                // takes that start instead.
+                // takes this start instead, and the unknown stays for its
+                // own start.
                 let first = ordered.first().copied();
                 let mut boundary = None;
                 for &i in &ordered {
@@ -969,6 +984,7 @@ impl Inner {
             }))
         .then(|| uuid::Uuid::now_v7().to_string());
         self.ready_at = None;
+        self.is_ready = false;
         if by == Who::Agent {
             self.agent = Some(AgentActivity { state: AgentState::Running, command: Some(text.clone()) });
         }
@@ -1130,23 +1146,26 @@ impl Inner {
             match mark {
                 ShellMark::PromptStart => {
                     self.at_prompt = false;
-                    self.ready_counted = false;
                     // PromptStart marks readiness only for integrations that
                     // never emit PromptEnd (fish): a second start with no end
                     // since is the tell. On bash/zsh this mark precedes the
                     // precmd hooks PromptEnd waits for, so starting the grace
                     // clock here would expire a line buffered through a slow
                     // hook — there, ready_at stays at PromptEnd.
-                    if self.prompt_cycle_open {
+                    let second_start = self.prompt_cycle_open;
+                    if second_start {
                         self.no_prompt_end = true;
                     }
                     self.prompt_cycle_open = true;
-                    if self.no_prompt_end {
+                    if self.no_prompt_end && second_start {
                         self.ready_at = Some(Instant::now());
-                        if !self.ready_counted {
+                        if !self.is_ready {
                             self.prompt_ready_count += 1;
-                            self.ready_counted = true;
+                            self.is_ready = true;
                         }
+                        self.retire_skipped();
+                    } else {
+                        self.is_ready = false;
                     }
                 }
                 ShellMark::PromptEnd => {
@@ -1167,11 +1186,12 @@ impl Inner {
                     // starts right after it — clearing now would let the
                     // poll discard it in between. The count bars the
                     // settle until the next prompt-ready moment.
-                    if !self.ready_counted {
+                    if !self.is_ready {
                         self.prompt_ready_count += 1;
-                        self.ready_counted = true;
+                        self.is_ready = true;
                     }
                     self.retire_foreground_lines();
+                    self.retire_skipped();
                 }
                 ShellMark::CommandLine(line) => self.next_line = Some(line),
                 ShellMark::CommandStart => {
@@ -1683,7 +1703,7 @@ impl Term {
                 pending_missed_start: None,
                 pending_missed_ready_at: 0,
                 prompt_ready_count: 0,
-                ready_counted: false,
+                is_ready: false,
                 ready_at: None,
                 no_prompt_end: false,
                 prompt_cycle_open: false,
@@ -2446,10 +2466,13 @@ fn queue_input(
         let foreground = inner.command.is_some();
         if let Some(sub) = inner.subs.get_mut(&conn) {
             sub.paste = paste;
-            sub.line_in_foreground = if line.is_empty() {
-                false
-            } else if foreground {
+            // Any key bytes while a program ran count as foreground
+            // activity, printable or not (a control key that exits an
+            // editor adds no line bytes but must still retire at exit).
+            sub.line_in_foreground = if foreground && !data.is_empty() {
                 true
+            } else if line.is_empty() {
+                false
             } else {
                 sub.line_in_foreground
             };
@@ -3050,13 +3073,21 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool, pending_id: Option<&
             // the grace clock starts when the PTY actually receives it.
             let busy = {
                 let inner = lock(&term.inner);
-                inner.reader_line_busy().then(|| inner.name())
+                // Confirmed shell-editing context only: a Run at its prompt
+                // (never a Type answering a foreground program, where
+                // Ctrl-U is program input, not line discard).
+                let confirmed = pending_id.is_some()
+                    && inner.command.is_none()
+                    && (inner.at_prompt || inner.no_prompt_end);
+                inner.reader_line_busy().then(|| (inner.name(), confirmed))
             };
-            if let Some(name) = busy {
+            if let Some((name, confirmed)) = busy {
                 // Clear our typed-but-unsubmitted line before yielding:
                 // reader keys queued behind this typing would otherwise
                 // append to it and submit it as theirs.
-                let _ = term.write(b"\x15", &[], 0);
+                if confirmed {
+                    let _ = term.write(b"\x15", &[], 0);
+                }
                 bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", name);
             }
             let seq = {
