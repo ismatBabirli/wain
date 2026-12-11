@@ -702,7 +702,7 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         Request::SendMessage(send) => Some(send.session_id.clone()),
         _ => None,
     };
-    let mut forward = elsewhere::prepare(request).await?;
+    let mut forward = elsewhere::prepare_for_machine(request, placing).await?;
     // Named, so the answer the bot's server keeps for it is collected here
     // (#1463). With no sender the far side refuses it, as a local ask is.
     if asks_bot.is_some() && forward.sender.is_some() {
@@ -1367,7 +1367,12 @@ pub(crate) mod elsewhere {
     /// Fills in what only this machine's index knows before a request leaves:
     /// the caller and sender carried whole, a session `--base` turned into the
     /// branch it names, and the project's `origin`.
-    pub async fn prepare(mut request: Request) -> Result<Forward> {
+    pub async fn prepare(request: Request) -> Result<Forward> {
+        prepare_for_machine(request, false).await
+    }
+
+    /// Hosted tasks use the same project key as the machine picker.
+    pub(super) async fn prepare_for_machine(mut request: Request, hosted: bool) -> Result<Forward> {
         let mut forward = Forward::default();
         let mut project = None;
         match &mut request {
@@ -1429,7 +1434,11 @@ pub(crate) mod elsewhere {
             _ => {}
         }
         if let Some(path) = project {
-            forward.origin = crate::git::origin(&path).await;
+            forward.origin = if hosted {
+                crate::git::shared_remote(&path).await
+            } else {
+                crate::git::origin(&path).await
+            };
         }
         forward.line = encode_line(&Envelope::new(request))?.trim_end().to_string();
         Ok(forward)
