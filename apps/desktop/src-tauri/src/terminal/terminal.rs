@@ -492,6 +492,13 @@ struct Inner {
     /// between the two): a delivered line's freshness window runs from
     /// here, not from when it was written behind a running command.
     ready_at: Option<Instant>,
+    /// The prompt-ready moment before `ready_at`: skipped submissions
+    /// retire only once delivered before it (a full cycle to be consumed).
+    prev_ready_at: Option<Instant>,
+    /// Screen offset when readiness last counted: fish recounts a prompt
+    /// only when substantial output intervened since (a duplex extra
+    /// PromptStart adds only its own marker bytes).
+    ready_count_end: u64,
     /// A PromptStart arrived with no PromptEnd since: this integration does
     /// not supply PromptEnd (fish), so PromptStart is its readiness mark.
     no_prompt_end: bool,
@@ -778,29 +785,51 @@ impl Inner {
     /// skipped stamp cannot sit ahead of later lines and throw off their
     /// acknowledgements. Pending's own stamp stays: the idle settle
     /// resolves it from its delivery state.
-    fn retire_skipped(&mut self) {
+    fn retire_skipped(&mut self, boundary: Option<Instant>) {
         let pending_id = self.pending.as_ref().map(|p| p.id.clone());
         self.submitted.retain(|entry| {
+            // Delivered before the previous prompt-ready moment: the shell
+            // has had a full prompt cycle to consume it without a start.
+            // Merely writer-begun entries are still buffered toward the
+            // current prompt and must not retire at a preceding one.
             let skipped = entry.text.trim_start().starts_with('#')
-                && (entry.delivered.is_some() || entry.write_order.is_some());
-            !(skipped && entry.agent_id.as_deref() != pending_id.as_deref())
+                && entry
+                    .delivered
+                    .is_some_and(|d| boundary.is_some_and(|b| d < b));
+            let own = pending_id.is_some() && entry.agent_id.as_deref() == pending_id.as_deref();
+            !(skipped && !own)
         });
     }
 
     fn retire_foreground_lines(&mut self) {
+        // Screen-checked retirement: keys a foreground program never read
+        // (it need not read stdin at all) are still buffered in the PTY
+        // and surface as genuine typeahead on the shell's next prompt —
+        // visible on screen by then. Only keys nowhere on screen were
+        // actually consumed by the program.
+        let rows = self.screen.screen().size().0.get();
+        let screen: Vec<String> = (0..rows).map(|row| self.row_text(row, 0)).collect();
         let mut retired = false;
         for sub in self.subs.values_mut() {
-            if sub.line_in_foreground {
-                sub.line.clear();
-                sub.line_unknown = false;
-                sub.line_in_foreground = false;
-                retired = true;
+            if !sub.line_in_foreground {
+                continue;
             }
+            let text = String::from_utf8_lossy(&sub.line).trim().to_string();
+            if !text.is_empty() && screen.iter().any(|row| row.contains(&text)) {
+                // Typeahead now sitting on the prompt line: it counts as
+                // prompt-typed from here on.
+                sub.line_in_foreground = false;
+                continue;
+            }
+            sub.line.clear();
+            sub.line_unknown = false;
+            sub.line_in_foreground = false;
+            retired = true;
         }
         // The screen-independent `user_typed` fallback (fish and
         // unintegrated shells have no PromptEnd to clear it) retires with
-        // the foreground keys it came from: at exit, those keys are done.
-        if retired {
+        // the foreground keys only when no reader line remains at all.
+        if retired && self.subs.values().all(|sub| sub.line.is_empty()) {
             self.user_typed = false;
         }
     }
@@ -1014,7 +1043,10 @@ impl Inner {
     /// Closes the running command, leaving what the caller must do outside the lock.
     fn finish_command(&mut self, id: &str, code: Option<i32>, fx: &mut Effects) {
         let Some(command) = self.command.take() else { return };
-        self.retire_foreground_lines();
+        // Foreground lines retire at the next prompt, screen-checked
+        // there: keys the program never read are typeahead by then, and
+        // clearing them here would erase genuine reader input.
+        self.is_ready = false;
         // Unintegrated shells have no precmd hooks: the exit is the ready
         // moment. Integrated ones redraw the prompt first (PromptEnd below).
         if !self.integrated {
@@ -1158,12 +1190,21 @@ impl Inner {
                     }
                     self.prompt_cycle_open = true;
                     if self.no_prompt_end && second_start {
+                        self.prev_ready_at = self.ready_at;
                         self.ready_at = Some(Instant::now());
-                        if !self.is_ready {
+                        // Fish recounts only when output intervened since
+                        // the last count (a consumed line, a redraw): a
+                        // duplex extra PromptStart adds only its marker
+                        // bytes. prompt_cycle_open stays true across fish
+                        // prompts, so the rising edge alone never re-arms.
+                        if !self.is_ready || self.end > self.ready_count_end + 24 {
                             self.prompt_ready_count += 1;
                             self.is_ready = true;
+                            self.ready_count_end = self.end;
                         }
-                        self.retire_skipped();
+                        self.retire_foreground_lines();
+                        let boundary = self.prev_ready_at;
+                        self.retire_skipped(boundary);
                     } else {
                         self.is_ready = false;
                     }
@@ -1179,6 +1220,7 @@ impl Inner {
                     // interrupted redraw can restart the cycle): start-only
                     // mode ends here, never to latch from an old gap.
                     self.no_prompt_end = false;
+                    self.prev_ready_at = self.ready_at;
                     self.ready_at = Some(Instant::now());
                     self.user_typed = false;
                     // Not cleared here: this prompt is the earlier
@@ -1189,9 +1231,11 @@ impl Inner {
                     if !self.is_ready {
                         self.prompt_ready_count += 1;
                         self.is_ready = true;
+                        self.ready_count_end = self.end;
                     }
                     self.retire_foreground_lines();
-                    self.retire_skipped();
+                    let boundary = self.prev_ready_at;
+                    self.retire_skipped(boundary);
                 }
                 ShellMark::CommandLine(line) => self.next_line = Some(line),
                 ShellMark::CommandStart => {
@@ -1705,6 +1749,8 @@ impl Term {
                 prompt_ready_count: 0,
                 is_ready: false,
                 ready_at: None,
+                prev_ready_at: None,
+                ready_count_end: 0,
                 no_prompt_end: false,
                 prompt_cycle_open: false,
                 queued_bytes: 0,
@@ -2105,6 +2151,11 @@ async fn poll() {
                     }
                 }
                 if !inner.integrated {
+                    // No PromptEnd here: retire (screen-checked) on a
+                    // poll after exit, when buffered typeahead has echoed.
+                    if inner.command.is_none() {
+                        inner.retire_foreground_lines();
+                    }
                     match (probe.foreground, inner.command.is_some()) {
                         (Some(name), false) => inner.start_command(Some(name), &mut fx),
                         (None, true) => inner.finish_command(&id, None, &mut fx),
@@ -3044,8 +3095,10 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool, pending_id: Option<&
     let lines: Vec<&str> = text.split('\n').collect();
     for (i, line) in lines.iter().enumerate() {
         let line = line.trim_end_matches('\r');
+        let shell_prompt;
         {
             let mut inner = lock(&term.inner);
+            shell_prompt = inner.command.is_none() && (inner.at_prompt || inner.no_prompt_end);
             // Rechecked under the lifecycle lock: the gate ran before this
             // wait, and a reader frame queued ahead of us has since run —
             // their unfinished line is not ours to type over or submit.
@@ -3060,6 +3113,31 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool, pending_id: Option<&
         }
         term.save();
         term.changed();
+        if !shell_prompt {
+            // Rollback unverifiable here (answering a foreground program,
+            // a Type at an idle shell, an unintegrated prompt): write the
+            // line and its Enter in one operation, so no abort checkpoint
+            // can strand a partial submission for queued reader keys.
+            not_a_password(term)?;
+            let submits = i + 1 < lines.len() || enter;
+            let seq = if submits {
+                let mut inner = lock(&term.inner);
+                if inner.reader_line_busy() {
+                    bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", inner.name());
+                }
+                let agent_id = pending_id.map(|pid| pid.to_string());
+                Some(inner.stamp_submitted(false, 0, 0, line, false, agent_id))
+            } else {
+                None
+            };
+            let mut bytes = line.as_bytes().to_vec();
+            if submits {
+                bytes.push(b'\r');
+            }
+            let seqs: Vec<u64> = seq.into_iter().collect();
+            term.write(&bytes, &seqs, 0)?;
+            continue;
+        }
         let chars: Vec<char> = line.chars().collect();
         let step = chars.len().div_ceil(TYPE_STEPS).max(1);
         for chunk in chars.chunks(step) {
@@ -3073,21 +3151,15 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool, pending_id: Option<&
             // the grace clock starts when the PTY actually receives it.
             let busy = {
                 let inner = lock(&term.inner);
-                // Confirmed shell-editing context only: a Run at its prompt
-                // (never a Type answering a foreground program, where
-                // Ctrl-U is program input, not line discard).
-                let confirmed = pending_id.is_some()
-                    && inner.command.is_none()
-                    && (inner.at_prompt || inner.no_prompt_end);
-                inner.reader_line_busy().then(|| (inner.name(), confirmed))
+                inner.reader_line_busy().then(|| inner.name())
             };
-            if let Some((name, confirmed)) = busy {
+            if let Some(name) = busy {
                 // Clear our typed-but-unsubmitted line before yielding:
                 // reader keys queued behind this typing would otherwise
-                // append to it and submit it as theirs.
-                if confirmed {
-                    let _ = term.write(b"\x15", &[], 0);
-                }
+                // append to it and submit it as theirs. Reaching here at
+                // all means a confirmed shell prompt (the streaming path),
+                // where Ctrl-U discards the edited line.
+                let _ = term.write(b"\x15", &[], 0);
                 bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", name);
             }
             let seq = {
