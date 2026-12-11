@@ -419,6 +419,9 @@ pub struct LeftoverServer {
 pub(crate) struct SessionEndSnapshot {
     session_id: String,
     cwd_owned: Vec<OwnedRecord>,
+    /// The session's exclusively-owned tree, when it has one: the boundary
+    /// for what counts as sharing it (see [`tree_shared`]).
+    tree: Option<PathBuf>,
     /// Agent and task-terminal descendants, for the non-Unix verify: no
     /// scope journal records them there, so only this snapshot can check.
     #[cfg(not(unix))]
@@ -1052,6 +1055,18 @@ pub async fn stop_leftover_server(
     .map_err(|e| e.to_string())?
 }
 
+/// Whether another live session shares the ending session's tree for this
+/// listener. Sharing means it works *inside* the ending session's own tree
+/// (a fork on the same worktree), not in a parent folder: a plain chat in
+/// the project root shares nothing with a worktree under it, and counting
+/// it would block every worktree auto-stop while any such chat is open.
+fn tree_shared(listener_cwd: &Path, own_tree: Option<&Path>, others: &[PathBuf]) -> bool {
+    others.iter().any(|t| {
+        listener_cwd.starts_with(t)
+            && own_tree.map_or_else(|| t.starts_with(listener_cwd), |own| t.starts_with(own))
+    })
+}
+
 /// Snapshots what ending `session_id` owns before anything dies: listeners in
 /// its own trees that no live session also owns (a shared checkout's server
 /// belongs to whoever is still working there), plus — off Unix, where no
@@ -1078,6 +1093,7 @@ pub(crate) async fn snapshot_session_end(session_id: &str) -> SessionEndSnapshot
         return SessionEndSnapshot {
             session_id: session_id.to_string(),
             cwd_owned: Vec::new(),
+            tree: None,
             #[cfg(not(unix))]
             descendants: Vec::new(),
         };
@@ -1101,6 +1117,7 @@ pub(crate) async fn snapshot_session_end(session_id: &str) -> SessionEndSnapshot
         .collect();
     let session_id = session_id.to_string();
     let fallback_id = session_id.clone();
+    let own_tree = trees.first().cloned();
     tokio::task::spawn_blocking(move || {
         let listeners = listening();
         let cwds = cwd_of(listeners.iter().map(|(pid, _, _)| *pid).collect());
@@ -1118,7 +1135,7 @@ pub(crate) async fn snapshot_session_end(session_id: &str) -> SessionEndSnapshot
             }
             // Another live session works in this same tree: not exclusively
             // the ending session's, so it stays for them.
-            if shared.iter().any(|t| cwd.starts_with(t)) {
+            if tree_shared(&cwd, own_tree.as_deref(), &shared) {
                 continue;
             }
             cwd_owned.push(OwnedRecord {
@@ -1145,6 +1162,7 @@ pub(crate) async fn snapshot_session_end(session_id: &str) -> SessionEndSnapshot
         SessionEndSnapshot {
             session_id,
             cwd_owned,
+            tree: own_tree,
             #[cfg(not(unix))]
             descendants,
         }
@@ -1153,6 +1171,7 @@ pub(crate) async fn snapshot_session_end(session_id: &str) -> SessionEndSnapshot
     .unwrap_or_else(|_| SessionEndSnapshot {
         session_id: fallback_id,
         cwd_owned: Vec::new(),
+        tree: None,
         #[cfg(not(unix))]
         descendants: Vec::new(),
     })
@@ -1196,13 +1215,14 @@ pub(crate) async fn stop_cwd_owned(
     let live_owned2 = tokio::task::spawn_blocking(move || owned_under(&roots2))
         .await
         .unwrap_or_default();
+    let own_tree = snapshot.tree.clone();
     let (survivors, pending) = tokio::task::spawn_blocking(move || {
         let mut survivors = Vec::new();
         let mut pending = Vec::new();
         for r in &records {
             let shared_now = r.cwd.as_ref().is_some_and(|cwd| {
                 let cwd = resolved(cwd);
-                shared2.iter().any(|t| cwd.starts_with(t))
+                tree_shared(&cwd, own_tree.as_deref(), &shared2)
             });
             if live_owned2.contains(&r.pid) || shared_now {
                 continue;
@@ -1398,6 +1418,7 @@ pub(crate) async fn run_leftover_retry() {
                 .collect();
             let home2 = home.clone();
             let records2 = records.clone();
+            let own_tree = item.as_ref().map(|i| resolved(Path::new(&i.cwd)));
             let (done, fresh) = tokio::task::spawn_blocking(move || {
                 let excluded = |r: &OwnedRecord| {
                     if live_owned.contains(&r.pid) {
@@ -1406,7 +1427,7 @@ pub(crate) async fn run_leftover_retry() {
                     match &r.cwd {
                         Some(cwd) => {
                             let cwd = resolved(cwd);
-                            live_trees.iter().any(|t| cwd.starts_with(t))
+                            tree_shared(&cwd, own_tree.as_deref(), &live_trees)
                         }
                         None => false,
                     }
@@ -1917,6 +1938,18 @@ mod tests {
             99,
         );
         assert!(rows.iter().all(|r| r.pid != 30), "reused pid must not verify: {rows:?}");
+    }
+
+    /// A plain chat in the project root does not share a worktree under it;
+    /// a fork inside the same worktree does.
+    #[test]
+    fn sharing_needs_work_inside_the_own_tree() {
+        let own = PathBuf::from("/repo/.claude/worktrees/task");
+        let listener = PathBuf::from("/repo/.claude/worktrees/task/app");
+        assert!(tree_shared(&listener, Some(&own), &[PathBuf::from("/repo")]) == false);
+        assert!(tree_shared(&listener, Some(&own), &[own.clone()]));
+        assert!(tree_shared(&listener, Some(&own), &[PathBuf::from("/repo/.claude/worktrees/task/sub")]));
+        assert!(!tree_shared(&listener, Some(&own), &[PathBuf::from("/other")]));
     }
 
     /// The real stop: a listener and the child it spawned both die on TERM
