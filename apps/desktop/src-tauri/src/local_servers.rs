@@ -1420,7 +1420,13 @@ pub(crate) async fn run_leftover_retry() {
                 .collect();
             let home2 = home.clone();
             let records2 = records.clone();
-            let own_tree = item.as_ref().map(|i| resolved(Path::new(&i.cwd)));
+            // Same own-tree rule as the snapshot: a plain chat's cwd is the
+            // project root, which is no tree of its own — passing it as
+            // Some would let any live task in the project block retries.
+            let own_tree = item.as_ref().and_then(|i| {
+                let cwd = resolved(Path::new(&i.cwd));
+                (cwd != resolved(Path::new(&i.project_path))).then_some(cwd)
+            });
             let (done, fresh) = tokio::task::spawn_blocking(move || {
                 let excluded = |r: &OwnedRecord| {
                     if live_owned.contains(&r.pid) {
