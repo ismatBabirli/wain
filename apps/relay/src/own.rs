@@ -98,7 +98,7 @@ fn acceptor(chain: &str, key: &str) -> Result<TlsAcceptor, String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).map_err(|e| e.to_string())?;
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
@@ -123,4 +123,48 @@ fn freshness(chain: &str, name: &str) -> Option<bool> {
 fn expiry(chain: &str) -> Option<String> {
     let (_, pem) = x509_parser::pem::parse_x509_pem(chain.as_bytes()).ok()?;
     Some(pem.parse_x509().ok()?.validity().not_after.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::crypto::{aws_lc_rs, CryptoProvider};
+    use rustls::NamedGroup;
+
+    /// The group a handshake with the relay's own acceptor settles on, as
+    /// both ends see it, for a client on `provider`.
+    async fn handshake(provider: CryptoProvider) -> (Option<NamedGroup>, Option<NamedGroup>) {
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["relay.localhost".to_string()]).unwrap().self_signed(&key).unwrap();
+        let server = acceptor(&cert.pem(), &key.serialize_pem()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let name = rustls::pki_types::ServerName::try_from("relay.localhost").unwrap();
+        let (served, dialed) = tokio::join!(server.accept(a), tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, b));
+        let group = |g: Option<&'static dyn rustls::crypto::SupportedKxGroup>| g.map(|g| g.name());
+        (group(served.unwrap().get_ref().1.negotiated_key_exchange_group()), group(dialed.unwrap().get_ref().1.negotiated_key_exchange_group()))
+    }
+
+    #[tokio::test]
+    async fn the_relay_negotiates_the_hybrid_post_quantum_group() {
+        let hybrid = Some(NamedGroup::X25519MLKEM768);
+        assert_eq!(handshake(aws_lc_rs::default_provider()).await, (hybrid, hybrid));
+    }
+
+    /// An older server or app on ring offers these, and no ML-KEM.
+    #[tokio::test]
+    async fn a_classic_client_still_connects() {
+        let classic = CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1, aws_lc_rs::kx_group::SECP384R1],
+            ..aws_lc_rs::default_provider()
+        };
+        let x25519 = Some(NamedGroup::X25519);
+        assert_eq!(handshake(classic).await, (x25519, x25519));
+    }
 }

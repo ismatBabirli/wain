@@ -86,6 +86,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // The TLS stack itself (#457): the platform's BoringSSL has ML-KEM but its
+    // Java layer offers no way to ask for the hybrid group, so the hybrid
+    // X25519MLKEM768 exchange needs this newer Conscrypt bundled.
+    implementation("org.conscrypt:conscrypt-android:2.10.0")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")

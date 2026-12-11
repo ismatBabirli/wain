@@ -204,6 +204,8 @@ async fn own(relay: Arc<Relay>, io: Prefixed<TcpStream>, peer: String, ip: Strin
         Ok(Err(e)) => return log!("own.tls_failed", peer = peer, reason = e),
         Err(_) => return log!("own.tls_failed", peer = peer, reason = "timeout"),
     };
+    let kex = tls.get_ref().1.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
+    log!("own.tls", peer = peer, kex = kex.unwrap_or_default());
     let head = match tokio::time::timeout(HELLO_TIMEOUT, read_head(&mut tls)).await {
         Ok(Some(head)) => head,
         _ => return,

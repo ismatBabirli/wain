@@ -130,7 +130,7 @@ fn cas() -> Vec<CaSettings> {
 
 #[tokio::main]
 async fn main() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let https_port = port("HTTPS_PORT", 443);
     let health_port = port("HEALTH_PORT", 8080);
     let proxied = env("RELAY_PROXY_PROTOCOL").as_deref() == Some("1");

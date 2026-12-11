@@ -42,6 +42,8 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--serve") {
         ade_lib::platform::apply_launch_args(std::env::args().skip(2).collect());
     }
+    // Before anything can start opentunnel, which installs ring if it is first.
+    ade_lib::install_tls();
     ade_lib::runtime().block_on(run())
 }
 
