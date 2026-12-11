@@ -214,6 +214,8 @@ export const wainTables = {
         state: { type: "string", required: true },
         // The provider's machine; null while saved or deleted.
         providerId: { type: "string", required: false, unique: true },
+        // The idempotent start request and its provider operation while wake is unresolved.
+        providerStart: { type: "json", required: false },
         // `{snapshot, ready, asked}`: the provider's snapshot of the task's
         // disk, by name, once one has been asked for. Null keeps the machine.
         saved: { type: "json", required: false },
@@ -224,6 +226,7 @@ export const wainTables = {
         // Why it is paused: `idle`, `silent`, `no_credit`, or `plan` for a
         // bot whose org left Plus or Pro.
         pausedFor: { type: "string", required: false },
+        manualPauseId: { type: "string", required: false },
         // Paused for no credit mid-turn: woken by itself once the org can pay,
         // to finish the turn, and never saved meanwhile.
         resumeTurn: { type: "boolean", required: true, defaultValue: false },

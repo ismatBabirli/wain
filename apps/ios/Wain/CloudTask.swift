@@ -678,6 +678,138 @@ final class CloudModel {
     private(set) var machinesRead = Date.distantPast
     /// "Waking" or "Restoring" while a wake is out, by machine id.
     private(set) var waking: [String: String] = [:]
+    var pauses: [UUID: String] = [:]
+    var replies: [SessionKey: CloudReply] = [:]
+    private var failedReplies: [SessionKey: [CloudReply]] = [:]
+    private(set) var confirmedReplies: [SessionKey: CloudReply] = [:]
+
+    /// A pending send stays scoped to its task across a relaunch.
+    func restoreReply(_ key: SessionKey) -> CloudReply? {
+        if failedReplies[key] == nil {
+            failedReplies[key] = replyList(key, suffix: ".failed")
+        }
+        if replies[key] == nil, var reply = savedReply(key) {
+            if !queuedReplies(key).contains(where: { $0.id == reply.id }) {
+                if reply.phase == .waking || reply.phase == .wakeFailed {
+                    reply.phase = .wakeFailed
+                } else {
+                    reply.phase = reply.attempted == false ? .sendFailed : .unconfirmed
+                }
+                recordFailure(key, reply)
+            }
+            saveReply(key, nil)
+        }
+        return recoveryReply(key)
+    }
+
+    func recoveryReply(_ key: SessionKey) -> CloudReply? {
+        let items = recoveryReplies(key)
+        guard items.count == 1, let reply = items.first, reply.detached != true, reply.phase != .unconfirmed else { return nil }
+        return reply
+    }
+
+    func recoveryReplies(_ key: SessionKey) -> [CloudReply] {
+        let queued = Dictionary(queuedReplies(key).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        return (failedReplies[key] ?? []).compactMap { reply -> CloudReply? in
+            guard let held = queued[reply.id] else { return reply }
+            guard held.detached == true else { return nil }
+            var unresolved = reply
+            unresolved.phase = .unconfirmed
+            unresolved.detached = true
+            return unresolved
+        }.sorted {
+            let left = $0.createdAt ?? .distantPast
+            let right = $1.createdAt ?? .distantPast
+            return left == right && $0.createdAt != nil && $1.createdAt != nil ? $0.id < $1.id : left < right
+        }
+    }
+
+    private func savedReply(_ key: SessionKey) -> CloudReply? {
+        guard let data = UserDefaults.standard.data(forKey: replyKey(key)) else { return nil }
+        return try? JSONDecoder().decode(CloudReply.self, from: data)
+    }
+
+    private func clearInterruptedReply(_ key: SessionKey, id: String) {
+        if let active = replies[key] {
+            guard active.id == id, active.phase.isFailure else { return }
+        } else if savedReply(key)?.id != id {
+            return
+        }
+        saveReply(key, nil)
+    }
+
+    func saveReply(_ key: SessionKey, _ reply: CloudReply?) {
+        if let reply, reply.phase != .sent, let data = try? JSONEncoder().encode(reply) {
+            UserDefaults.standard.set(data, forKey: replyKey(key))
+        } else {
+            UserDefaults.standard.removeObject(forKey: replyKey(key))
+        }
+        replies[key] = reply
+    }
+
+    private func replyKey(_ key: SessionKey) -> String { "cloud.reply.\(key.server.uuidString).\(key.id)" }
+
+    private func replyList(_ key: SessionKey, suffix: String) -> [CloudReply] {
+        guard let data = UserDefaults.standard.data(forKey: replyKey(key) + suffix) else { return [] }
+        return (try? JSONDecoder().decode([CloudReply].self, from: data)) ?? []
+    }
+
+    private func saveReplyList(_ key: SessionKey, _ replies: [CloudReply], suffix: String) {
+        UserDefaults.standard.set(replies.isEmpty ? nil : try? JSONEncoder().encode(replies), forKey: replyKey(key) + suffix)
+    }
+
+    func queuedReplies(_ key: SessionKey) -> [CloudReply] { replyList(key, suffix: ".queued") }
+
+    func updateQueuedReply(_ key: SessionKey, id: String, reply: CloudReply? = nil) {
+        var replies = queuedReplies(key).filter { $0.id != id }
+        if let reply { replies.append(reply) }
+        saveReplyList(key, replies, suffix: ".queued")
+    }
+
+    func recordFailure(_ key: SessionKey, _ reply: CloudReply) {
+        var failures = failedReplies[key] ?? replyList(key, suffix: ".failed")
+        if failures.isEmpty { confirmedReplies[key] = nil }
+        if let position = failures.firstIndex(where: { $0.id == reply.id }) { failures[position] = reply }
+        else { failures.append(reply) }
+        for index in failures.indices where failures.count > 1 || failures[index].phase == .unconfirmed {
+            failures[index].detached = true
+        }
+        saveReplyList(key, failures, suffix: ".failed")
+        failedReplies[key] = failures
+    }
+
+    func resolveFailure(_ key: SessionKey, id: String) {
+        let failures = (failedReplies[key] ?? replyList(key, suffix: ".failed")).filter { $0.id != id }
+        saveReplyList(key, failures, suffix: ".failed")
+        failedReplies[key] = failures
+    }
+
+    func confirmFailure(_ key: SessionKey, id: String, fallback: CloudReply? = nil) {
+        if let saved = (failedReplies[key] ?? replyList(key, suffix: ".failed")).first(where: { $0.id == id }) ?? fallback {
+            confirmedReplies[key] = saved
+        }
+        resolveFailure(key, id: id)
+        clearInterruptedReply(key, id: id)
+    }
+
+    /// Retires the queued record last so a restart can finish clearing a duplicate recovery.
+    func reconcileQueuedReply(_ key: SessionKey, _ reply: CloudReply, delivered: Bool, retryable: Bool = false) {
+        if delivered {
+            confirmFailure(key, id: reply.id, fallback: reply.detached == true ? reply : nil)
+        } else {
+            var failed = reply
+            failed.phase = retryable ? .sendFailed : .unconfirmed
+            failed.attempted = true
+            recordFailure(key, failed)
+        }
+        clearInterruptedReply(key, id: reply.id)
+        if delivered, replies[key] == nil, reply.didWake {
+            var sent = reply
+            sent.phase = .sent
+            saveReply(key, sent)
+        }
+        updateQueuedReply(key, id: reply.id)
+    }
     private(set) var starts: [String: CloudStart] = [:]
     /// Settings → Cloud → Your accounts (#257), read through the account's server: Settings,
     /// and a task's card for Use an API key, read the one list.
@@ -792,3 +924,22 @@ final class CloudModel {
         starts[id]?.heard(e)
     }
 }
+
+struct CloudReply: Codable {
+    enum Phase: String, Codable {
+        case sending, waking, dispatching, wakeFailed, sendFailed, unconfirmed, sent
+        var isFailure: Bool { self == .wakeFailed || self == .sendFailed || self == .unconfirmed }
+    }
+    let id: String
+    let text: String
+    var phase: Phase
+    var didWake = false
+    var createdAt: Date?
+    var attempted: Bool?
+    var detached: Bool?
+    var attachments: [String]?
+
+    var timeLabel: String { createdAt.map { "Message from \($0.formatted(date: .omitted, time: .shortened))" } ?? "Saved message" }
+}
+
+enum CloudRecoveryStatus: String, Decodable { case queued, sent, retryable, unconfirmed }

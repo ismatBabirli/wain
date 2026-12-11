@@ -101,9 +101,26 @@ describe("instabox", () => {
     await h.provider.pause(paused);
     assert.equal(callsTo("POST", `/v1/machines/${made.id}/suspend`).length, 1);
     h.box.machines.get(made.id).state = "suspended";
-    const resumed = await h.provider.resume(await h.provider.get(made.id));
+    const stopped = await h.provider.get(made.id);
+    const key = crypto.randomUUID();
+    const resumed = await h.provider.resume(stopped, key);
+    const replay = await h.provider.resume(stopped, key);
     assert.equal(resumed.state, "starting");
+    assert.equal(replay.startOperation, resumed.startOperation);
+    assert.deepEqual(callsTo("POST", `/v1/machines/${made.id}/start`).map((c) => c.headers["idempotency-key"]), [key, key]);
+    assert.equal(await h.provider.startStatus(resumed, resumed.startOperation), "pending");
     assert.equal(h.box.machines.get(made.id).state, "resuming");
+    const operation = await fetch(`${h.box.url}/v1/operations/${resumed.startOperation}?wait=1s`, {
+      headers: { "X-API-Key": "ibk_test" },
+    }).then((response) => response.json());
+    const machine = h.box.machines.get(made.id);
+    for (const state of ["suspended", "error"]) {
+      machine.state = state;
+      machine.updatedAt = new Date(Date.parse(operation.updatedAt) - 1000).toISOString();
+      assert.equal(await h.provider.startStatus(await h.provider.get(made.id), resumed.startOperation), "succeeded");
+      machine.updatedAt = new Date(Date.parse(operation.updatedAt) + 1000).toISOString();
+      assert.equal(await h.provider.startStatus(await h.provider.get(made.id), resumed.startOperation), "inactive_after_start");
+    }
   });
 
   test("a delete names the machine in its confirm header", async () => {

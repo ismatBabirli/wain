@@ -42,11 +42,26 @@ if "-p" in args:
     lines = open(FIXTURE).read().splitlines()
     init = next(l for l in lines if '"subtype":"init"' in l)
     start = next(l for l in lines if '"message_start"' in l)
+    reply = next(l for l in lines if '"type":"result"' in l)
+    proof = os.environ.get("WAIN_PROOF", "/tmp/wain-cloud-proof")
+    pause = os.environ.get("PAUSE_PROOF") == "1"
     for line in sys.stdin:
         msg = json.loads(line)
         if msg.get("type") == "user":
             print(init, flush=True)
             print(start, flush=True)
+            if pause:
+                prompt = msg["message"]["content"]
+                if isinstance(prompt, list):
+                    prompt = "\n".join(block["text"] for block in prompt if block["type"] == "text")
+                with open(os.path.join(proof, "pause-prompts.txt"), "a") as seen:
+                    print(prompt.split("\n")[0], file=seen)
+                if prompt.startswith("Hold the current reply"):
+                    for _ in range(120):
+                        if os.path.exists(os.path.join(proof, "pause-reply-go")):
+                            break
+                        time.sleep(.25)
+                print(reply, flush=True)
     sys.exit(0)
 
 if args[:1] == ["--version"]:

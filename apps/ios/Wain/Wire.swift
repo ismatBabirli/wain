@@ -661,6 +661,11 @@ struct SendOutcome: Decodable {
     let queued: Queued?
 }
 
+struct CloudMessageStatus: Decodable {
+    let queued: Queued?
+    let uncertain: Bool?
+}
+
 /// One of `list_slash_commands`' answer: what `/` offers in a session.
 struct SlashCommand: Decodable, Hashable {
     let name: String

@@ -23,6 +23,8 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 export WAIN_PROOF=${WAIN_PROOF:-/tmp/wain-cloud-proof}
+export PYTHONDONTWRITEBYTECODE=1
+offset=${WAIN_PROOF_OFFSET:-0}
 R=$WAIN_PROOF
 : "${WAIN_SERVE:?set WAIN_SERVE to a wain-serve binary}"
 mkdir -p "$R/logs" "$R/shots/ios"
@@ -31,22 +33,29 @@ python3 "$HERE/seed.py" > /dev/null && echo '{}' > "$R/scenario.json" || exit 1
 SIGN_IN=${SIGN_IN:-}
 
 PIDS=""
+if [ "${PAUSE_PROOF:-}" = 1 ]; then rm -f "$R/pause-reply-go" "$R/pause-prompts.txt"; fi
 rm -f "$R"/pushes.jsonl "$R"/push-*.json
 SIM=${SIM:-} node "$HERE/site.mjs" > "$R/logs/site.log" 2>&1 & PIDS="$PIDS $!"
 for spec in acct:47301 m1:47303 m2:47304 m3:47305 b1:47306 b3:47308; do
-  n=${spec%%:*}; p=${spec##*:}
+  n=${spec%%:*}; base=${spec##*:}; p=$((base + offset))
   path=$PATH; boat=
   [ "$n" = m3 ] && path=$HERE/slow-gh:$PATH
   [ "$n" = m3 ] && [ -n "$SIGN_IN" ] && { path=$HERE/fake-agent:$PATH; boat=c3; }
+  if [ "$n" = m1 ] && [ "${PAUSE_PROOF:-}" = 1 ]; then path=$HERE/fake-agent:$PATH; boat=c1; fi
   # The account's server relays pushes through the stand-in, and reads Cloud's warnings every 5s.
   env HOME="$R/homes/$n/user" WAIN_HOME="$R/homes/$n" WAIN_NO_ANALYTICS=1 PATH="$path" ${boat:+BOAT_ID=$boat} WAIN_PROOF="$R" \
-    WAIN_ACCOUNT_URL=http://127.0.0.1:47310 WAIN_CLOUD_ALERTS_EVERY=5 \
-    HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=127.0.0.1,localhost \
+    HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 NO_PROXY=127.0.0.1,localhost,10.0.2.2 \
+    WAIN_ACCOUNT_URL=http://127.0.0.1:$((47310 + offset)) WAIN_CLOUD_ALERTS_EVERY=5 \
     "$WAIN_SERVE" --port "$p" > "$R/logs/$n.log" 2>&1 &
   PIDS="$PIDS $!"
 done
-trap 'kill $PIDS 2>/dev/null; pkill -f "$HERE/slow-gh/gh" 2>/dev/null' EXIT INT TERM
+trap 'kill $PIDS 2>/dev/null; wait $PIDS 2>/dev/null' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 sleep 6
+for pid in $PIDS; do
+  kill -0 "$pid" 2>/dev/null || { echo "A proof server failed to start. See $R/logs."; exit 1; }
+done
 
 case $1 in
   ios)
@@ -57,18 +66,26 @@ case $1 in
     # A fresh app: no org, skipped notice or pairing left from a pass before.
     xcrun simctl uninstall "$SIM" com.plorigo.wain.ios 2>/dev/null
     status=0
-    env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:47301 TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
+    env TEST_RUNNER_WAIN_URL=ws://127.0.0.1:$((47301 + offset)) TEST_RUNNER_WAIN_TOKEN="$(cat "$R/homes/acct/serve-token")" \
       TEST_RUNNER_CLOUD_SCENARIO="$R/scenario.json" TEST_RUNNER_SHOTS="$R/shots/ios" TEST_RUNNER_MODE="$2" \
       TEST_RUNNER_PROOF="$R" \
       ${SIGN_IN:+TEST_RUNNER_SIGN_IN_GO="$R/sign-in-go"} ${3:+TEST_RUNNER_TEXT=$3} \
       xcodebuild test -project Wain.xcodeproj -scheme Wain -destination "id=$SIM" -parallel-testing-enabled NO \
+      ${WAIN_PROOF_DERIVED:+-derivedDataPath "$WAIN_PROOF_DERIVED"} \
       -only-testing:WainUITests/$test > "$LOG" 2>&1 || status=$?
     grep -E "error:|Test Case .*(passed|failed)" "$LOG" || true
     exit "$status" ;;
   android)
     case ${TEST:-} in
       projects|boat|bots|billing|terms|vault) python3 "$HERE/android_$TEST.py" "$2" ${3:+"$3"} ;;
+      pause) python3 "$HERE/android_pause.py" "$2" ;;
       *) SIGN_IN=$SIGN_IN python3 "$HERE/android.py" "$2" ${3:+"$3"} ;;
     esac ;;
-  *) echo "usage: proof.sh ios|android light|dark [large]"; exit 2 ;;
+  ordering) node "$HERE/pause-ordering.mjs" ;;
+  desktop)
+    cd "$HERE/../../../desktop" || exit 1
+    WAIN_HOME="$R/homes/acct" WAIN_NO_ANALYTICS=1 WAIN_ACCOUNT_URL=http://127.0.0.1:$((47310 + offset)) \
+      HTTPS_PROXY=http://127.0.0.1:1 HTTP_PROXY=http://127.0.0.1:1 ALL_PROXY=http://127.0.0.1:1 NO_PROXY=127.0.0.1,localhost pnpm tauri dev
+    ;;
+  *) echo "usage: proof.sh ios|android light|dark [large] | ordering"; exit 2 ;;
 esac

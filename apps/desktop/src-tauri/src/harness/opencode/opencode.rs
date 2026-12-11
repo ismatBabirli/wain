@@ -37,7 +37,7 @@ use crate::events::{AgentEvent, AgentEventPayload, ApprovalPolicy, PermissionBeh
 use crate::harness::acp::{self, PermissionChoice};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions, PendingRequest, Reply};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
-use crate::harness::rpc::WriteJournal;
+use crate::harness::rpc::{WriteControl, WriteJournal};
 use crate::harness::{read_stderr, record_failure, Harness::OpenCode};
 use crate::models::{Effort, Model};
 use crate::session::{QueuedMessages, Session, StatusTracker, Transport};
@@ -78,8 +78,13 @@ pub struct OpenCodeSession {
 impl OpenCodeSession {
     /// Puts an OpenCode fixture behind the real RPC writer.
     pub(crate) fn with_test_writer(stdin: tokio::process::ChildStdin) -> Self {
+        Self::with_test_client(RpcClient::new(stdin))
+    }
+
+    /// Lets a test pause the RPC writer before or after it starts a write.
+    pub(crate) fn with_test_client(client: RpcClient) -> Self {
         Self {
-            client: RpcClient::new(stdin),
+            client,
             id: "agent-session".into(),
             prompt_id: Default::default(),
             steers: false,
@@ -1187,18 +1192,56 @@ pub async fn set_effort(session: &OpenCodeSession, effort: Effort) -> Result<()>
 /// end, and the read loop settles it on the id kept here.
 pub async fn start_turn(
     session: &OpenCodeSession,
+    session_id: &str,
     text: &str,
     images: &[PreparedImage],
     journal: Option<WriteJournal>,
 ) -> Result<()> {
     let prompt = prompt_blocks(text, images);
+    let write = ActiveWrite::new(session_id, session.client.write_control());
 
     session.client.request_tracked(
         "session/prompt",
         json!({"sessionId": session.id, "prompt": prompt}),
         &session.prompt_id,
         journal,
+        Some(write.control.clone()),
     ).await
+}
+
+static ACTIVE_WRITES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<WriteControl>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+struct ActiveWrite<'a> {
+    session_id: &'a str,
+    control: Arc<WriteControl>,
+}
+
+impl<'a> ActiveWrite<'a> {
+    fn new(session_id: &'a str, control: Arc<WriteControl>) -> Self {
+        ACTIVE_WRITES.lock().unwrap().insert(session_id.to_owned(), control.clone());
+        Self { session_id, control }
+    }
+}
+
+impl Drop for ActiveWrite<'_> {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_WRITES.lock().unwrap();
+        if active.get(self.session_id).is_some_and(|control| Arc::ptr_eq(control, &self.control)) {
+            active.remove(self.session_id);
+        }
+    }
+}
+
+/// Stops a blocked writer before the Stop command waits for the session slot.
+pub(crate) fn stop_handoff(session_id: &str) -> bool {
+    let control = ACTIVE_WRITES.lock().unwrap().get(session_id).cloned();
+    if let Some(control) = control { control.stop(); true } else { false }
+}
+
+/// Checks for an OpenCode write without waiting for the slot held by the sender.
+pub(crate) fn handoff_in_flight(session_id: &str) -> bool {
+    ACTIVE_WRITES.lock().unwrap().contains_key(session_id)
 }
 
 fn prompt_blocks(text: &str, images: &[PreparedImage]) -> Vec<Value> {
@@ -1442,7 +1485,11 @@ async fn read_stdout(
     // hands the dead child nothing.
     if let Some(transport @ Transport::OpenCode(session)) = transport.as_ref() {
         let outstanding = session.prompt_id.lock().expect("opencode prompt id poisoned").take().is_some();
-        crate::session::strand_queue_on_exit(&handles.session_id, OpenCode, &queued, &seq, &handles.app).await;
+        if handles.client.interrupted_input() {
+            crate::session::preserve_queue_for_resume(&handles.session_id, &queued).await;
+        } else {
+            crate::session::strand_queue_on_exit(&handles.session_id, OpenCode, &queued, &seq, &handles.app).await;
+        }
         if outstanding {
             let ingest = crate::session::Ingest {
                 session_id: &handles.session_id,

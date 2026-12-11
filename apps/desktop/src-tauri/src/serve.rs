@@ -625,6 +625,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
         anyhow::bail!("a Wain server is already running on {}", home.display());
     }
     std::mem::forget(held);
+    crate::cloud_pause::restore(&home, &sink).await;
     let socket = home.join(wain_proto::SOCKET_NAME);
     #[cfg(unix)]
     let answers = std::os::unix::net::UnixStream::connect(&socket).is_ok();
@@ -2387,6 +2388,12 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         place_cloud_task(repo: String, org: Option<String>, size: Option<String>, task: Option<String>, agent: Option<String>, session_id: Option<String>, device: Option<String>, host: Option<String>) =>
             crate::cloud_tasks::place(&sink, crate::cloud_tasks::Place { repo, org, size, task, agent, session_id, device, host }).await;
         wake_cloud_machine(id: String) => crate::cloud_tasks::wake(id).await;
+        cloud_task_pause(session_id: String, action: String) => crate::cloud_pause::change(session_id, action, sink).await;
+        cloud_task_pause_status() => ok(crate::cloud_pause::status().await);
+        cloud_task_message_status(session_id: String, message_id: uuid::Uuid) =>
+            crate::cloud_pause::receipt(&session_id, message_id).await.map_err(|e| e.to_string());
+        cloud_task_recovery_status(session_id: String, message_id: uuid::Uuid) =>
+            crate::cloud_pause::recovery_status(&session_id, message_id).await.map_err(|e| e.to_string());
         cloud_machines() => crate::cloud_tasks::list().await;
         // A bot's own Cloud machine (#258): made and saved here for New bot,
         // which then makes the bot on it; deleted with its row once its bot
@@ -2434,12 +2441,12 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             branch: Option<String>, use_worktree: bool, worktree_name: Option<String>,
             base_ref: Option<String>, is_new_session: bool, issue_ids: Option<Vec<String>>,
             device: Option<crate::session::Device>, sent_at: Option<String>,
-            codex_auto_review: Option<bool>,
-        ) => crate::send_msg(
+            codex_auto_review: Option<bool>, message_id: Option<uuid::Uuid>,
+        ) => Box::pin(crate::send_msg(
             &session_id, &prompt, attachment_paths, harness, model, effort,
             permission_mode, fast, &cwd, branch.as_deref(), use_worktree,
-            worktree_name.as_deref(), base_ref.as_deref(), is_new_session, issue_ids, device, sent_at, codex_auto_review, sink,
-        ).await;
+            worktree_name.as_deref(), base_ref.as_deref(), is_new_session, issue_ids, device, sent_at, codex_auto_review, message_id, sink,
+        )).await;
         start_pr_session(
             session_id: String, prompt: String, harness: Harness, model: ModelId,
             effort: Option<Effort>, permission_mode: ApprovalPolicy, fast: bool, cwd: String,
@@ -2701,6 +2708,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         stop_share(session_id: String, port: u16) => ok(crate::share::stop_share(session_id, port));
         share_ready() => ok(crate::share::share_ready().await);
         read_attachments(paths: Vec<String>) => ok(crate::attachments::read_attachments(paths).await);
+        snapshot_cloud_attachment(path: String, snapshot_id: uuid::Uuid) => crate::attachments::snapshot_cloud_attachment(path, snapshot_id).await;
+        release_cloud_attachments(snapshot_ids: Vec<uuid::Uuid>) => crate::attachments::release_cloud_attachments(snapshot_ids).await;
         list_drafts() => crate::drafts::list_drafts().await;
         save_draft(draft: Value) => crate::drafts::save_draft(draft).await;
         // The island's ⌘S. Unlike `save_draft`, which the app's own autosave

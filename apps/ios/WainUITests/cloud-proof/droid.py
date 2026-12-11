@@ -121,7 +121,8 @@ def pair():
         adb("shell", "am", "broadcast", "-a", "com.android.systemui.demo", "-e", "command", "enter")
         adb("shell", "am", "broadcast", "-a", "com.android.systemui.demo", *extra)
     token = open(f"{R}/homes/acct/serve-token").read().strip()
-    link = f"wain://connect?url=ws%3A%2F%2F10.0.2.2%3A47301&token={token}&name=MacBook%20Pro"
+    port = 47301 + int(os.environ.get("WAIN_PROOF_OFFSET", "0"))
+    link = f"wain://connect?url=ws%3A%2F%2F10.0.2.2%3A{port}&token={token}&name=MacBook%20Pro"
     adb("shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"'{link}'", "com.plorigo.wain")
     time.sleep(4)
     tap("Add", exact=True, timeout=30)

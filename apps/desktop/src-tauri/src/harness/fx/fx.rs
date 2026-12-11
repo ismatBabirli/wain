@@ -1062,6 +1062,7 @@ pub async fn start_turn(session: &FxSession, text: &str, journal: Option<WriteJo
         }),
         &session.prompt_id,
         journal,
+        None,
     ).await
 }
 

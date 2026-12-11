@@ -564,7 +564,7 @@ pub async fn reader_did<T, E>(
     // an idle one tells the bot nothing.
     let counts = match act {
         Act::Settled => item.as_ref().is_some_and(|i| !i.archived),
-        Act::Stopped => manager().turn_in_flight(session_id).await,
+        Act::Stopped => crate::harness::opencode::handoff_in_flight(session_id) || manager().turn_in_flight(session_id).await,
         Act::Deleted => true,
     };
     let text = match act {

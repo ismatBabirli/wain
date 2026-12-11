@@ -1667,6 +1667,12 @@ async fn sync_cloud() -> Result<(), String> {
     Ok(())
 }
 
+/// Rechecks provider confirmation while a task's machine is pausing.
+#[tauri::command]
+pub async fn refresh_cloud_machines() -> Result<(), String> {
+    sync_cloud().await
+}
+
 /// A listing a failed connect asked for, at most one per [`CLOUD_RETRY_GAP`],
 /// since `run` retries every few seconds.
 async fn sync_cloud_soon() {

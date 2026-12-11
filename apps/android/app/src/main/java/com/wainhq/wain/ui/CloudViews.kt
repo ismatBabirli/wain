@@ -33,6 +33,8 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,16 +47,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -71,10 +78,12 @@ import com.wainhq.wain.model.CloudText
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.TurnPrompt
+import com.wainhq.wain.store.CloudReplyPhase
 import com.wainhq.wain.store.CloudStart
 import com.wainhq.wain.store.declineCloudSignIn
 import com.wainhq.wain.store.loadCloudAccounts
 import com.wainhq.wain.store.loadCloudMachines
+import com.wainhq.wain.store.pauseCloudTask
 import com.wainhq.wain.store.runCloudStart
 import com.wainhq.wain.store.startCloudSignIn
 import kotlinx.coroutines.delay
@@ -313,9 +322,30 @@ fun CloudLine(word: String, failed: Boolean = false, boat: Boolean = false, modi
 /** The machine behind a Cloud task: its size and who pays, its state, and the time awake and cost so far, counted on each second. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CloudMachineSheet(machine: String, parent: String?, dismiss: () -> Unit) {
+fun CloudMachineSheet(machine: String, key: SessionKey, dismiss: () -> Unit) {
     val store = LocalStore.current
-    LaunchedEffect(machine) { store.loadCloudMachines(parent) }
+    val scope = rememberCoroutineScope()
+    var confirm by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
+    var changing by remember { mutableStateOf(false) }
+    val phase = store.cloud.pauses[key.server]
+    val busy = store.items[key]?.busy == true || store.cloud.replies[key]?.phase == CloudReplyPhase.Dispatching
+    fun act(action: String) {
+        failed = false
+        changing = true
+        scope.launch {
+            try {
+                store.pauseCloudTask(key, action)
+                if (action != "cancel" && action != "retry") dismiss()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                failed = true
+            } finally {
+                changing = false
+            }
+        }
+    }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(1000); now = System.currentTimeMillis() } }
     val m = store.cloud.machines[machine]
@@ -323,8 +353,9 @@ fun CloudMachineSheet(machine: String, parent: String?, dismiss: () -> Unit) {
     val boat = m?.host == "boat"
     ModalBottomSheet(dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = Wain.page,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 16.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 16.dp)) {
             Text("Machine", Modifier.padding(start = 24.dp, end = 24.dp, top = 4.dp, bottom = 16.dp), style = TitleStyle())
+            Column(Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(Wain.Radius.tile)).background(Wain.raised)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 if (boat) Glyph24 { boatGlyph(Wain.text) } else Icon(Icons.Outlined.Cloud, null, Modifier.size(24.dp), tint = Wain.text)
@@ -349,10 +380,56 @@ fun CloudMachineSheet(machine: String, parent: String?, dismiss: () -> Unit) {
                     m?.let { Text(CloudText.spend(it, store.cloud.machinesRead, now), style = Wain.Font.footnote.copy(color = Wain.secondary)) }
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            Text("It pauses when idle, and wakes when you send.", Modifier.padding(horizontal = 24.dp),
-                style = Wain.Font.footnote.copy(fontSize = 12.sp, color = Wain.tertiary))
+            }
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (m?.host == "cloud" && m.phase == "awake" && m.state != "starting") {
+                    when (phase) {
+                        "pausing" -> Text("Pausing…", Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Wain.Font.body)
+                        "scheduled" -> TextButton(onClick = { act("cancel") }, enabled = !changing, modifier = Modifier.heightIn(min = 48.dp)) {
+                            Text("Cancel scheduled pause")
+                        }
+                        else -> {
+                            if (failed || phase == "failed") Text("Couldn’t pause the Cloud machine.",
+                                Modifier.semantics { liveRegion = LiveRegionMode.Assertive }, style = Wain.Font.body.copy(color = Wain.destructive))
+                            val label = if (phase == "failed") "Retry pause" else if (busy) "Pause after this reply" else "Pause now"
+                            Text(label, Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(Wain.Radius.sm)).background(Wain.primary)
+                                .clickable(enabled = !changing) { act(if (phase == "failed") "retry" else if (busy) "after_reply" else "now") }
+                                .padding(12.dp), style = Wain.Font.body.copy(color = Wain.onPrimary, fontWeight = FontWeight.SemiBold))
+                            if (busy && phase != "failed") {
+                                Text("Finish this reply, then pause before starting another turn.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+                                TextButton(onClick = { confirm = true }, enabled = !changing, modifier = Modifier.heightIn(min = 48.dp)) {
+                                    Text("Stop and pause now", color = Wain.destructive)
+                                }
+                            }
+                        }
+                    }
+                    Text("Machines are billed only while awake. They pause after 10 idle minutes.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+                } else if (m?.host == "cloud" && m.phase == "paused" && m.pausedFor != "no_credit") {
+                    Text("Cloud machine paused", style = Wain.Font.body.copy(fontWeight = FontWeight.SemiBold))
+                    Text("Billing is paused. Send a message to wake it.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+                } else if (boat) {
+                    Text("It pauses when idle, and wakes when you send.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+                }
+            }
         }
+    }
+    if (confirm) {
+        val safe = remember { FocusRequester() }
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Stop and pause now?") },
+            text = { Text("This interrupts the current reply. Your conversation and files on the machine are kept.") },
+            dismissButton = {
+                TextButton(onClick = { confirm = false }, modifier = Modifier.focusRequester(safe).heightIn(min = 48.dp)) { Text("Keep working") }
+                LaunchedEffect(Unit) { safe.requestFocus() }
+            },
+            confirmButton = {
+                TextButton(onClick = { confirm = false; act("stop") }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Stop and pause now", color = Wain.destructive)
+                }
+            },
+        )
     }
 }
 

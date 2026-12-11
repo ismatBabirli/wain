@@ -9,6 +9,152 @@ import XCTest
 final class CloudTasksTests: XCTestCase, CloudProof {
     private let prompt = "Fix the login redirect loop"
 
+    func testManualPauseAndRetry() throws {
+        let app = try paired()
+        app.tab("Tasks")
+        let task = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", prompt)).firstMatch
+        XCTAssertTrue(task.waitForExistence(timeout: 30), app.debugDescription)
+        task.tap()
+        let machine = app.buttons.matching(NSPredicate(format: "identifier == 'cloudMachine' AND label BEGINSWITH 'Cloud machine'")).firstMatch
+        XCTAssertTrue(machine.waitForExistence(timeout: 20))
+        machine.tap()
+        let pause = app.buttons["Pause now"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 10))
+        pause.tap()
+        XCTAssertTrue(app.staticTexts["Cloud machine paused"].waitForExistence(timeout: 20))
+        machine.tap()
+        let meter = app.staticTexts["Awake 18 min · $0.03"]
+        XCTAssertTrue(meter.waitForExistence(timeout: 10))
+        snap(app, "manual-pause-frozen")
+        XCTAssertTrue(meter.exists)
+        app.buttons["Done"].tap()
+
+        scenario(["failWake": true])
+        let reply = "Check the expired token case"
+        type(app, reply)
+        app.buttons["Send message and wake Cloud machine"].tap()
+        XCTAssertTrue(app.staticTexts["Couldn’t wake the Cloud machine"].waitForExistence(timeout: 45))
+        XCTAssertEqual(app.composer.value as? String, reply)
+        snap(app, "manual-pause-retry")
+        app.terminate()
+        app.launchArguments.removeFirst(2) // Keep the proof's paired server across this launch.
+        app.launch()
+        if !app.composer.waitForExistence(timeout: 5) {
+            app.tab("Tasks")
+            XCTAssertTrue(task.waitForExistence(timeout: 30))
+            task.tap()
+        }
+        XCTAssertTrue(app.buttons["Retry sending message"].waitForExistence(timeout: 20))
+        XCTAssertEqual(app.composer.value as? String, reply)
+        app.buttons["Retry sending message"].tap()
+        XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 45))
+        XCTAssertTrue(app.staticTexts[reply].exists)
+        XCTAssertNotEqual(app.composer.value as? String, reply)
+        snap(app, "manual-pause-sent")
+
+        let hold = "Hold the current reply"
+        type(app, hold)
+        XCTAssertTrue(app.buttons["Send"].waitForExistence(timeout: 15))
+        app.buttons["Send"].tap()
+        XCTAssertTrue(app.staticTexts[hold].waitForExistence(timeout: 15))
+        let uncertain = "Keep this uncertain draft"
+        type(app, uncertain)
+        XCTAssertTrue(app.buttons["Queue"].waitForExistence(timeout: 15))
+        app.buttons["Queue"].tap()
+        let later = "Keep the next failed draft"
+        type(app, later)
+        XCTAssertTrue(app.buttons["Queue"].waitForExistence(timeout: 15))
+        app.buttons["Queue"].tap()
+        let proof = URL(fileURLWithPath: try XCTUnwrap(env["PROOF"]))
+        let home = proof.appendingPathComponent("homes/m1")
+        let indexBytes = try Data(contentsOf: home.appendingPathComponent("sessions/index.json"))
+        let index = try JSONSerialization.jsonObject(with: indexBytes) as? [[String: Any]]
+        let session = try XCTUnwrap(index?.first?["sessionId"] as? String)
+        let queue = home.appendingPathComponent("queued/\(session).json")
+        var ids: [String: String] = [:]
+        for _ in 0..<50 {
+            if let bytes = try? Data(contentsOf: queue), let json = try? JSONSerialization.jsonObject(with: bytes),
+               let held = json as? [[String: Any]] {
+                for reply in held {
+                    if let text = reply["text"] as? String, let id = reply["id"] as? String { ids[text] = id }
+                }
+                if ids[uncertain] != nil && ids[later] != nil { break }
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        let firstIntent = home.appendingPathComponent("cloud-delivery/\(session)/\(try XCTUnwrap(ids[uncertain])).intent")
+        let secondIntent = home.appendingPathComponent("cloud-delivery/\(session)/\(try XCTUnwrap(ids[later])).intent")
+        for intent in [firstIntent, secondIntent] { try Data("writing\n".utf8).write(to: intent, options: .atomic) }
+        try Data().write(to: proof.appendingPathComponent("pause-reply-go"))
+        let check = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Check delivery status for message from'")).firstMatch
+        let retry = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Retry message from'")).firstMatch
+        let next = app.buttons["Newer saved message"]
+        let previous = app.buttons["Older saved message"]
+        XCTAssertTrue(app.staticTexts["Saved message 1 of 2"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(app.staticTexts[uncertain].exists)
+        XCTAssertNotEqual(app.composer.value as? String, uncertain)
+        previous.tap()
+        XCTAssertTrue(app.staticTexts["Saved message 1 of 2"].exists)
+        check.tap()
+        XCTAssertTrue(app.staticTexts["Delivery still unconfirmed. Your message is saved."].waitForExistence(timeout: 10))
+        XCTAssertFalse(retry.exists)
+        snap(app, "saved-message-unconfirmed")
+        let standardArguments = app.launchArguments
+        app.terminate()
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"]
+        app.launch()
+        if !check.waitForExistence(timeout: 5) {
+            app.tab("Tasks")
+            task.tap()
+        }
+        XCTAssertTrue(check.waitForExistence(timeout: 15))
+        XCTAssertTrue(next.isHittable)
+        XCTAssertTrue(app.composer.isHittable)
+        snap(app, "saved-message-large")
+        app.terminate()
+        app.launchArguments = standardArguments
+        app.launch()
+        if !check.waitForExistence(timeout: 5) {
+            app.tab("Tasks")
+            task.tap()
+        }
+        XCTAssertTrue(check.waitForExistence(timeout: 15))
+        next.tap()
+        XCTAssertTrue(app.staticTexts["Saved message 2 of 2"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts[later].exists)
+        next.tap()
+        XCTAssertTrue(app.staticTexts["Saved message 2 of 2"].exists)
+        previous.tap()
+        XCTAssertTrue(app.staticTexts[uncertain].exists)
+        let edited = "Send a separate edited reply"
+        type(app, edited)
+        app.buttons["Send"].tap()
+        XCTAssertTrue(app.staticTexts[edited].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Delivery unconfirmed"].exists)
+        XCTAssertNotEqual(app.composer.value as? String, uncertain)
+        // The fake writer now supplies durable evidence for the first card only.
+        try Data("accepted\n".utf8).write(to: firstIntent, options: .atomic)
+        check.tap()
+        XCTAssertTrue(app.staticTexts[later].waitForExistence(timeout: 15))
+        XCTAssertFalse(next.exists)
+        XCTAssertNotEqual(app.composer.value as? String, later)
+        try Data("pending\n".utf8).write(to: secondIntent, options: .atomic)
+        check.tap()
+        XCTAssertTrue(retry.waitForExistence(timeout: 15))
+        let draft = "Leave this in the composer"
+        type(app, draft)
+        XCTAssertEqual(app.composer.value as? String, draft)
+        snap(app, "saved-message-retry")
+        retry.tap()
+        XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 25))
+        XCTAssertEqual(app.composer.value as? String, draft)
+        let prompts = try String(contentsOf: proof.appendingPathComponent("pause-prompts.txt"), encoding: .utf8)
+        XCTAssertFalse(prompts.contains(uncertain))
+        XCTAssertEqual(prompts.split(separator: "\n").filter { $0 == later }.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondIntent.deletingPathExtension().path))
+        XCTAssertTrue(prompts.contains(edited))
+    }
+
     func testCloudTasks() throws {
         let app = try paired()
 

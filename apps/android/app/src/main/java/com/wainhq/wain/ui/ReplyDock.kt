@@ -3,11 +3,15 @@ package com.wainhq.wain.ui
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,19 +24,27 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -49,6 +61,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -56,6 +71,12 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -66,9 +87,13 @@ import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.store.AgentPick
+import com.wainhq.wain.store.CloudReply
+import com.wainhq.wain.store.CloudReplyPhase
+import com.wainhq.wain.store.CloudRecoveryStatus
 import com.wainhq.wain.store.botSend
 import com.wainhq.wain.store.cloudMachine
 import com.wainhq.wain.store.offline
+import com.wainhq.wain.store.pauseCloudTask
 import com.wainhq.wain.store.rememberedModel
 import com.wainhq.wain.store.setAutoContinue
 import com.wainhq.wain.store.usagePercent
@@ -79,6 +104,7 @@ import com.wainhq.wain.wire.CodexApprovalOptions
 import com.wainhq.wain.wire.parseDate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 /** What the reader moved for the next reply; null keeps the session's own. */
 private data class ReplyPicks(val model: String? = null, val effort: String? = null, val stance: String? = null, val fast: Boolean? = null)
@@ -95,7 +121,7 @@ fun ReplyDock(key: SessionKey) {
     val haptics = LocalHapticFeedback.current
     // A move to another agent drops picks made for the one it left.
     var picks by remember(key, item.harness) { mutableStateOf(ReplyPicks()) }
-    var sending by remember { mutableStateOf(false) }
+    var sendingLocal by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf<String?>(null) }
     var sheet by remember { mutableStateOf(false) }
     var codexOptions by remember(key) { mutableStateOf<CodexApprovalOptions?>(null) }
@@ -106,10 +132,31 @@ fun ReplyDock(key: SessionKey) {
     val away = store.offline(key.server)
     // A Cloud task's machine: a send wakes it, so its being down never holds the send.
     val cloud = store.cloudMachine(key.server)
+    val machine = cloud?.let { store.cloud.machines[it] }?.takeIf { it.host == "cloud" }
+    val active = store.cloud.replies[key]
+    val dispatching = active?.phase == CloudReplyPhase.Dispatching
+    val saved = store.cloudRecoveryReplies(key)
+    val confirmation = store.cloudReplyConfirmation(key)
+    val recovery = store.cloudRecoveryReply(key) ?: active?.takeIf {
+        it.phase == CloudReplyPhase.WakeFailed || it.phase == CloudReplyPhase.SendFailed
+    }
+    val reply = if (active?.phase == CloudReplyPhase.Waking) active else recovery ?: active
+    val sending = sendingLocal || dispatching || active?.phase == CloudReplyPhase.Sending || active?.phase == CloudReplyPhase.Waking
     val notice = cloud?.let { CloudText.notice(store.cloud.machines[it]) }
     // A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
     val asleep = cloud?.let { store.cloud.machines[it] }?.let { it.phase != "awake" } ?: false
     val draft = store.drafts[key].orEmpty()
+    LaunchedEffect(key) { store.restoreCloudReply(key) }
+    LaunchedEffect(key, recovery?.id, sending) {
+        if (!sending && recovery != null && store.drafts[key].isNullOrEmpty()) store.drafts[key] = recovery.text
+    }
+    LaunchedEffect(key, connected) {
+        if (!connected) return@LaunchedEffect
+        while (true) {
+            store.reconcileCloudReplies(key)
+            delay(2000)
+        }
+    }
     // The agent and model picked for this reply. Another agent moves the chat: a task in place
     // through `switch_agent`, a bot chat to a new session.
     val pick = store.botState.unsent[key]
@@ -128,13 +175,31 @@ fun ReplyDock(key: SessionKey) {
     val model = models.firstOrNull { it.id == modelId }
     val effort = picks.effort ?: if (moving) null else item.effort
 
-    fun send() {
-        val text = draft.trim()
+    fun send(retry: CloudReply? = null) {
+        val original = if (retry == null) recovery?.takeIf { it.text == draft.trim() }
+            else store.cloudRecoveryReplies(key).find { it.id == retry.id && it.phase != CloudReplyPhase.Unconfirmed }
+        if (retry != null && original == null) return
+        val keepsComposer = retry != null && retry.id != recovery?.id
+        val text = original?.text ?: draft.trim()
+        // An edited send supersedes the ordinary failure it no longer matches.
+        if (retry == null && original == null && recovery != null) {
+            if (recovery.attempted != true) store.resolveCloudReplyFailure(key, recovery.id)
+            else store.recordCloudReplyFailure(key, recovery.copy(detached = true))
+        }
         // Spoken words still on their way would land after this send, as a reply of their own.
         if (text.isEmpty() || sending || (!connected && cloud == null) || Dictations.state(key) != Dictation.Idle) return
-        sending = true
         failed = null
-        scope.launch {
+        val cloudReply = original ?: if (store.bot(key) == null && (machine != null || saved.isNotEmpty())) {
+            CloudReply(UUID.randomUUID().toString(), text, CloudReplyPhase.Sending, createdAt = System.currentTimeMillis(), attempted = false)
+        } else null
+        if (cloudReply != null) {
+            if (!store.saveCloudReply(key, cloudReply.copy(phase = CloudReplyPhase.Sending))) {
+                store.saveCloudReply(key, cloudReply.copy(phase = CloudReplyPhase.SendFailed))
+                failed = "Couldn’t save your draft."
+                return
+            }
+        } else sendingLocal = true
+        (if (cloudReply != null) store.scope else scope).launch {
             // Effort goes only where the reader moved it, coerced to a rung the model has.
             val moved = picks.model != null || picks.effort != null || pick != null
             val level = if (moved) model?.let { Picks.usableEffort(it, effort) } ?: effort else null
@@ -142,15 +207,27 @@ fun ReplyDock(key: SessionKey) {
             val ok = if (store.bot(key) != null) {
                 store.botSend(key, text, pick?.harness, chosen, level, picks.stance, picks.fast) != null
             } else {
-                store.send(key, text, chosen, level, picks.stance, picks.fast, effortMoved = moved, harness = pick?.harness)
+                store.send(key, text, chosen, level, picks.stance, picks.fast, effortMoved = moved, harness = pick?.harness,
+                    messageId = cloudReply?.id, needsRetryProof = original?.attempted == true, attachments = original?.attachments.orEmpty())
             }
-            sending = false
+            sendingLocal = false
             if (ok) {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 // Words typed while the send was out stay.
-                if (store.drafts[key] == draft) store.drafts.remove(key)
+                if (!keepsComposer && store.drafts[key]?.trim() == text) store.drafts.remove(key)
+                if (cloudReply != null) {
+                    val current = store.cloud.replies[key]
+                    val held = store.queuedCloudReplies(key).find { it.id == cloudReply.id }
+                    if (held != null && original != null) store.updateQueuedCloudReply(key, held.id, held.copy(detached = true))
+                    else if (held == null) store.confirmCloudReplyFailure(key, cloudReply.id)
+                    store.saveCloudReply(key, current?.takeIf { it.didWake && held == null }?.copy(phase = CloudReplyPhase.Sent))
+                }
                 picks = ReplyPicks()
             } else {
+                if (!keepsComposer && cloudReply != null && store.drafts[key]?.trim() == text &&
+                    store.cloudRecoveryReplies(key).any { it.id == cloudReply.id && it.phase == CloudReplyPhase.Unconfirmed }) {
+                    store.drafts.remove(key)
+                }
                 failed = store.lastError ?: "The server didn't answer."
                 store.lastError = null
             }
@@ -205,22 +282,50 @@ fun ReplyDock(key: SessionKey) {
                 store.setAutoContinue(key, it)
             }
         }
-        failed?.let {
+        failed?.takeIf { machine == null }?.let {
             Text("Couldn't send. ${sentence(it)}", Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp).clickable { failed = null },
                 style = Wain.Font.footnote.copy(color = Wain.destructive))
+        }
+        CloudSavedReplyCard(if (recovery == null) saved else emptyList(), confirmation, sending, active?.id,
+            retry = { send(it) }, check = { store.checkCloudReply(key, it) }, focusComposer = { ComposerFocus.key = key })
+        if ((saved.isEmpty() || recovery != null) && machine != null) {
+            val pause = store.cloud.pauses[key.server]
+            val status = when {
+                reply?.phase == CloudReplyPhase.Waking -> CloudReplyStatus(
+                    if (machine.phase == "saved") "Restoring Cloud machine…" else "Waking Cloud machine…",
+                    "Your message will send when the machine is ready.", working = true)
+                reply?.phase == CloudReplyPhase.WakeFailed -> CloudReplyStatus("Couldn’t wake the Cloud machine", "Your draft is still here.", "Retry")
+                reply?.phase == CloudReplyPhase.SendFailed -> CloudReplyStatus("Couldn’t send your message", "Your draft is still here.", "Retry")
+                pause == "scheduled" -> CloudReplyStatus("Pause scheduled",
+                    "This reply will finish before the machine pauses. Queued messages will wait.", "Cancel scheduled pause")
+                pause == "pausing" -> CloudReplyStatus("Pausing…", working = true)
+                machine.phase == "paused" && machine.pausedFor != "no_credit" -> CloudReplyStatus(
+                    "Cloud machine paused", "Your conversation and machine are kept. Send a message to wake it.")
+                reply?.phase == CloudReplyPhase.Sent || confirmation != null -> CloudReplyStatus("Sent")
+                else -> null
+            }
+            if (status != null) CloudReplyCard(status) {
+                if (status.action == "Retry") recovery?.let { send(retry = it) }
+                else scope.launch {
+                    try { store.pauseCloudTask(key, "cancel") }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { failed = "Couldn’t cancel the scheduled pause." }
+                }
+            }
         }
         val focus = ComposerFocus.key == key
         LaunchedEffect(focus) { if (focus) ComposerFocus.key = null }
         Composer(
             draft = key,
-            placeholder = if (asleep) "Queue a message" else bot?.let { "Message ${it.name}" } ?: "Message",
-            busy = item.busy,
+            placeholder = if (asleep) "Reply…" else bot?.let { "Message ${it.name}" } ?: "Message",
+            busy = item.busy || dispatching,
             sending = sending,
             canSend = (connected || cloud != null) && !sending,
-            send = ::send,
+            send = { send() },
             stop = { store.interrupt(key) },
             focus = focus,
             assist = AssistSource(key.server, item.cwd, harness, files = bot == null),
+            wakeOnSend = asleep && machine != null,
         ) {
             ComposerChip(
                 model?.label ?: modelId.ifEmpty { Picks.agentLabels[harness] ?: harness },
@@ -250,6 +355,170 @@ fun ReplyDock(key: SessionKey) {
         },
         onFast = { picks = picks.copy(fast = it) }) { sheet = false }
 }
+
+private data class CloudReplyStatus(val title: String, val detail: String? = null, val action: String? = null, val working: Boolean = false)
+
+@Composable
+private fun CloudReplyCard(status: CloudReplyStatus, act: () -> Unit) {
+    val failure = status.action == "Retry"
+    Row(Modifier.padding(horizontal = 12.dp).fillMaxWidth()
+        .clip(RoundedCornerShape(Wain.Radius.tile)).background(Wain.card).padding(horizontal = 13.dp, vertical = 11.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (status.working) CircularProgressIndicator(Modifier.size(18.dp), color = Wain.secondary, strokeWidth = 2.dp)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(Modifier.semantics { liveRegion = if (failure) LiveRegionMode.Assertive else LiveRegionMode.Polite }) {
+                Text(status.title, style = Wain.Font.body.copy(fontWeight = FontWeight.SemiBold))
+                status.detail?.let { Text(it, style = Wain.Font.body.copy(color = Wain.secondary)) }
+            }
+            status.action?.let {
+                TextButton(onClick = act, modifier = Modifier.heightIn(min = 48.dp)
+                    .semantics { contentDescription = if (failure) "Retry sending message" else it }) { Text(it) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudSavedReplyCard(
+    replies: List<CloudReply>,
+    confirmation: CloudReply?,
+    sending: Boolean,
+    sendingId: String?,
+    retry: (CloudReply) -> Unit,
+    check: suspend (String) -> CloudRecoveryStatus,
+    focusComposer: () -> Unit,
+) {
+    var selected by remember { mutableStateOf(replies.firstOrNull()?.id) }
+    var previous by remember { mutableStateOf(emptyList<String>()) }
+    var focused by remember { mutableStateOf<String?>(null) }
+    var checking by remember { mutableStateOf<String?>(null) }
+    var feedback by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val headingFocus = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+    val ids = replies.map { it.id }
+    val position = ids.indexOf(selected).takeIf { it >= 0 } ?: previous.indexOf(selected).coerceIn(0, replies.lastIndex.coerceAtLeast(0))
+    val reply = replies.getOrNull(position)
+    LaunchedEffect(ids) {
+        if (reply == null) {
+            if (previous.isNotEmpty() && focused != null) focusComposer()
+        } else {
+            val removed = selected != null && selected !in ids
+            val navigationRemoved = previous.size > 1 && ids.size == 1 && (focused == "Older" || focused == "Newer")
+            if (navigationRemoved || (removed && (focused == "action" || focused == "heading"))) headingFocus.requestFocus()
+        }
+        selected = reply?.id
+        previous = ids
+    }
+    if (reply == null) return
+    val uncertain = reply.phase == CloudReplyPhase.Unconfirmed
+    val title = when (reply.phase) {
+        CloudReplyPhase.Unconfirmed -> "Delivery unconfirmed"
+        CloudReplyPhase.WakeFailed -> "Couldn’t wake the Cloud machine"
+        else -> "Couldn’t send your message"
+    }
+    val time = cloudReplyTime(reply)
+    val trackFocus: (String, Boolean) -> Unit = { control, hasFocus ->
+        if (hasFocus) focused = control else if (focused == control) focused = null
+    }
+    if (confirmation != null) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.Check, null, Modifier.size(16.dp), tint = Wain.add)
+            Text("${cloudReplyTime(confirmation)} sent.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+        }
+    }
+    Column(Modifier.padding(horizontal = 12.dp).fillMaxWidth()
+        .clip(RoundedCornerShape(13.dp)).background(Wain.card).border(1.dp, Wain.border, RoundedCornerShape(13.dp)).padding(11.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (replies.size > 1) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                itemVerticalAlignment = Alignment.CenterVertically) {
+                Text("Saved message ${position + 1} of ${replies.size}",
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = Wain.Font.footnote.copy(fontWeight = FontWeight.SemiBold))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("Older" to (position - 1), "Newer" to (position + 1)).forEach { (label, next) ->
+                        val available = next in replies.indices
+                        SavedReplyButton(onClick = { if (available) selected = replies[next].id },
+                            modifier = Modifier.heightIn(min = 48.dp).onFocusChanged { trackFocus(label, it.hasFocus) }
+                                .alpha(if (available) 1f else 0.5f).semantics {
+                                    contentDescription = "$label saved message"
+                                    if (!available) disabled()
+                                }) {
+                            if (label == "Older") Icon(Icons.Filled.ChevronLeft, null, Modifier.size(16.dp))
+                            Text(label, style = Wain.Font.footnote.copy(fontWeight = FontWeight.SemiBold))
+                            if (label == "Newer") Icon(Icons.Filled.ChevronRight, null, Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(if (uncertain) Icons.Filled.Schedule else Icons.Filled.ErrorOutline, null, Modifier.size(18.dp),
+                tint = if (uncertain) Wain.mark else Wain.destructive)
+            Text(title, Modifier.focusRequester(headingFocus).onFocusChanged { trackFocus("heading", it.hasFocus) }
+                .focusable().semantics { heading(); liveRegion = LiveRegionMode.Polite },
+                style = Wain.Font.body.copy(fontWeight = FontWeight.SemiBold))
+        }
+        Text(time, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Wain.Font.footnote.copy(color = Wain.secondary))
+        Text(if (uncertain) "We couldn’t confirm whether this message was sent." else "Your message is saved.",
+            style = Wain.Font.footnote.copy(color = Wain.secondary))
+        SelectionContainer {
+            Column(Modifier.fillMaxWidth().heightIn(max = 108.dp)
+                .background(Wain.well, RoundedCornerShape(8.dp)).border(1.dp, Wain.border, RoundedCornerShape(8.dp))
+                .verticalScroll(rememberScrollState()).padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(reply.text, style = Wain.Font.body)
+                reply.attachments.forEach { path -> Text(path.substringAfterLast('/'), style = Wain.Font.footnote) }
+            }
+        }
+        val label = if (uncertain) {
+            if (checking == reply.id) "Checking status…" else "Check status"
+        } else {
+            if (sending && sendingId == reply.id) "Retrying…" else "Retry"
+        }
+        val unavailable = checking != null || (!uncertain && sending)
+        SavedReplyButton(onClick = {
+                if (unavailable) return@SavedReplyButton
+                if (!uncertain) {
+                    retry(reply)
+                } else {
+                    checking = reply.id
+                    feedback = null
+                    scope.launch {
+                        try {
+                            val outcome = check(reply.id)
+                            if (outcome == CloudRecoveryStatus.Unconfirmed || outcome == CloudRecoveryStatus.Queued) {
+                                feedback = reply.id to "Delivery still unconfirmed. Your message is saved."
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (_: Exception) { feedback = reply.id to "Couldn’t check delivery. Try again." }
+                        finally { checking = null }
+                    }
+                }
+            }, modifier = Modifier.heightIn(min = 48.dp).onFocusChanged { trackFocus("action", it.hasFocus) }.semantics {
+                contentDescription = (if (uncertain) "Check delivery status for " else "Retry ") + time.lowercase()
+                if (unavailable) disabled()
+            }) {
+            if (!uncertain) Icon(Icons.Filled.Refresh, null, Modifier.size(16.dp).padding(end = 2.dp))
+            Text(label, style = Wain.Font.footnote.copy(fontWeight = FontWeight.SemiBold))
+        }
+        feedback?.takeIf { it.first == reply.id }?.let {
+            Text(it.second, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = Wain.Font.footnote)
+        }
+    }
+}
+
+@Composable
+private fun SavedReplyButton(onClick: () -> Unit, modifier: Modifier, content: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit) {
+    OutlinedButton(onClick = onClick, modifier = modifier, shape = RoundedCornerShape(8.dp),
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = Wain.raised, contentColor = Wain.text),
+        border = BorderStroke(1.dp, Wain.border), contentPadding = PaddingValues(horizontal = 11.dp, vertical = 7.dp), content = content)
+}
+
+private fun cloudReplyTime(reply: CloudReply): String = reply.createdAt?.let {
+    "Message from ${java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(it))}"
+} ?: "Saved message"
 
 /**
  * The `continue` the server sends once the usage limit resets, and its switch: Cancel turns it

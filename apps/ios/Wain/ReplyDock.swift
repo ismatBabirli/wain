@@ -6,6 +6,7 @@ import UIKit
 /// and a send queues.
 struct ReplyDock: View {
     @Environment(Store.self) private var store
+    @Environment(Nav.self) private var nav
     @Environment(\.openSession) private var openSession
     let key: SessionKey
     @State private var models: [Model] = []
@@ -24,6 +25,11 @@ struct ReplyDock: View {
 
     private var item: SessionItem? { store.items[key] }
     private var busy: Bool { item?.busy ?? false }
+    private var dispatching: Bool { store.cloud.replies[key]?.phase == .dispatching }
+    private var sendingReply: Bool {
+        let phase = store.cloud.replies[key]?.phase
+        return sending || phase == .sending || phase == .waking || phase == .dispatching
+    }
     private var dictation: Dictation { Dictations.shared.state(key) }
     private var text: String { (store.drafts[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
     private var connected: Bool { store.serverState[key.server] == .connected }
@@ -34,6 +40,13 @@ struct ReplyDock: View {
     private var notice: (line: String, deleted: Bool)? { cloud.flatMap { CloudText.notice(store.cloud.machines[$0]) } }
     /// A Cloud machine that isn't awake: a send wakes it, and the message waits for it.
     private var asleep: Bool { cloud.flatMap { store.cloud.machines[$0] }.map { $0.phase != "awake" } ?? false }
+    private var cloudMachine: CloudMachine? { cloud.flatMap { store.cloud.machines[$0] }.flatMap { $0.host == "cloud" ? $0 : nil } }
+    private var recovery: CloudReply? { store.cloud.recoveryReply(key) }
+    private var savedReplies: [CloudReply] { store.cloud.recoveryReplies(key) }
+    private var cloudReply: CloudReply? {
+        let active = store.cloud.replies[key]
+        return active?.phase == .waking ? active : recovery ?? active
+    }
     /// An agent and model picked here or in the bot sheet, waiting for this reply.
     private var pick: AgentPick? { store.unsent[key] }
     /// The reply moves the session to another agent (#1414).
@@ -135,6 +148,20 @@ struct ReplyDock: View {
         }
         // Never the old agent's models under the new one's name while its list is read.
         .onChange(of: harness) { models = [] }
+        .task(id: key) {
+            if let pending = store.cloud.restoreReply(key), store.drafts[key]?.isEmpty != false {
+                store.drafts[key] = pending.text
+            }
+        }
+        .onChange(of: recovery?.id) { restoreRecoveryDraft() }
+        .onChange(of: sendingReply) { restoreRecoveryDraft() }
+        .task(id: connected) {
+            guard connected else { return }
+            while !Task.isCancelled {
+                await store.reconcileCloudReplies(key)
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
         .task(id: "\(harness)|\(connected)") {
             guard connected, !harness.isEmpty else { return }
             let read: [Model]? = try? await store.call(key.server, "list_models", ["harness": .string(harness)])
@@ -181,15 +208,80 @@ struct ReplyDock: View {
                     Task { await store.setAutoContinue(key, on: on) }
                 }
             }
-            if let failed {
+            if let failed, cloudMachine == nil {
                 Text("Couldn't send. \(sentence(failed))").font(Theme.Font.footnote).foregroundStyle(Theme.destructive)
                     .padding(.leading, Theme.Space.xs)
             }
-            Composer(draft: key, placeholder: busy || asleep ? "Queue a message" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
-                     busy: busy, sending: sending, canSend: (connected || cloud != nil) && dictation == .idle, send: send,
+            if cloudMachine != nil || !savedReplies.isEmpty { cloudNotice }
+            Composer(draft: key, placeholder: busy ? "Queue a message" : asleep ? "Reply…" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
+                     busy: busy || dispatching, sending: sendingReply, wakeOnSend: asleep && cloudMachine != nil,
+                     canSend: (connected || cloud != nil) && dictation == .idle, send: { send() },
                      stop: { Task { await store.interrupt(key) } }, assist: assist)
             .opacity(away ? 0.6 : 1)
             picks.opacity(away ? 0.4 : 1)
+        }
+    }
+
+    private var cloudStatus: (title: String, detail: String?, icon: String, action: String?)? {
+        switch cloudReply?.phase {
+        case .waking:
+            return (cloudMachine?.phase == "saved" ? "Restoring Cloud machine…" : "Waking Cloud machine…",
+                    "Your message will send when the machine is ready.", "clock", nil)
+        case .wakeFailed: return ("Couldn’t wake the Cloud machine", "Your draft is still here.", "exclamationmark.circle", "Retry")
+        case .sendFailed: return ("Couldn’t send your message", "Your draft is still here.", "exclamationmark.circle", "Retry")
+        default: break
+        }
+        switch store.cloud.pauses[key.server] {
+        case "scheduled": return ("Pause scheduled", "This reply will finish before the machine pauses. Queued messages will wait.", "clock", "Cancel scheduled pause")
+        case "pausing": return ("Pausing…", nil, "clock", nil)
+        default: break
+        }
+        if cloudMachine?.phase == "paused", cloudMachine?.pausedFor != "no_credit" {
+            return ("Cloud machine paused", "Your conversation and machine are kept. Send a message to wake it.", "pause", nil)
+        }
+        if cloudReply?.phase == .sent || store.cloud.confirmedReplies[key] != nil { return ("Sent", nil, "checkmark", nil) }
+        return nil
+    }
+
+    private var cloudNotice: some View {
+        Group {
+            CloudSavedReplyCard(replies: recovery == nil ? savedReplies : [], confirmation: store.cloud.confirmedReplies[key],
+                                sending: sendingReply, sendingId: store.cloud.replies[key]?.id, retry: { send(retry: $0) },
+                                check: { try await store.checkCloudReply(key, $0) },
+                                focusComposer: { nav.focus = key })
+            if (savedReplies.isEmpty || recovery != nil), let status = cloudStatus {
+                HStack(alignment: .top, spacing: 10) {
+                    if status.title == "Pausing…" || cloudReply?.phase == .waking {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                    } else {
+                        Image(systemName: status.icon).foregroundStyle(Theme.secondary).accessibilityHidden(true)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(status.title).font(Theme.Font.headline)
+                        if let detail = status.detail { Text(detail).font(Theme.Font.body).foregroundStyle(Theme.secondary) }
+                        if let action = status.action {
+                            Button(action) {
+                                if action == "Retry", let recovery { send(retry: recovery) }
+                                else {
+                                    Task {
+                                        do { try await store.pauseCloudTask(key, action: "cancel") }
+                                        catch { AccessibilityNotification.Announcement(error.localizedDescription).post() }
+                                    }
+                                }
+                            }
+                            .frame(minHeight: 44)
+                            .disabled(action == "Retry" && sendingReply)
+                            .accessibilityLabel(action == "Retry" ? "Retry sending message" : action)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 11).padding(.horizontal, 13)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .onChange(of: cloudStatus?.title) { _, title in
+            if let title { AccessibilityNotification.Announcement(title).post() }
         }
     }
 
@@ -338,21 +430,55 @@ struct ReplyDock: View {
             : AgentPick(harness: agent, model: Prefs.map("models")[agent] ?? Picks.defaultModel[agent] ?? "")
     }
 
-    private func send() {
-        let words = text
+    private func restoreRecoveryDraft() {
+        if !sendingReply, let recovery, store.drafts[key]?.isEmpty != false { store.drafts[key] = recovery.text }
+    }
+
+    private func send(retry: CloudReply? = nil) {
+        let original = retry.flatMap { entry in
+            savedReplies.first { $0.id == entry.id && $0.phase != .unconfirmed }
+        } ?? (retry == nil ? recovery.flatMap { $0.text == text ? $0 : nil } : nil)
+        if retry != nil, original == nil { return }
+        let keepsComposer = retry != nil && retry?.id != recovery?.id
+        let words = original?.text ?? text
+        // An edited send supersedes the ordinary failure it no longer matches.
+        if retry == nil, original == nil, let recovery {
+            if recovery.attempted != true { store.cloud.resolveFailure(key, id: recovery.id) }
+            else { var replaced = recovery; replaced.detached = true; store.cloud.recordFailure(key, replaced) }
+        }
         // Spoken words still on their way would land after this send, as a reply of their own.
-        guard !words.isEmpty, !sending, dictation == .idle else { return }
+        guard !words.isEmpty, !sendingReply, dictation == .idle else { return }
         sending = true
         failed = nil
+        let reply = original ?? ((cloudMachine != nil || !savedReplies.isEmpty)
+            ? CloudReply(id: UUID().uuidString.lowercased(), text: words, phase: .sending, createdAt: .now, attempted: false) : nil)
+        if var reply {
+            reply.phase = .sending
+            store.cloud.saveReply(key, reply)
+        }
         Haptic.tap()
         // Only what the reader moved; a new model takes an effort it offers.
         let level = model != nil || effort != nil || pick != nil ? current.flatMap { Picks.usableEffort($0, effortNow) } ?? effortNow : nil
         Task {
-            let to = await store.send(key, words, harness: pick?.harness, model: model ?? pick?.model, effort: level, stance: stance,
-                                      fast: moving ? fastNow && Picks.offersFast(harness, current) : fast)
+            let to = await store.send(key, words, attachments: original?.attachments ?? [], harness: pick?.harness, model: model ?? pick?.model,
+                                      effort: level, stance: stance, fast: moving ? fastNow && Picks.offersFast(harness, current) : fast,
+                                      messageId: reply?.id, needsRetryProof: original?.attempted == true)
             if let to {
                 // Only if untouched meanwhile: words added while the send was out were never sent.
-                if store.drafts[key]?.trimmingCharacters(in: .whitespacesAndNewlines) == words { store.drafts[key] = nil }
+                if !keepsComposer, store.drafts[key]?.trimmingCharacters(in: .whitespacesAndNewlines) == words { store.drafts[key] = nil }
+                if let reply {
+                    let held = store.cloud.queuedReplies(key).first { $0.id == reply.id }
+                    if var held, original != nil {
+                        held.detached = true
+                        store.cloud.updateQueuedReply(key, id: held.id, reply: held)
+                    } else if held == nil {
+                        store.cloud.confirmFailure(key, id: reply.id)
+                    }
+                    if var current = store.cloud.replies[key], current.didWake && held == nil {
+                        current.phase = .sent
+                        store.cloud.saveReply(key, current)
+                    } else { store.cloud.saveReply(key, nil) }
+                }
                 model = nil
                 effort = nil
                 stance = nil
@@ -360,12 +486,214 @@ struct ReplyDock: View {
                 // A switch is a new session: the chat follows it.
                 if to != key { openSession?(to) }
             } else {
+                if !keepsComposer, let reply,
+                   store.cloud.recoveryReplies(key).contains(where: { $0.id == reply.id && $0.phase == .unconfirmed }),
+                   store.drafts[key]?.trimmingCharacters(in: .whitespacesAndNewlines) == words {
+                    store.drafts[key] = nil
+                }
                 failed = store.lastError ?? "The server didn't answer."
                 store.lastError = nil
                 Haptic.error()
             }
             sending = false
         }
+    }
+}
+
+private struct CloudSavedReplyCard: View {
+    let replies: [CloudReply]
+    let confirmation: CloudReply?
+    let sending: Bool
+    let sendingId: String?
+    let retry: (CloudReply) -> Void
+    let check: (String) async throws -> CloudRecoveryStatus
+    let focusComposer: () -> Void
+    private enum Control: Hashable { case older, newer, heading, action }
+    @FocusState private var keyboardFocus: Control?
+    @AccessibilityFocusState private var voiceFocus: Control?
+    @State private var selected: String?
+    @State private var checking: String?
+    @State private var feedback: (id: String, message: String)?
+
+    private var ids: [String] { replies.map(\.id) }
+
+    var body: some View {
+        let position = ids.firstIndex(of: selected ?? "") ?? 0
+        Group {
+            if let reply = replies.first(where: { $0.id == selected }) ?? replies.first {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let confirmation {
+                        Label {
+                            Text("\(confirmation.timeLabel) sent.").foregroundStyle(Theme.secondary)
+                        } icon: {
+                            Image(systemName: "checkmark").foregroundStyle(Theme.add).accessibilityHidden(true)
+                        }
+                        .font(Theme.Font.footnote)
+                    }
+                    contents(reply, position)
+                }
+            }
+        }
+        .onChange(of: ids, initial: true) { old, new in
+            if new.isEmpty {
+                if !old.isEmpty, keyboardFocus != nil || voiceFocus != nil { focusComposer() }
+                selected = nil
+                return
+            }
+            guard let selected, !new.contains(selected) else {
+                if selected == nil { selected = new.first }
+                if old.count > 1, new.count == 1 { focusHeading(navigationRemoved: true, selectionRemoved: false) }
+                return
+            }
+            self.selected = new[min(old.firstIndex(of: selected) ?? 0, new.count - 1)]
+            focusHeading(navigationRemoved: old.count > 1 && new.count == 1, selectionRemoved: true)
+        }
+        .onChange(of: confirmation?.id) {
+            guard let confirmation, !replies.isEmpty else { return }
+            AccessibilityNotification.Announcement("\(confirmation.timeLabel) sent.").post()
+        }
+    }
+
+    private func contents(_ reply: CloudReply, _ position: Int) -> some View {
+        let uncertain = reply.phase == .unconfirmed
+        return VStack(alignment: .leading, spacing: 8) {
+            if replies.count > 1 {
+                ViewThatFits(in: .horizontal) {
+                    HStack { count(position); Spacer(minLength: 8); navigation(position) }
+                    VStack(alignment: .leading, spacing: 0) { count(position); navigation(position) }
+                }
+            }
+            Label {
+                Text(title(reply))
+            } icon: {
+                Image(systemName: uncertain ? "clock" : "exclamationmark.circle")
+                    .foregroundStyle(uncertain ? Theme.accent : Theme.destructive).accessibilityHidden(true)
+            }
+            .font(Theme.Font.headline).accessibilityAddTraits(.isHeader)
+            .focusable().focused($keyboardFocus, equals: .heading).accessibilityFocused($voiceFocus, equals: .heading)
+            Text(reply.timeLabel).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+            status(uncertain)
+            ViewThatFits(in: .vertical) {
+                detail(reply).fixedSize(horizontal: false, vertical: true)
+                ScrollView { detail(reply) }.frame(maxHeight: 112)
+            }.frame(maxHeight: 112)
+            action(reply, uncertain)
+            if let feedback, feedback.id == reply.id {
+                Text(feedback.message).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+            }
+        }
+        .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 13))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Theme.border))
+    }
+
+    private func focusHeading(navigationRemoved: Bool, selectionRemoved: Bool) {
+        func needsFocus(_ control: Control?) -> Bool {
+            switch control {
+            case .older, .newer: return navigationRemoved
+            case .action, .heading: return selectionRemoved
+            case nil: return false
+            }
+        }
+        if needsFocus(keyboardFocus) { keyboardFocus = .heading }
+        if needsFocus(voiceFocus) { voiceFocus = .heading }
+    }
+
+    private func title(_ reply: CloudReply) -> String {
+        if reply.phase == .unconfirmed { return "Delivery unconfirmed" }
+        return reply.phase == .wakeFailed ? "Couldn’t wake the Cloud machine" : "Couldn’t send your message"
+    }
+
+    private func count(_ position: Int) -> some View {
+        Text("Saved message \(position + 1) of \(replies.count)").font(Theme.Font.footnote).fontWeight(.semibold)
+    }
+
+    private func navigation(_ position: Int) -> some View {
+        HStack(spacing: 6) {
+            direction("Older", "chevron.left", .older, position - 1)
+            direction("Newer", "chevron.right", .newer, position + 1)
+        }
+    }
+
+    private func direction(_ label: String, _ icon: String, _ control: Control, _ next: Int) -> some View {
+        let available = replies.indices.contains(next)
+        return Button {
+            guard available else { return }
+            selected = replies[next].id
+            let reply = replies[next]
+            AccessibilityNotification.Announcement("Saved message \(next + 1) of \(replies.count). \(title(reply)). \(reply.timeLabel)").post()
+        } label: {
+            controlLabel {
+                HStack(spacing: 5) {
+                    if control == .older { Image(systemName: icon).accessibilityHidden(true) }
+                    Text(label)
+                    if control == .newer { Image(systemName: icon).accessibilityHidden(true) }
+                }
+            }
+        }
+        .buttonStyle(.plain).opacity(available ? 1 : 0.5)
+        .accessibilityLabel("\(label) saved message").accessibilityValue(available ? "" : "Unavailable")
+        .focused($keyboardFocus, equals: control).accessibilityFocused($voiceFocus, equals: control)
+    }
+
+    private func detail(_ reply: CloudReply) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(reply.text).font(Theme.Font.body)
+            ForEach(reply.attachments ?? [], id: \.self) { path in
+                Label(URL(fileURLWithPath: path).lastPathComponent, systemImage: "paperclip").font(Theme.Font.footnote)
+            }
+        }
+        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8).background(Theme.well, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.border))
+    }
+
+    private func status(_ uncertain: Bool) -> some View {
+        Text(uncertain ? "We couldn’t confirm whether this message was sent." : "Your message is saved.")
+            .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+    }
+
+    private func action(_ reply: CloudReply, _ uncertain: Bool) -> some View {
+        let label = uncertain ? (checking == reply.id ? "Checking status…" : "Check status") :
+            (sending && sendingId == reply.id ? "Retrying…" : "Retry")
+        return Button {
+            guard checking == nil, uncertain || !sending else { return }
+            if !uncertain {
+                retry(reply)
+                return
+            }
+            checking = reply.id
+            feedback = nil
+            Task {
+                defer { checking = nil }
+                let line: String
+                do {
+                    let result = try await check(reply.id)
+                    guard result == .unconfirmed || result == .queued else { return }
+                    line = "Delivery still unconfirmed. Your message is saved."
+                } catch {
+                    line = "Couldn’t check delivery. Try again."
+                }
+                feedback = (reply.id, line)
+                if selected == reply.id { AccessibilityNotification.Announcement(line).post() }
+            }
+        } label: {
+            controlLabel {
+                if uncertain { Text(label) }
+                else { Label(label, systemImage: "arrow.clockwise") }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel((uncertain ? "Check delivery status for " : "Retry ") + reply.timeLabel.lowercased())
+        .accessibilityValue(checking == reply.id || (sending && sendingId == reply.id) ? label : "")
+        .focused($keyboardFocus, equals: .action).accessibilityFocused($voiceFocus, equals: .action)
+    }
+
+    private func controlLabel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content().font(Theme.Font.footnote).fontWeight(.semibold).foregroundStyle(Theme.text)
+            .padding(.horizontal, 11).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+            .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).strokeBorder(Theme.border))
     }
 }
 

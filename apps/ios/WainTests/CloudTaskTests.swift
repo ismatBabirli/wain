@@ -5,6 +5,37 @@ import XCTest
 /// pays, sizes, a start's steps and a task's machine line, as the boards draw them.
 @MainActor
 final class CloudTaskTests: XCTestCase {
+    func testQueueAdmissionSurvivesRestartWithoutAStaleRecovery() {
+        let key = SessionKey(server: UUID(), id: UUID().uuidString)
+        let first = CloudReply(id: UUID().uuidString, text: "Already queued", phase: .sendFailed)
+        let later = CloudReply(id: UUID().uuidString, text: "Still needs retry", phase: .sendFailed)
+        let initial = CloudModel()
+        defer {
+            initial.saveReply(key, nil)
+            initial.updateQueuedReply(key, id: first.id)
+            initial.resolveFailure(key, id: first.id)
+            initial.resolveFailure(key, id: later.id)
+        }
+        initial.recordFailure(key, first)
+        initial.recordFailure(key, later)
+        var active = first
+        active.phase = .dispatching
+        initial.saveReply(key, active)
+        initial.updateQueuedReply(key, id: first.id, reply: active)
+
+        let restarted = CloudModel()
+        _ = restarted.restoreReply(key)
+        XCTAssertEqual(restarted.recoveryReplies(key).map(\.id), [later.id])
+        restarted.reconcileQueuedReply(key, active, delivered: true)
+
+        let subsequentLaunch = CloudModel()
+        XCTAssertTrue(subsequentLaunch.queuedReplies(key).isEmpty)
+        _ = subsequentLaunch.restoreReply(key)
+        XCTAssertEqual(subsequentLaunch.recoveryReplies(key).map(\.id), [later.id])
+        subsequentLaunch.resolveFailure(key, id: later.id)
+        XCTAssertNil(subsequentLaunch.restoreReply(key))
+    }
+
     private func state(_ json: String) throws -> CloudState {
         try JSONDecoder().decode(CloudState.self, from: Data(json.utf8))
     }

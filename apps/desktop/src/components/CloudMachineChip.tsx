@@ -1,8 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Clock, Pause, Square } from "lucide-react";
 
 import { ErrorDot, useNow } from "@/components/chat/CloudStart";
 import OrgBadge from "@/components/OrgBadge";
 import Spinner from "@/components/ui/spinner";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { BoatIcon, CloudIcon } from "@/components/WainIcons";
 import {
@@ -16,6 +18,7 @@ import {
   type MachinePhase,
 } from "@/lib/cloud";
 import { SIGN_IN_NAME } from "@/lib/cloudAccounts";
+import { changeCloudPause, type PauseAction, type PausePhase } from "@/lib/cloudPause";
 import { useServers } from "@/lib/servers";
 import { invoke, type ServerId } from "@/lib/transport";
 import { cn } from "@/lib/utils";
@@ -27,17 +30,22 @@ import type { Harness } from "@/types/events";
 /// and how long the machine has been awake. Sign out of Claude shows where
 /// the agent signed in on the machine itself (#257). Draws nothing for a task
 /// off Cloud.
-export default function CloudMachineChip({ sessionId, server, harness }: { sessionId: string; server: ServerId; harness: Harness }) {
+export default function CloudMachineChip({ sessionId, server, harness, busy = false, pause = null, waking = false }: {
+  sessionId: string; server: ServerId; harness: Harness; busy?: boolean; pause?: PausePhase; waking?: boolean;
+}) {
   const start = useCloudStart(sessionId);
   const info = useServers().find((s) => s.id === server && s.cloud) ?? null;
   const machine = info?.cloudMachine ?? null;
   const [open, setOpen] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   const phase: MachinePhase | null = start
     ? start.error
       ? "failed"
       : "starting"
     : machine
-      ? phaseOf(machine, info?.boat?.phase === "resuming")
+      ? phaseOf(machine, waking || info?.boat?.phase === "resuming")
       : null;
   const now = useNow(open && phase === "awake");
   const signedIn = useSignedInHere(open && phase === "awake", server, harness);
@@ -63,11 +71,19 @@ export default function CloudMachineChip({ sessionId, server, harness }: { sessi
     return <div className="flex h-[26px] min-w-0 shrink items-center gap-1.5 px-2 text-ui">{face}</div>;
   }
   const spent = machine ? spentSince(machine, info?.cloudListedAt ?? null, now) : null;
+  const manual = machine?.host === "cloud" && phase === "awake";
+  const act = (action: PauseAction) => {
+    setFailed(false);
+    void changeCloudPause(server, sessionId, action).catch(() => setFailed(true));
+  };
   return (
+    <>
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild>
         <button
           type="button"
+          ref={trigger}
+          aria-label={`Cloud machine, ${PHASE_LABEL[phase]}`}
           className="flex h-[26px] min-w-0 shrink cursor-pointer items-center gap-1.5 rounded-md px-2 text-ui outline-hidden hover:bg-accent/60 data-[state=open]:bg-accent"
         >
           {face}
@@ -85,6 +101,36 @@ export default function CloudMachineChip({ sessionId, server, harness }: { sessi
             </span>
           )}
         </Row>
+        {manual && (
+          <>
+            <DropdownMenuSeparator className="mx-0 my-1" />
+            <div className="space-y-1.5 p-0.5">
+              {pause === "pausing" ? <div className="px-2 py-1.5 text-ui">Pausing…</div>
+                : pause === "scheduled" ? <DropdownMenuItem onSelect={() => act("cancel")}>Cancel scheduled pause</DropdownMenuItem>
+                : (
+                  <>
+                    {(pause === "failed" || failed) && <div className="px-2 text-ui text-destructive" role="alert">Couldn’t pause the Cloud machine.</div>}
+                    <DropdownMenuItem
+                      className="min-h-[33px] gap-2 rounded-[7px] bg-button-primary px-3 py-[7px] font-semibold text-primary-foreground"
+                      onSelect={() => act(pause === "failed" ? "retry" : busy ? "after_reply" : "now")}
+                    >
+                      {busy ? <Clock aria-hidden className="size-[15px]" /> : <Pause aria-hidden className="size-[15px]" />}
+                      {pause === "failed" ? "Retry pause" : busy ? "Pause after this reply" : "Pause now"}
+                    </DropdownMenuItem>
+                    {busy && pause !== "failed" && (
+                      <>
+                        <p className="px-1 text-xs leading-4 text-muted-foreground">Finish this reply, then pause before starting another turn.</p>
+                        <DropdownMenuItem className="min-h-[33px] gap-2 bg-muted px-3 py-[7px] text-destructive" onSelect={() => setConfirm(true)}>
+                          <Square aria-hidden className="size-[15px] fill-current" /> Stop and pause now
+                        </DropdownMenuItem>
+                      </>
+                    )}
+                  </>
+                )}
+              <p className="px-1 text-xs leading-4 text-muted-foreground">Machines are billed only while awake. They pause after 10 idle minutes.</p>
+            </div>
+          </>
+        )}
         <DropdownMenuSeparator className="mx-0 my-1" />
         <Row icon={<span className="flex size-4 shrink-0 items-center justify-center"><PhaseMark phase={phase} /></span>} title={PHASE_LABEL[phase]}>
           {machine?.unreachable
@@ -113,6 +159,19 @@ export default function CloudMachineChip({ sessionId, server, harness }: { sessi
         )}
       </DropdownMenuContent>
     </DropdownMenu>
+    <AlertDialog open={confirm} onOpenChange={setConfirm}>
+      <AlertDialogContent onCloseAutoFocus={(event) => { event.preventDefault(); trigger.current?.focus(); }}>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Stop and pause now?</AlertDialogTitle>
+          <AlertDialogDescription>This interrupts the current reply. Your conversation and files on the machine are kept.</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Keep working</AlertDialogCancel>
+          <AlertDialogAction destructive onClick={() => act("stop")}>Stop and pause now</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+    </>
   );
 }
 

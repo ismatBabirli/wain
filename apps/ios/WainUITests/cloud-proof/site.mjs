@@ -7,12 +7,17 @@ import http from "node:http";
 import fs from "node:fs";
 import { execFile } from "node:child_process";
 
-const PORT = 47310;
+const OFFSET = Number(process.env.WAIN_PROOF_OFFSET ?? 0);
+const PORT = 47310 + OFFSET;
+const SITE = `http://127.0.0.1:${PORT}`;
 const DIR = (process.env.WAIN_PROOF ?? "/tmp/wain-cloud-proof") + "/";
 const noPush = [409, { error: "github", reason: "no_push", message: "The fixture reader can’t push to this repository." }];
 const scenario = () => {
   try { return JSON.parse(fs.readFileSync(DIR + "scenario.json", "utf8")); } catch { return {}; }
 };
+const pauseRun = process.env.PAUSE_PROOF === "1";
+const manual = new Map();
+let wakeFailed = false;
 
 const SIZES = [
   { id: "2cpu-4gb", name: "2 vCPU · 4 GB", vcpu: 2, memoryGb: 4, perHourCents: 10 },
@@ -24,7 +29,7 @@ const SIZES = [
 const ID = { o1: "org_plorigo3", o2: "org_chatale4", o3: "org_side5" };
 const SHORT = Object.fromEntries(Object.entries(ID).map(([k, v]) => [v, k]));
 const TOKENS = { c1: "1256".repeat(16), c2: "2256".repeat(16), c3: "3256".repeat(16), b1: "b156".repeat(16), b3: "b356".repeat(16) };
-const PORTS = { c1: 47303, c2: 47304, c3: 47305, b1: 47306, b3: 47308 };
+const PORTS = { c1: 47303 + OFFSET, c2: 47304 + OFFSET, c3: 47305 + OFFSET, b1: 47306 + OFFSET, b3: 47308 + OFFSET };
 // Bots on Cloud (#258): Plus may run one, Free may not.
 const BOTS = { o1: true, o2: false, o3: false };
 
@@ -85,15 +90,18 @@ function orgBots(s) {
 
 function machine(s, id) {
   const org = { id: ID.o1, name: "Plorigo" };
-  const phase = (s.phases ?? {})[id] ?? "awake";
+  const fixture = pauseRun ? manual.get(id) : null;
+  const phase = fixture?.phase === "paused" ? "paused" : (s.phases ?? {})[id] ?? "awake";
   const m = {
-    c1: { repo: "plorigo/wain", size: "8cpu-16gb", seconds: 7800, cents: 43, perHourCents: 20 },
+    c1: pauseRun ? { repo: "plorigo/wain", size: "4cpu-8gb", seconds: 1080, cents: 3, perHourCents: 20 }
+      : { repo: "plorigo/wain", size: "8cpu-16gb", seconds: 7800, cents: 43, perHourCents: 20 },
     c2: { repo: "plorigo/wain", size: "4cpu-8gb", seconds: 3600, cents: 20, perHourCents: 20 },
     c3: { repo: "plorigo/wain", size: "4cpu-8gb", seconds: 9, cents: 0, perHourCents: 20 },
   }[id];
   const awake = phase === "awake";
   return {
-    id, ...m, org, phase, state: awake ? "running" : "stopped", pausedFor: phase === "paused" ? (s.pausedFor ?? {})[id] ?? "idle" : null,
+    id, ...m, org, host: "cloud", phase, state: awake ? "running" : "stopped",
+    pausedFor: phase === "paused" ? (fixture ? "manual" : (s.pausedFor ?? {})[id] ?? "idle") : null,
     perHourCents: awake ? m.perHourCents : null,
     deletesAt: phase === "saved" ? "2027-01-31T12:00:00.000Z" : null,
     deletedAt: phase === "deleted" ? "2027-01-31T12:00:00.000Z" : null,
@@ -239,8 +247,8 @@ function boat(s) {
     checkedAt: "2026-12-05T09:00:00.000Z", connectedAt: "2026-12-01T09:00:00.000Z",
     sizes: kind === "unreachable" ? null : ["2cpu-4gb", "4cpu-8gb"], tasks: s.boatTasks ?? [],
   };
-  const terms = { version: TERMS, accepted: termsAccepted(s), url: "http://127.0.0.1:47310/docs/reference/cloud-terms",
-    changes: "http://127.0.0.1:47310/docs/reference/cloud-terms#changes" };
+  const terms = { version: TERMS, accepted: termsAccepted(s), url: `${SITE}/docs/reference/cloud-terms`,
+    changes: `${SITE}/docs/reference/cloud-terms#changes` };
   return { signIn: true, available: !s.boatOff, terms, boat: account ?? null };
 }
 
@@ -359,9 +367,18 @@ function answer(req, body) {
   if (path === "/api/push/phone") return [200, { phone: "proof-phone" }];
   if (path === "/api/app/me") return [200, { id: "u1", name: "Ismat", username: "ismat", githubLogin: "ismat", image: null, providers: ["github"] }];
   if (s.closed && path.startsWith("/api/app/cloud")) return [404, {}];
+  if (pauseRun && path === "/api/cloud/pause") {
+    if (auth !== "Bearer pause-proof-machine") return [401, {}];
+    const { sandbox, id, status } = JSON.parse(body || "{}");
+    if (sandbox !== "c1") return [404, {}];
+    const request = manual.get(sandbox);
+    if (status) return [200, { status: request?.id === id ? request.phase : "unknown" }];
+    manual.set(sandbox, { id, phase: "paused" });
+    return [200, { status: "paused" }];
+  }
   // The spare machine's own calls, on its cloud.json secret: the keys it is handed, and a sign-in's count.
   if (path.startsWith("/api/cloud/")) {
-    if (auth !== "Bearer proof-machine-secret") return [401, {}];
+    if (auth !== "Bearer proof-machine-secret" && !(pauseRun && auth === "Bearer pause-proof-machine")) return [401, {}];
     if (path === "/api/cloud/agent-keys") {
       const env = {};
       for (const p of PROVIDERS) { const k = accountKeys(s)[p.provider]; if (k?.way === "key") env[p.env] = k.key; }
@@ -372,7 +389,7 @@ function answer(req, body) {
   }
   if (path === "/api/app/cloud/accounts") return [200, { accounts: PROVIDERS.map((p) => account(p, accountKeys(s)[p.provider])) }];
   if (path === "/api/app/cloud/state") {
-    return [200, { sizes: SIZES, defaultSize: "4cpu-8gb", orgs: orgs(s), repo: repoState(s, url.searchParams.get("repo")), site: "http://127.0.0.1:47310" }];
+    return [200, { sizes: SIZES, defaultSize: "4cpu-8gb", orgs: orgs(s), repo: repoState(s, url.searchParams.get("repo")), site: SITE }];
   }
   if (path === "/api/app/cloud/orgs") return [200, { orgs: orgs(s).map(({ id, name, slug, manage }) => ({ id, name, slug, manage })) }];
   let b = path.match(/^\/api\/app\/cloud\/orgs\/(\w+)\/billing$/);
@@ -419,7 +436,7 @@ function answer(req, body) {
   if (path === "/api/app/cloud/boat" && req.method === "GET") return [200, boat(s)];
   if (path === "/api/app/cloud/boat" && req.method === "PUT") return boatTerms(s, body) ?? [200, boat({ ...s, boat: "connected" })];
   if (path === "/api/app/cloud/boat/test") return [200, boat(s)];
-  if (path === "/api/app/cloud/boat/connect") return boatTerms(s, body) ?? [200, { url: "http://127.0.0.1:47310/boat/authorize?state=proof" }];
+  if (path === "/api/app/cloud/boat/connect") return boatTerms(s, body) ?? [200, { url: `${SITE}/boat/authorize?state=proof` }];
   if (path === "/api/app/cloud/boat/terms") {
     if (JSON.parse(body || "{}").terms !== TERMS) return [400, { error: "terms_not_accepted", message: "The Wain Cloud terms have changed. Read them again.", terms: TERMS }];
     boatTerms(s, body);
@@ -455,7 +472,17 @@ function answer(req, body) {
     return [200, { machine: { id: "c3", state: "starting", url: null } }];
   }
   m = path.match(/^\/api\/app\/cloud\/machines\/(\w+)\/resume$/);
-  if (m) return [200, { machine: { id: m[1], state: "running", url: `ws://127.0.0.1:${PORTS[m[1]]}` } }];
+  if (m) {
+    if (pauseRun && m[1] === "c1") {
+      if (s.failWake && !wakeFailed) {
+        wakeFailed = true;
+        return [503, { message: "Stand-in wake failed" }];
+      }
+      const request = manual.get(m[1]);
+      if (request) request.phase = "resumed";
+    }
+    return [200, { machine: { id: m[1], state: "running", url: `ws://127.0.0.1:${PORTS[m[1]]}` } }];
+  }
   m = path.match(/^\/api\/app\/cloud\/machines\/(\w+)$/);
   if (m && req.method === "DELETE") { if (m[1] === "c3") placed = false; if (m[1] === "b3") botPlaced = false; return [200, {}]; }
   return [404, {}];

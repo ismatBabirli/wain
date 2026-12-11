@@ -1786,10 +1786,39 @@ final class Store {
     /// the server handing the new agent the conversation so far either way.
     @discardableResult
     func send(_ key: SessionKey, _ text: String, attachments: [String] = [], harness: String? = nil,
-              model: String? = nil, effort: String? = nil, stance: String? = nil, fast: Bool? = nil) async -> SessionKey? {
-        guard let c = connections[key.server] else { return nil }
+              model: String? = nil, effort: String? = nil, stance: String? = nil, fast: Bool? = nil,
+              messageId: String? = nil, needsRetryProof: Bool = false) async -> SessionKey? {
         do {
+            if messageId != nil && cloudNeedsWake(key.server) {
+                if var reply = cloud.replies[key] {
+                    reply.phase = .waking
+                    reply.didWake = true
+                    cloud.saveReply(key, reply)
+                }
+            }
             try await wakeIfCloud(key.server)
+            if messageId != nil, var reply = cloud.replies[key] {
+                reply.phase = .sending
+                cloud.saveReply(key, reply)
+            }
+            guard let c = connections[key.server] else { throw WainError("Not connected") }
+            if let messageId {
+                do {
+                    let receipt: CloudMessageStatus? = try await c.call("cloud_task_message_status", [
+                        "sessionId": .string(key.id), "messageId": .string(messageId),
+                    ])
+                    if let receipt {
+                        if receipt.uncertain == true { throw WainError("Couldn’t send your message") }
+                        if receipt.queued != nil, let reply = cloud.replies[key] {
+                            cloud.updateQueuedReply(key, id: messageId, reply: reply)
+                        }
+                        return key
+                    }
+                } catch where error.localizedDescription.contains("unknown command") {}
+                if needsRetryProof, try await cloudRecoveryStatus(key, messageId) != .retryable {
+                    throw WainError("Delivery unconfirmed")
+                }
+            }
             let fresh: SessionItem? = try await c.call("get_session_by_id", ["sessionId": .string(key.id), "turns": 0])
             guard let item = fresh else { throw WainError("Session not found") }
             store(key, item)
@@ -1843,6 +1872,11 @@ final class Store {
                     throw WainError("Update this server to switch a task to \(label).")
                 }
             }
+            if messageId != nil, var reply = cloud.replies[key] {
+                if agent == "opencode" { reply.phase = .dispatching }
+                reply.attempted = true
+                cloud.saveReply(key, reply)
+            }
             let outcome: SendOutcome = try await c.call("send_msg", picks.merging([
                 "sessionId": .string(to.id),
                 "prompt": .string(text),
@@ -1855,6 +1889,7 @@ final class Store {
                 "isNewSession": .bool(isNew),
                 "device": .string(sendingDevice),
                 "sentAt": sentAt(),
+                "messageId": JSON(messageId),
             ]) { $1 })
             if let snapshot = outcome.snapshot { created(key.server, snapshot) }
             // The send wrote its picks to the index and announced nothing, and the dock falls back to
@@ -1865,12 +1900,71 @@ final class Store {
             unsent[key] = nil
             switches[key] = nil
             // By id: the server's `queue_changed` usually lands before this reply.
-            if let q = outcome.queued, !(queued[to]?.contains(q) ?? false) { queued[to, default: []].append(q) }
+            if messageId == nil, let q = outcome.queued, !(queued[to]?.contains(q) ?? false) { queued[to, default: []].append(q) }
+            if outcome.queued != nil, let messageId, let reply = cloud.replies[key] {
+                cloud.updateQueuedReply(key, id: messageId, reply: reply)
+            }
             sends[to, default: 0] += 1
             return to
         } catch {
+            if let messageId, var reply = cloud.replies[key], reply.id == messageId {
+                if reply.attempted == true {
+                    let proof = try? await cloudRecoveryStatus(key, messageId)
+                    if proof == .sent || proof == .queued {
+                        if proof == .queued { cloud.updateQueuedReply(key, id: messageId, reply: reply) }
+                        return key
+                    }
+                    reply.phase = proof == .retryable ? .sendFailed : .unconfirmed
+                } else {
+                    reply.phase = reply.phase == .waking ? .wakeFailed : .sendFailed
+                }
+                cloud.recordFailure(key, reply)
+                cloud.saveReply(key, nil)
+            }
             lastError = error.localizedDescription
             return nil
+        }
+    }
+
+    private func cloudRecoveryStatus(_ key: SessionKey, _ id: String) async throws -> CloudRecoveryStatus {
+        try await call(key.server, "cloud_task_recovery_status", [
+            "sessionId": .string(key.id), "messageId": .string(id),
+        ], timeout: .seconds(8))
+    }
+
+    /// Status checks only read evidence for the selected original message.
+    func checkCloudReply(_ key: SessionKey, _ id: String) async throws -> CloudRecoveryStatus {
+        let status = try await cloudRecoveryStatus(key, id)
+        guard var reply = cloud.recoveryReplies(key).first(where: { $0.id == id }) else { return status }
+        if status == .sent {
+            if let held = cloud.queuedReplies(key).first(where: { $0.id == id }) {
+                cloud.reconcileQueuedReply(key, held, delivered: true)
+            } else {
+                cloud.confirmFailure(key, id: id)
+            }
+        } else if status == .retryable, reply.phase == .unconfirmed {
+            reply.phase = .sendFailed
+            reply.attempted = true
+            cloud.recordFailure(key, reply)
+        }
+        return status
+    }
+
+    /// A queue entry can go away after failure, so check its matching receipt before retiring the draft.
+    func reconcileCloudReplies(_ key: SessionKey) async {
+        for reply in cloud.queuedReplies(key) {
+            do {
+                let outcome: CloudMessageStatus? = try await call(key.server, "cloud_task_message_status", [
+                    "sessionId": .string(key.id), "messageId": .string(reply.id),
+                ])
+                guard !Task.isCancelled, outcome?.queued == nil,
+                      cloud.queuedReplies(key).contains(where: { $0.id == reply.id }) else { continue }
+                let delivered = outcome != nil && outcome?.uncertain != true
+                let proof = delivered ? nil : try? await cloudRecoveryStatus(key, reply.id)
+                guard !Task.isCancelled, proof != .queued,
+                      cloud.queuedReplies(key).contains(where: { $0.id == reply.id }) else { continue }
+                cloud.reconcileQueuedReply(key, reply, delivered: delivered || proof == .sent, retryable: proof == .retryable)
+            } catch { continue }
         }
     }
 
@@ -1902,6 +1996,8 @@ final class Store {
             // Nothing to take back: the flush won, or the queue died with its child. The bubble is drawn for nothing.
             guard let cancelled else { queued[key] = nil; return }
             queued[key]?.removeAll { $0.id == cancelled.id }
+            cloud.updateQueuedReply(key, id: cancelled.id)
+            cloud.resolveFailure(key, id: cancelled.id)
             let before = drafts[key] ?? ""
             drafts[key] = before.isEmpty ? cancelled.text : before + "\n" + cancelled.text
         } catch {
@@ -2261,11 +2357,38 @@ extension Store {
 
     /// A send to a paused or saved Cloud task wakes its machine first, then waits for the relay.
     func wakeIfCloud(_ server: UUID) async throws {
-        guard let machine = cloudMachine(of: server), serverState[server] != .connected,
+        guard let machine = cloudMachine(of: server), cloudNeedsWake(server),
               let parent = servers.first(where: { $0.id == server })?.via?.parent else { return }
         try await cloud.wake(self, machine, via: parent)
         connections[server]?.retryNow()
         try await waitConnected(server)
+    }
+
+    /// Uses the control-plane phase even while a stale relay still looks connected.
+    func cloudNeedsWake(_ server: UUID) -> Bool {
+        let phase = cloudMachine(of: server).flatMap { cloud.machines[$0]?.phase }
+        return serverState[server] != .connected || phase == "paused" || phase == "saved"
+    }
+
+    /// Changes the task server's shared pause fence.
+    func pauseCloudTask(_ key: SessionKey, action: String) async throws {
+        let answer: JSON = try await call(key.server, "cloud_task_pause", ["sessionId": .string(key.id), "action": .string(action)])
+        cloud.pauses[key.server] = answer["phase"]?.string
+    }
+
+    /// Refreshes the meter from Cloud while suspension is being confirmed.
+    func watchCloudPause(_ key: SessionKey, machine: String, parent: UUID?) async {
+        while !Task.isCancelled {
+            if cloud.pauses[key.server] == "pausing" {
+                await cloud.loadMachines(self, from: parent)
+            }
+            if cloud.machines[machine]?.phase == "awake", serverState[key.server] == .connected,
+               let answer: JSON = try? await call(key.server, "cloud_task_pause_status", timeout: .seconds(3)) {
+                cloud.pauses[key.server] = answer["phase"]?.string
+            }
+            if cloud.machines[machine]?.phase != "awake" { cloud.pauses[key.server] = nil }
+            try? await Task.sleep(for: .seconds(2))
+        }
     }
 
     private func waitConnected(_ server: UUID, for limit: Duration = .seconds(90)) async throws {

@@ -1,4 +1,4 @@
-import { ArrowUp, Square } from "lucide-react";
+import { ArrowUp, LoaderCircle, Square } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -9,12 +9,14 @@ import { cn } from "@/lib/utils";
 /// start box, so the two never drift apart.
 export default function SendButton({
   stopping = false,
+  loading = false,
   disabled,
   onClick,
   title,
 }: {
   /// Draw Stop, and act as a plain button rather than the form's submitter.
   stopping?: boolean;
+  loading?: boolean;
   disabled: boolean;
   onClick?: () => void;
   title: string;
@@ -47,6 +49,7 @@ export default function SendButton({
                 Send was tried and read as a flinch — the two icons are one
                 control changing its mind, and a swap that goes out slower
                 than it comes back stops looking like one movement. */}
+            {loading ? <LoaderCircle aria-hidden className="size-4 animate-spin motion-reduce:animate-none" /> : (
             <span className="grid size-4 place-items-center">
               <ArrowUp
                 strokeWidth={2}
@@ -62,6 +65,7 @@ export default function SendButton({
                 )}
               />
             </span>
+            )}
           </Button>
         </span>
       </TooltipTrigger>

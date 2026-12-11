@@ -128,6 +128,7 @@ fun Composer(
     modifier: Modifier = Modifier,
     /** Where the `/` and `@` pickers over the field read from; none where there is no folder. */
     assist: AssistSource? = null,
+    wakeOnSend: Boolean = false,
     chips: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val store = LocalStore.current
@@ -148,7 +149,8 @@ fun Composer(
         if (dictating) DictationStrip(draft, text)
         else Box(Modifier.onGloballyPositioned { rowWidth = it.size.width; rowTop = it.positionInWindow().y }) {
             Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Field(draft, value, edit, if (busy) "Queue a message" else placeholder, sending, canSend && text.isNotBlank(), send, focus, Modifier.weight(1f))
+                Field(draft, value, edit, if (busy) "Queue a message" else placeholder, sending, canSend && text.isNotBlank(),
+                    send, focus, Modifier.weight(1f), if (wakeOnSend) "Send message and wake Cloud machine" else "Send")
                 if (busy && stop != null) StopButton(stop)
             }
             // Floats over the chat rather than pushing it up, as wide as the field and Stop.
@@ -162,7 +164,7 @@ fun Composer(
 @Composable
 private fun Field(
     draft: SessionKey, value: TextFieldValue, change: (TextFieldValue) -> Unit, placeholder: String, sending: Boolean, sendable: Boolean,
-    send: () -> Unit, focus: Boolean, modifier: Modifier,
+    send: () -> Unit, focus: Boolean, modifier: Modifier, sendLabel: String,
 ) {
     val text = value.text
     val store = LocalStore.current
@@ -183,7 +185,7 @@ private fun Field(
         Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
             when {
                 sending -> CircularProgressIndicator(Modifier.size(18.dp), color = Wain.secondary, strokeWidth = 2.dp)
-                text.isNotBlank() -> SendButton(sendable, send)
+                text.isNotBlank() -> SendButton(sendable, sendLabel, send)
                 !store.typesOnly -> MicButton(draft)
             }
         }
@@ -191,12 +193,12 @@ private fun Field(
 }
 
 @Composable
-private fun SendButton(enabled: Boolean, send: () -> Unit) {
+private fun SendButton(enabled: Boolean, label: String, send: () -> Unit) {
     Box(
         Modifier.size(34.dp).clip(CircleShape).background(Wain.primary).alpha(if (enabled) 1f else 0.35f)
-            .clickable(enabled = enabled, onClickLabel = "Send", onClick = send),
+            .clickable(enabled = enabled, onClickLabel = label, onClick = send),
         contentAlignment = Alignment.Center,
-    ) { Icon(Icons.Filled.ArrowUpward, "Send", Modifier.size(18.dp), tint = Wain.onPrimary) }
+    ) { Icon(Icons.Filled.ArrowUpward, label, Modifier.size(18.dp), tint = Wain.onPrimary) }
 }
 
 @Composable

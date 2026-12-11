@@ -110,6 +110,30 @@ async fn read_cloud_file(home: &Path) -> Option<CloudFile> {
     serde_json::from_str(&tokio::fs::read_to_string(home.join(CLOUD_FILE)).await.ok()?).ok()
 }
 
+/// The manual controls are available on machines provisioned for Cloud tasks.
+pub(crate) async fn can_pause_task() -> bool {
+    let Ok(home) = crate::store::get_home_app_dir().await else { return false };
+    read_cloud_file(&home).await.is_some_and(|file| !file.bot())
+}
+
+/// Talks to the control plane as this task's machine.
+pub(crate) async fn manual_pause(id: uuid::Uuid, status: bool) -> Result<String> {
+    let home = crate::store::get_home_app_dir().await?;
+    let cloud = read_cloud_file(&home).await.filter(|file| !file.bot()).context("Not a Cloud task machine")?;
+    let sandbox = sandbox().await.context("No Cloud machine identity")?;
+    let answer = crate::http()
+        .post(format!("{}/pause", cloud.url.trim_end_matches('/')))
+        .bearer_auth(cloud.secret.trim())
+        .json(&serde_json::json!({ "sandbox": sandbox, "id": id, "status": status }))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    Ok(answer["status"].as_str().context("No pause status from Cloud")?.to_owned())
+}
+
 /// This server's control plane, where it runs on a bot's own Cloud machine.
 pub async fn bot_file() -> Option<BotFile> {
     let home = crate::store::get_home_app_dir().await.ok()?;

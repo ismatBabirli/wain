@@ -133,6 +133,8 @@ class CloudModel {
         private set
     /** "Waking" or "Restoring" while a wake is out, by machine id. */
     val waking = mutableStateMapOf<String, String>()
+    val pauses = mutableStateMapOf<String, String>()
+    val replies = mutableStateMapOf<SessionKey, CloudReply>()
     val starts = mutableStateMapOf<String, CloudStart>()
     /** Your accounts (#257), the reader's own, read through the account's server. */
     var accounts by mutableStateOf<List<CloudAccount>?>(null)
@@ -178,6 +180,22 @@ class CloudModel {
 
     fun heard(e: CloudStepEvent) { e.sessionId?.let { starts[it]?.heard(e) } }
 }
+
+@Serializable
+enum class CloudReplyPhase { Sending, Waking, Dispatching, WakeFailed, SendFailed, Unconfirmed, Sent }
+@Serializable
+data class CloudReply(
+    val id: String,
+    val text: String,
+    val phase: CloudReplyPhase,
+    val didWake: Boolean = false,
+    val createdAt: Long? = null,
+    val attempted: Boolean? = null,
+    val detached: Boolean = false,
+    val attachments: List<String> = emptyList(),
+)
+
+enum class CloudRecoveryStatus { Queued, Sent, Retryable, Unconfirmed }
 
 /** Paired servers up now: one of them holds the Wain sign-in Cloud runs on. */
 val Store.direct: List<Server> get() = live.filter { it.via == null && serverState[it.id] == ConnState.Connected }
@@ -258,7 +276,7 @@ suspend fun Store.connectGithubUrl(org: String): String? {
 /** A send to a paused or saved Cloud task wakes its machine first, then waits for the relay. */
 suspend fun Store.wakeIfCloud(server: String) {
     val machine = cloudMachine(server) ?: return
-    if (serverState[server] == ConnState.Connected) return
+    if (!cloudNeedsWake(server)) return
     val parent = servers.firstOrNull { it.id == server }?.via?.parent ?: return
     cloud.waking[machine] = if (cloud.machines[machine]?.phase == "saved") "Restoring" else "Waking"
     try {
@@ -269,6 +287,36 @@ suspend fun Store.wakeIfCloud(server: String) {
     }
     connections[server]?.retryNow()
     waitConnected(server)
+}
+
+/** Uses the control plane's phase even when a stale relay still looks connected. */
+fun Store.cloudNeedsWake(server: String): Boolean {
+    val phase = cloudMachine(server)?.let { cloud.machines[it]?.phase }
+    return serverState[server] != ConnState.Connected || phase == "paused" || phase == "saved"
+}
+
+/** Changes the shared pause fence on the task server. */
+suspend fun Store.pauseCloudTask(key: SessionKey, action: String) {
+    val phase = call(key.server, "cloud_task_pause", jsonOf("sessionId" to key.id, "action" to action))["phase"].str
+    if (phase == null) cloud.pauses.remove(key.server) else cloud.pauses[key.server] = phase
+}
+
+/** Refreshes the meter from Cloud while suspension is being confirmed. */
+suspend fun Store.watchCloudPause(key: SessionKey, machine: String, parent: String?) {
+    while (true) {
+        val connected = serverState[key.server] == ConnState.Connected
+        if (cloud.pauses[key.server] == "pausing") loadCloudMachines(parent)
+        if (cloud.machines[machine]?.phase == "awake" && connected) {
+            try {
+                val phase = call(key.server, "cloud_task_pause_status", timeoutMs = 3000)["phase"].str
+                if (phase == null) cloud.pauses.remove(key.server) else cloud.pauses[key.server] = phase
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {}
+        }
+        if (cloud.machines[machine]?.phase != "awake") cloud.pauses.remove(key.server)
+        delay(2000)
+    }
 }
 
 /** The step a bot on Cloud's start is on, as New bot's one line names it. */

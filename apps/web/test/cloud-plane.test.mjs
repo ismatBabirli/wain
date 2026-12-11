@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { registerHooks } from "node:module";
 import { after, before, beforeEach, describe, test } from "node:test";
 import pg from "pg";
@@ -364,6 +364,492 @@ describe("cloud plane", { skip }, () => {
     assert.notEqual((await runs(id))[0].endedAt, null);
     const [listed] = (await plane.listMachines(cloud, USER)).machines;
     assert.deepEqual([listed.state, listed.phase, listed.pausedFor], ["stopped", "paused", "idle"]);
+  });
+
+  test("manual pause bills through confirmation and wakes the same provider machine", async () => {
+    const { id, p } = await running();
+    const requestId = randomUUID();
+    const pause = (status = false) => cloudMod.machineRoute(() => cloud, cloudMod.manualPause)(
+      new Request("http://x/api/cloud/pause", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${hmac(`machine:${id}`)}` },
+        body: JSON.stringify({ sandbox: p, id: requestId, status }),
+      }),
+    );
+    await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes' where "machineId" = $1`, [id]);
+    assert.deepEqual(await (await pause()).json(), { status: "pausing" });
+    assert.equal((await runs(id))[0].endedAt, null);
+    assert.equal((await row(id)).state, "awake");
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "pause_pending" });
+    await beat(p, id, idleFor(900));
+    assert.equal((await row(id)).pausedFor, "manual_pending");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "stopped");
+    const [listed] = (await plane.listMachines(cloud, USER)).machines;
+    assert.equal(listed.phase, "paused");
+    assert.equal(listed.pausedFor, "manual");
+    assert.equal((await row(id)).providerId, p);
+    assert.deepEqual(await (await pause(true)).json(), { status: "paused" });
+    const [closed] = await runs(id);
+    assert.ok(closed.endedAt);
+    const fixed = meter.spent([closed], 0, Date.now());
+    assert.deepEqual(meter.spent([closed], 0, Date.now() + 3600_000), fixed);
+    const { machine } = await plane.resumeMachine(cloud, USER, id, SITE);
+    assert.equal(machine.id, id);
+    assert.equal((await row(id)).providerId, p);
+    assert.equal((await runs(id)).length, 2);
+    assert.deepEqual(await (await pause()).json(), { status: "resumed" });
+    assert.equal((await runs(id))[1].endedAt, null);
+  });
+
+  test("an unconfirmed manual pause keeps the run open and can be retried", async () => {
+    const { id, p } = await running();
+    const request = { id: randomUUID() };
+    const pause = async (body = request) => cloudMod.manualPause(cloud, await row(id), body);
+    await pause();
+    fake.set(p, "running");
+    await db.query(`update cloud_machine set "updatedAt" = now() - interval '2 minutes' where id = $1`, [id]);
+    assert.deepEqual(await (await pause({ ...request, status: true })).json(), { status: "failed" });
+    assert.equal((await runs(id))[0].endedAt, null);
+    assert.deepEqual(await (await pause()).json(), { status: "pausing" });
+    assert.equal(fake.held(p).state, "stopping");
+  });
+
+  test("a sweep with an old awake row leaves a manual stop and its live bill to confirmation", async () => {
+    const { id, p } = await running();
+    await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes' where "machineId" = $1`, [id]);
+    const list = fake.provider.list;
+    fake.provider.list = async () => {
+      const response = await cloudMod.manualPause(cloud, await row(id), { id: randomUUID() });
+      assert.deepEqual(await response.json(), { status: "pausing" });
+      return list();
+    };
+    try {
+      await cloudMod.sweep(cloud, USER);
+    } finally {
+      fake.provider.list = list;
+    }
+    assert.equal(fake.held(p).state, "stopping");
+    assert.equal((await row(id)).pausedFor, "manual_pending");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "stopped");
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await row(id)).pausedFor, "manual");
+    assert.ok((await runs(id))[0].endedAt);
+  });
+
+  test("retirement keeps its captured run when a stale pause observes the provider stop", async () => {
+    const { claimRetirement } = await import("../src/lib/cloud/retirement.ts");
+    const { id, p } = await running();
+    await cloudMod.manualPause(cloud, await row(id), { id: randomUUID() });
+    const { rows: [pending] } = await db.query(`select ${cloudMod.ROW_C} from cloud_machine c where c.id = $1`, [id]);
+    const claimed = await claimRetirement(fake.provider, pending, null);
+    fake.set(p, "stopped");
+
+    assert.equal(await cloudMod.reconcileManualPause(cloud, pending, await fake.provider.get(p)), false);
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "retirement_pending" });
+    const current = await row(id);
+    const [run] = await runs(id);
+    assert.equal(current.retirement.ticket, claimed.retirement.ticket);
+    assert.equal(current.retirement.runId, run.id);
+    assert.equal(current.pausedFor, "manual_pending");
+    assert.equal(run.endedAt, null);
+  });
+
+  test("a wake that read an older awake row cannot resume a provider-confirmed manual stop", async () => {
+    const { id, p } = await running();
+    const request = { id: randomUUID() };
+    const lookup = fake.provider.lookup;
+    fake.provider.lookup = async (providerId) => {
+      fake.provider.lookup = lookup;
+      await cloudMod.manualPause(cloud, await row(id), request);
+      fake.set(p, "stopped");
+      return lookup(providerId);
+    };
+
+    await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "pause_pending" });
+    assert.equal(fake.held(p).state, "stopped");
+    assert.equal((await row(id)).pausedFor, "manual_pending");
+    assert.equal((await runs(id))[0].endedAt, null);
+    const status = await cloudMod.manualPause(cloud, await row(id), { ...request, status: true });
+    assert.deepEqual(await status.json(), { status: "paused" });
+    assert.ok((await runs(id))[0].endedAt);
+    await plane.resumeMachine(cloud, USER, id, SITE);
+    assert.equal((await runs(id)).length, 2);
+  });
+
+  test("manual pause waits for the provider wake before it can confirm suspension", async () => {
+    const { id, p } = await running();
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    fake.provider.resume = async (machine) => {
+      entered.resolve();
+      await release.promise;
+      return resume(machine);
+    };
+    const wake = plane.resumeMachine(cloud, USER, id, SITE);
+    const request = { id: randomUUID() };
+    let pause;
+    try {
+      await entered.promise;
+      pause = cloudMod.manualPause(cloud, await row(id), request);
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const { rows: [{ waiting }] } = await db.query(`select exists(select 1 from pg_locks
+          where locktype = 'advisory' and not granted) as waiting`);
+        if (waiting) break;
+        if (attempt === 49) assert.fail("manual pause did not wait for the provider transition");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(fake.held(p).state, "stopped");
+      assert.equal((await runs(id))[0].endedAt, null);
+    } finally {
+      fake.provider.resume = resume;
+      release.resolve();
+      await wake;
+    }
+    assert.deepEqual(await (await pause).json(), { status: "pausing" });
+    assert.equal(fake.held(p).state, "starting");
+    assert.equal((await row(id)).pausedFor, "manual_pending");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "running");
+    await cloudMod.sweep(cloud, USER);
+    assert.equal(fake.held(p).state, "stopping");
+    fake.set(p, "stopped");
+    assert.deepEqual(await (await cloudMod.manualPause(cloud, await row(id), { ...request, status: true })).json(), { status: "paused" });
+    assert.ok((await runs(id))[0].endedAt);
+  });
+
+  test("the ordinary sweep cannot close the run while the provider wake is in flight", async () => {
+    const { id, p } = await running();
+    await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes',
+      "lastSeenAt" = now() - interval '18 minutes' where "machineId" = $1`, [id]);
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    fake.provider.resume = async (machine) => {
+      entered.resolve();
+      await release.promise;
+      return resume(machine);
+    };
+    const wake = plane.resumeMachine(cloud, USER, id, SITE);
+    try {
+      await entered.promise;
+      await cloudMod.sweep(cloud, USER);
+      assert.equal((await row(id)).state, "awake");
+      assert.equal((await runs(id))[0].endedAt, null);
+    } finally {
+      fake.provider.resume = resume;
+      release.resolve();
+      await wake;
+    }
+    await cloudMod.sweep(cloud, USER);
+    assert.equal(fake.held(p).state, "starting");
+    assert.equal((await row(id)).state, "awake");
+    assert.equal((await runs(id))[0].endedAt, null);
+  });
+
+  test("a stopped read predating an accepted start cannot confirm a manual pause", async () => {
+    const { id, p } = await running();
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    fake.provider.resume = async (m) => ({ ...m, state: "starting" });
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+    } finally {
+      fake.provider.resume = resume;
+    }
+    assert.ok((await row(id)).providerStart?.key);
+    const request = { id: randomUUID() };
+    const pause = async (body = request) => cloudMod.manualPause(cloud, await row(id), body);
+    assert.deepEqual(await (await pause()).json(), { status: "pausing" });
+    assert.deepEqual(await (await pause({ ...request, status: true })).json(), { status: "pausing" });
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await runs(id))[0].endedAt, null);
+
+    fake.set(p, "starting");
+    await cloudMod.sweep(cloud, USER);
+    assert.equal(fake.held(p).state, "starting");
+    fake.set(p, "running");
+    await cloudMod.sweep(cloud, USER);
+    assert.equal(fake.held(p).state, "stopping");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "stopped");
+    assert.deepEqual(await (await pause({ ...request, status: true })).json(), { status: "paused" });
+    assert.ok((await runs(id))[0].endedAt);
+  });
+
+  test("a lost start acknowledgement leaves the provider's successful wake billed", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    let key;
+    fake.provider.resume = async (machine, request) => {
+      key = request;
+      await resume(machine);
+      throw new ProviderError(502, "instabox_unreachable", "The start response was lost");
+    };
+    try {
+      await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "instabox_unreachable" });
+    } finally {
+      fake.provider.resume = resume;
+    }
+    assert.ok(key);
+    assert.equal(fake.held(p).state, "starting");
+    assert.equal((await row(id)).state, "awake");
+    assert.equal((await row(id)).providerStart.key, key);
+    assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 1);
+  });
+
+  test("a wake whose request was abandoned before transport replays its persisted provider key", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const key = randomUUID();
+    const admitted = await meter.admit(cloud.billing, ORG, { machineId: id, userId: USER, size: "4cpu-8gb", from: "paused" });
+    await db.query(`update cloud_machine set "providerStart" = $2 where id = $1`, [id, { key }]);
+    const resume = fake.provider.resume;
+    fake.provider.resume = async (machine, request) => {
+      assert.equal(request, key);
+      return resume(machine);
+    };
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+    } finally {
+      fake.provider.resume = resume;
+    }
+    assert.equal(fake.held(p).state, "starting");
+    assert.equal((await runs(id)).find((run) => !run.endedAt)?.id, admitted.id);
+  });
+
+  test("a terminal provider machine or operation releases the wake fence and opens a new run on retry", async () => {
+    for (const state of ["error", "stopped"]) {
+      const { id, p } = await running();
+      await fake.provider.pause(await fake.provider.get(p));
+      fake.set(p, "stopped");
+      const resume = fake.provider.resume;
+      const startStatus = fake.provider.startStatus;
+      const requests = [];
+      fake.provider.resume = async (m, key) => {
+        requests.push(key);
+        if (requests.length === 1) return { ...m, state: "starting", startOperation: "start-fixture" };
+        return resume(m);
+      };
+      try {
+        await plane.resumeMachine(cloud, USER, id, SITE);
+        assert.equal((await row(id)).providerStart.operation, "start-fixture");
+        fake.set(p, state);
+        fake.provider.startStatus = async (machine, operation) =>
+          machine.id === p && operation === "start-fixture" ? "failed" : "pending";
+        await cloudMod.sweep(cloud, USER);
+        assert.equal((await row(id)).state, "paused");
+        assert.equal((await row(id)).providerStart, null);
+        assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 0);
+        fake.set(p, "stopped");
+        await plane.resumeMachine(cloud, USER, id, SITE);
+        assert.equal(requests.length, 2);
+        assert.notEqual(requests[0], requests[1]);
+        assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 1);
+      } finally {
+        fake.provider.resume = resume;
+        fake.provider.startStatus = startStatus;
+      }
+    }
+  });
+
+  test("retry settles the terminal start before billing a fresh provider wake", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const startStatus = fake.provider.startStatus;
+    const keys = [];
+    fake.provider.resume = async (machine, key) => {
+      keys.push(key);
+      if (keys.length === 1) return { ...machine, state: "starting", startOperation: "failed-start" };
+      return resume(machine);
+    };
+    fake.provider.startStatus = async (_machine, operation) => operation === "failed-start" ? "failed" : "pending";
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      const previous = (await runs(id)).find((run) => !run.endedAt);
+      await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes',
+        "lastSeenAt" = now() - interval '18 minutes' where id = $1`, [previous.id]);
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      fake.set(p, "running");
+      await beat(p, id, { busy: true });
+      const all = await runs(id);
+      const active = all.find((run) => !run.endedAt);
+      const ended = all.find((run) => run.id === previous.id);
+      assert.notEqual(active.id, previous.id);
+      assert.deepEqual(ended.endedAt, ended.lastSeenAt);
+      assert.ok(meter.spent([active], 0, Date.now()).seconds < 60);
+      assert.equal(keys.length, 2);
+      assert.notEqual(keys[0], keys[1]);
+    } finally {
+      fake.provider.resume = resume;
+      fake.provider.startStatus = startStatus;
+    }
+  });
+
+  test("an older stopped read keeps the original key and a newer suspension allows a fresh wake", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const startStatus = fake.provider.startStatus;
+    const keys = [];
+    fake.provider.resume = async (machine, key) => {
+      keys.push(key);
+      if (key === keys[0]) return { ...machine, state: "starting", startOperation: "completed-start" };
+      return resume(machine);
+    };
+    fake.provider.startStatus = async () => "succeeded";
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      await cloudMod.sweep(cloud, USER);
+      assert.equal((await row(id)).providerStart.key, keys[0]);
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      assert.equal(keys[0], keys[1]);
+      fake.provider.startStatus = async () => "inactive_after_start";
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      assert.equal(fake.held(p).state, "starting");
+      assert.equal(keys.length, 3);
+      assert.notEqual(keys[0], keys[2]);
+      assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 1);
+    } finally {
+      fake.provider.resume = resume;
+      fake.provider.startStatus = startStatus;
+    }
+  });
+
+  test("terminal evidence from replay closes the run reserved before the acknowledgement was lost", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const keys = [];
+    fake.provider.resume = async (machine, key) => {
+      keys.push(key);
+      if (keys.length === 1) throw new ProviderError(502, "instabox_unreachable", "The response was lost");
+      if (keys.length === 2) throw new ProviderError(502, "start_failed", "The original operation failed");
+      return resume(machine);
+    };
+    try {
+      await assert.rejects(plane.resumeMachine(cloud, USER, id, SITE), { code: "instabox_unreachable" });
+      const failed = (await runs(id)).find((run) => !run.endedAt);
+      await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes',
+        "lastSeenAt" = now() - interval '18 minutes' where id = $1`, [failed.id]);
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      assert.equal(keys.length, 3);
+      assert.equal(keys[0], keys[1]);
+      assert.notEqual(keys[0], keys[2]);
+      fake.set(p, "running");
+      await beat(p, id, { busy: true });
+      const active = (await runs(id)).find((run) => !run.endedAt);
+      assert.notEqual(failed.id, active.id);
+      assert.ok(meter.spent([active], 0, Date.now()).seconds < 60);
+    } finally {
+      fake.provider.resume = resume;
+    }
+  });
+
+  test("a concurrent wake rechecks the task when the prior start's run closes", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    fake.set(p, "stopped");
+    const resume = fake.provider.resume;
+    const startStatus = fake.provider.startStatus;
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let starts = 0;
+    fake.provider.resume = async (machine) => {
+      starts++;
+      if (starts === 1) return { ...machine, state: "starting", startOperation: "failed-start" };
+      return resume(machine);
+    };
+    fake.provider.startStatus = async () => {
+      entered.resolve();
+      await release.promise;
+      return "failed";
+    };
+    let first, second;
+    try {
+      await plane.resumeMachine(cloud, USER, id, SITE);
+      const wake = () => plane.resumeMachine(cloud, USER, id, SITE).then((value) => value.machine.state, (error) => error.code);
+      first = wake();
+      await Promise.race([entered.promise, first.then((value) => assert.fail(`unexpected wake result ${value}`))]);
+      second = wake();
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const { rows: [{ waiting }] } = await db.query(`select exists(select 1 from pg_locks
+          where locktype = 'advisory' and not granted) as waiting`);
+        if (waiting) break;
+        if (attempt === 49) assert.fail("second wake did not wait behind the provider transition");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      release.resolve();
+      assert.deepEqual(await Promise.all([first, second]), ["starting", "starting"]);
+      assert.equal(starts, 2);
+      assert.equal((await runs(id)).filter((run) => !run.endedAt).length, 1);
+    } finally {
+      release.resolve();
+      await Promise.all([first, second]);
+      fake.provider.resume = resume;
+      fake.provider.startStatus = startStatus;
+    }
+  });
+
+  test("a timed-out manual pause closes at the last beat only after the provider confirms disappearance", async () => {
+    const { id, p } = await running();
+    const request = { id: randomUUID() };
+    await cloudMod.manualPause(cloud, await row(id), request);
+    await db.query(`update cloud_machine set "updatedAt" = now() - interval '2 minutes' where id = $1`, [id]);
+    const { lastSeenAt } = (await runs(id))[0];
+    const list = fake.provider.list;
+    fake.provider.list = async () => [];
+    try {
+      await cloudMod.sweep(cloud, USER);
+      assert.equal((await row(id)).pausedFor, "manual_failed");
+      assert.equal((await runs(id))[0].endedAt, null);
+      await fake.provider.delete({ id: p });
+      await cloudMod.sweep(cloud, USER);
+      assert.equal((await row(id)).state, "deleted");
+      assert.equal((await row(id)).providerId, null);
+      assert.deepEqual((await runs(id))[0].endedAt, lastSeenAt);
+    } finally {
+      fake.provider.list = list;
+    }
+  });
+
+  test("a manual_failed machine that dies settles on the next sweep instead of holding its run", async () => {
+    const { id, p } = await running();
+    await cloudMod.manualPause(cloud, await row(id), { id: randomUUID() });
+    await db.query(`update cloud_machine set "updatedAt" = now() - interval '2 minutes' where id = $1`, [id]);
+    await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes' where "machineId" = $1`, [id]);
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await row(id)).pausedFor, "manual_failed");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "error");
+    await cloudMod.sweep(cloud, USER);
+    const settled = await row(id);
+    assert.equal(settled.state, "paused");
+    assert.equal(settled.pausedFor, "manual_failed");
+    assert.ok((await runs(id))[0].endedAt);
+  });
+
+  test("a manual request racing the idle pause can still wake its session", async () => {
+    const { id, p } = await running();
+    await beat(p, id, idleFor(600));
+    const request = { id: randomUUID() };
+    const pause = async (body = request) => cloudMod.manualPause(cloud, await row(id), body);
+    assert.deepEqual(await (await pause()).json(), { status: "paused" });
+    assert.equal((await row(id)).pausedFor, "idle");
+    fake.set(p, "stopped");
+    await plane.resumeMachine(cloud, USER, id, SITE);
+    assert.deepEqual(await (await pause({ ...request, status: true })).json(), { status: "resumed" });
   });
 
   test("a message wakes a paused machine on a new run, and the next beat keeps it awake", async () => {

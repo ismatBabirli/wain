@@ -10,6 +10,7 @@ import {
   ProviderError,
   type SnapshotState,
   type Spec,
+  StartRejected,
   type State,
 } from "./provider.ts";
 
@@ -19,8 +20,8 @@ import {
 /// rather than the SDK, which has no ports.
 
 /// A machine as Instabox answers it. Only the fields Wain Cloud reads.
-type Box = { id: string; state?: string; operationId?: string | null; metadata?: Record<string, string> | null };
-type Operation = { id: string; machineId: string; state: "queued" | "running" | "succeeded" | "failed"; error?: { code?: string; message?: string } | null };
+type Box = { id: string; state?: string; operationId?: string | null; metadata?: Record<string, string> | null; updatedAt?: string };
+type Operation = { id: string; machineId: string; state: "queued" | "running" | "succeeded" | "failed"; updatedAt?: string; error?: { code?: string; message?: string } | null };
 type Saved = { id: string; name: string; status: string; sizeLocked?: boolean; defaultSpec?: Spec };
 
 const CLOUD = { key: "wain", value: "cloud" };
@@ -67,7 +68,7 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
   let sizesRead: { at: number; specs: Spec[] } | null = null;
 
   /// One Instabox call. A change takes a fresh `Idempotency-Key`, which
-  /// Instabox requires on every lifecycle call; a retry here is a new request.
+  /// Instabox requires on every lifecycle call, unless its caller supplies the original key.
   async function api<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
     const res = await fetch(`${base}${path}`, {
       method,
@@ -100,7 +101,7 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
     return json as T;
   }
 
-  const machine = (b: Box): Machine => ({ id: b.id, state: stateOf(b.state), url: b.metadata?.[URL_KEY] ?? null });
+  const machine = (b: Box): Machine => ({ id: b.id, state: stateOf(b.state), url: b.metadata?.[URL_KEY] ?? null, ...(b.updatedAt ? { updatedAt: b.updatedAt } : {}) });
 
   async function listCloud(extra: [string, string][] = []): Promise<Box[]> {
     const out: Box[] = [];
@@ -301,9 +302,33 @@ export function instaboxProvider({ apiKey, apiUrl, plan, background, upSeconds =
     exec: (m, argv, opts) => exec(m.id, argv, opts),
 
     /// Start takes a stopped machine and a suspended one alike.
-    async resume(m) {
-      await api("POST", `/v1/machines/${m.id}/start`, {});
-      return { ...m, state: "starting" };
+    async resume(m, requestId) {
+      const headers = requestId ? { "Idempotency-Key": requestId } : undefined;
+      const op = await api<Operation>("POST", `/v1/machines/${m.id}/start`, {}, headers).catch((e) => {
+        if (e instanceof ProviderError && e.status >= 500 && e.code !== "instabox_unreachable") {
+          throw new ProviderError(502, "instabox_start_unconfirmed", e.message);
+        }
+        throw e;
+      });
+      if (op?.machineId !== m.id || !op.id) {
+        throw new ProviderError(502, "instabox_start_unconfirmed", "Cloud could not confirm the start operation.");
+      }
+      if (op.state === "failed") throw new StartRejected(502, op.error?.code ?? "start_failed", op.error?.message ?? "The provider could not start the machine.");
+      return { ...m, state: "starting", startOperation: op.id };
+    },
+
+    async startStatus(m, id) {
+      const op = await api<Operation>("GET", `/v1/operations/${encodeURIComponent(id)}`).catch((e) => {
+        if (e instanceof ProviderError && e.status === 404) return null;
+        throw e;
+      });
+      if (!op) return "pending";
+      if (op.machineId !== m.id) throw new ProviderError(502, "instabox_start_unconfirmed", "Cloud could not verify the start operation.");
+      if (op.state === "succeeded" && (m.state === "stopped" || m.state === "error") &&
+          Date.parse(m.updatedAt ?? "") > Date.parse(op.updatedAt ?? "")) {
+        return "inactive_after_start";
+      }
+      return op.state === "failed" || op.state === "succeeded" ? op.state : "pending";
     },
 
     async delete(m) {

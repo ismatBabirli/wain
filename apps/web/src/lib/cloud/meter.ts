@@ -152,8 +152,11 @@ export async function admit(billing: Billing, orgId: string, run: RunStart): Pro
   const [column, of] = "buildId" in run ? ['"buildId"', run.buildId] : ['"machineId"', run.machineId];
   return locked(orgId, async (q) => {
     if ("machineId" in run) {
-      const row = await q.query(`select id from cloud_machine where id = $1 and state <> 'deleted' and retirement is null for update`, [run.machineId]);
+      const row = await q.query<{ pausedFor: string | null }>(`select "pausedFor" from cloud_machine where id = $1 and state <> 'deleted' and retirement is null for update`, [run.machineId]);
       if (!row.rowCount) throw new Refused(409, "machine_busy", "That machine is busy. Try again in a moment.");
+      if (row.rows[0].pausedFor === "manual_pending") {
+        throw new Refused(409, "pause_pending", "The Cloud machine is still pausing.");
+      }
     }
     const open = await q.query<{ id: string }>(`select id from machine_run where ${column} = $1 and "endedAt" is null`, [of]);
     if (open.rows[0]) return { id: open.rows[0].id, opened: false };

@@ -133,6 +133,8 @@ pub mod machines;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud_machine;
 #[cfg(any(feature = "serve", feature = "desktop"))]
+mod cloud_pause;
+#[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod archive;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod cloud_github;
@@ -314,6 +316,7 @@ async fn send_msg(
     // The client's clock with its offset, told to a bot alone.
     sent_at: Option<String>,
     codex_auto_review: Option<bool>,
+    message_id: Option<uuid::Uuid>,
     sink: Sink,
 ) -> Result<SendOutcome, Fail> {
     // The tolerant `Deserialize` reads a name this build doesn't know as
@@ -361,8 +364,8 @@ async fn send_msg(
         None => None,
     };
 
-    let outcome = manager()
-        .send_msg(
+    // Keep the nested dispatch future off the debug runtime's stack.
+    let send = Box::pin(manager().send_msg(
             session_id,
             prompt,
             &attachment_paths,
@@ -393,8 +396,12 @@ async fn send_msg(
             // base permission mode. In particular, its Auto means human review.
             Some(codex_auto_review.unwrap_or(false)),
             &sink,
-        )
-        .await?;
+        ));
+    let send = cloud_pause::from_client(send);
+    let outcome = match message_id {
+        Some(id) if !is_new_session => cloud_pause::deliver(session_id, id, send).await?,
+        _ => send.await?,
+    };
     if !analytics::client_counts() {
         analytics::message_sent(session_id.to_string());
     }
@@ -1794,10 +1801,13 @@ pub fn run() {
             servers::extend_boat,
             servers::cloud_info,
             servers::drop_cloud_machine,
+            servers::refresh_cloud_machines,
             servers::retire_cloud_machine,
             servers::save_cloud_transcript,
             servers::cloud_transcript,
             attachments::paste_attachments,
+            attachments::snapshot_cloud_attachment,
+            attachments::release_cloud_attachments,
             file_picker::pick_paths,
             // Here and not on the server: a video plays through this
             // webview's asset protocol, which only this process can widen.

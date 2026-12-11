@@ -13,6 +13,7 @@ struct Composer: View {
     /// A turn runs: Stop sits beside the field and a send queues.
     var busy = false
     var sending = false
+    var wakeOnSend = false
     /// The send can go: its server is up and nothing else holds it.
     var canSend = true
     /// The new task form: a tall field whose mic stays with words in it, Start being the send.
@@ -137,7 +138,7 @@ struct Composer: View {
             }
             .disabled(!canSend || sending)
             .opacity(canSend ? 1 : 0.35)
-            .accessibilityLabel(busy ? "Queue" : "Send")
+            .accessibilityLabel(wakeOnSend ? "Send message and wake Cloud machine" : busy ? "Queue" : "Send")
             .accessibilityIdentifier("send")
         } else if mic {
             micButton(filled: false)

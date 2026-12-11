@@ -90,6 +90,20 @@ export function upload(server: ServerId, path: string, size: number): Promise<st
   return settled;
 }
 
+/// A failed Cloud upload or pin leaves the frozen sources available for a fresh transfer.
+export async function uploadCloudReply(
+  server: ServerId,
+  files: { path: string; size: number }[],
+  pin: (uploaded: string[]) => Promise<string[]>,
+): Promise<string[]> {
+  try {
+    const uploaded = await Promise.all(files.map(({ path, size }) => upload(server, path, size)));
+    return await pin(uploaded);
+  } finally {
+    forget(server, files.map(({ path }) => path));
+  }
+}
+
 /// Keeps every pinned file uploading: starts each one with no upload, now and
 /// whenever one is forgotten — a send elsewhere may forget a file this tray
 /// still holds. A failed one is left for the send to retry, or a file that

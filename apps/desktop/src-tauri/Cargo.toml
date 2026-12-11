@@ -42,7 +42,7 @@ tokio = { version = "1", features = ["full"] }
 # `v7` for session ids, which want to sort by creation. `v4` for the analytics
 # install id, which wants to say nothing at all — v7 embeds the moment it was
 # minted. See analytics.rs.
-uuid = { version = "1.29", features = ["v4", "v7"] }
+uuid = { version = "1.29", features = ["serde", "v4", "v7"] }
 # Generates the TS mirror of the event model; `cargo test` writes ../src/types/.
 ts-rs = { version = "12", features = ["serde-json-impl"] }
 # `kill(pid, 0)`: whether the process named in a worktree lock is still alive,

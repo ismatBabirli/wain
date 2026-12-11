@@ -269,12 +269,14 @@ struct TranscriptView: View {
         .sheet(isPresented: $editingBot) { if let bot { BotSheet(editing: (key.server, bot)) } }
         .sheet(isPresented: $showingMachine) {
             if let machine = store.cloudMachine(of: key.server) {
-                CloudMachineSheet(machine: machine, parent: store.servers.first { $0.id == key.server }?.via?.parent)
+                CloudMachineSheet(machine: machine, key: key)
             }
         }
         .task(id: store.cloudMachine(of: key.server)) {
-            guard store.cloudMachine(of: key.server) != nil else { return }
-            await store.cloud.loadMachines(store, from: store.servers.first { $0.id == key.server }?.via?.parent)
+            guard let machine = store.cloudMachine(of: key.server) else { return }
+            let parent = store.servers.first { $0.id == key.server }?.via?.parent
+            await store.cloud.loadMachines(store, from: parent)
+            await store.watchCloudPause(key, machine: machine, parent: parent)
         }
     }
 
@@ -325,6 +327,7 @@ struct TranscriptView: View {
                               boat: m?.host == "boat")
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Cloud machine, \(CloudText.state(store.cloud.machines[machine], local: store.cloud.waking[machine]))")
                 .accessibilityIdentifier("cloudMachine")
             } else if let item {
                 HStack(spacing: 10) {

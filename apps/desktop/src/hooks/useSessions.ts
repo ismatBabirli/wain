@@ -18,6 +18,7 @@ import {
   askSettle,
   failStart,
   isCloud,
+  machineOf,
   needsSignIn,
   notePlaced,
   placeCloudTask,
@@ -27,6 +28,7 @@ import {
   startOf,
 } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
+import { discardCloudReplies, readCloudRecoveryStatus, type CloudMessageStatus, type CloudReplyPhase } from "@/lib/cloudPause";
 import { askSleep } from "@/lib/sleepConfirm";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { flushSync } from "react-dom";
@@ -70,7 +72,7 @@ import { forgetTranscript, keepTranscript, takeTranscript } from "@/lib/keptTran
 import { playNotification } from "@/lib/sound";
 import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KEY, SPACE_KEY, SPACE_LIST_KEY, SPACE_MIGRATED_KEY } from "@/lib/space";
 import { FIRST_MOUNT } from "@/lib/turnWindow";
-import { forget, stopWaiting, upload, waitFor } from "@/lib/uploads";
+import { forget, stopWaiting, upload, uploadCloudReply, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
 import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, DismissedPr, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, PullRequest, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent, SleepOutcome, WorkStatus } from "../types/events";
 
@@ -1112,6 +1114,14 @@ const handleSendMsg = async (
   // its prompt already exist here, and only the start runs again.
   retryOf: string | null = null,
   warmId?: string,
+  cloudReply?: {
+    id: string;
+    stage: (phase: CloudReplyPhase, attempted?: boolean) => void;
+    needsRetryProof: boolean;
+    queued: () => void;
+    payload: (server: ServerId) => Promise<string[]>;
+    pinDelivery: (server: ServerId, paths: string[], sources: string[]) => Promise<string[]>;
+  },
 ): Promise<boolean> => {
   const attachmentPaths = attachments.map((a) => a.path);
 
@@ -1321,11 +1331,11 @@ const handleSendMsg = async (
     ?.permissionMode;
   // Optimistic: the backend publishes the same transition once the prompt
   // reaches the child, but the composer must read busy the moment Enter lands.
-  setStatusBySession((prev) => ({ ...prev, [sessionId]: "in_progress" }));
+  if (!cloudReply) setStatusBySession((prev) => ({ ...prev, [sessionId]: "in_progress" }));
   // Optimistic for the same reason, and it covers a window the CLI cannot: a
   // new session has to spawn a process before it can announce anything, so the
   // first `model_request_started` is a cold start away.
-  setWorkingBySession((prev) => ({ ...prev, [sessionId]: { tokens: 0 } }));
+  if (!cloudReply) setWorkingBySession((prev) => ({ ...prev, [sessionId]: { tokens: 0 } }));
 
   // A row for the session before the backend has answered for it, and this one
   // is not a nicety like the two above. A new session reaches `sessions` only
@@ -1344,8 +1354,9 @@ const handleSendMsg = async (
   // cloud machine that is merely unreachable is asked back the same way: the
   // listing that would say it stopped can be 30s behind.
   const target = serverOfPath(cwd);
-  const asleep = boatAsleepById(target) || (wokenBySend(target) && !serverConnected(target));
-  const letGo = asleep ? holdThroughResume(isNewSession ? null : sessionId, message) : null;
+  const phase = cloudReply ? machineOf(target)?.phase : null;
+  const asleep = phase === "paused" || phase === "saved" || boatAsleepById(target) || (wokenBySend(target) && !serverConnected(target));
+  const letGo = asleep && !cloudReply ? holdThroughResume(isNewSession ? null : sessionId, message) : null;
 
   if (isNewSession) {
     const shell = shellFor(
@@ -1356,7 +1367,7 @@ const handleSendMsg = async (
       stance,
     );
     upsertSession(shell);
-  } else {
+  } else if (!cloudReply) {
     // The same row for a session already on screen, whose child may have to be
     // spawned and resumed before anything can mint the real one.
     setSessions((prev) =>
@@ -1381,6 +1392,9 @@ const handleSendMsg = async (
     );
   }
 
+  let waking = asleep;
+  let attempted = false;
+  let ambiguous = false;
   try {
     // An attachment is a path on this Mac, which a remote server cannot read,
     // so the send names the copy uploaded when it was pinned — its bubble
@@ -1389,16 +1403,39 @@ const handleSendMsg = async (
     const remote = attachments.length > 0 && server !== LOCAL;
     const ahead = uploadsAhead.get(sessionId);
     let sentPaths = attachmentPaths;
-    if (remote || ahead || asleep) {
-      if (remote) waitFor(provisional, server, attachmentPaths);
+    if (cloudReply && asleep) {
+      cloudReply.stage("waking");
+      await resumeBoat(server);
+      waking = false;
+      cloudReply.stage("sending");
+    }
+    const receipt = cloudReply
+      ? await invoke<CloudMessageStatus | null>("cloud_task_message_status", { sessionId, messageId: cloudReply.id }, server).catch((error) => {
+        if (String(error).includes("unknown command")) return null;
+        throw error;
+      })
+      : null;
+    if (receipt?.uncertain || (!receipt && cloudReply?.needsRetryProof &&
+      await readCloudRecoveryStatus(server, sessionId, cloudReply.id).catch(() => "unconfirmed") !== "retryable")) {
+      ambiguous = true;
+      throw new Error("Couldn’t send your message");
+    }
+    const payloadPaths = !receipt && cloudReply ? await cloudReply.payload(server) : attachmentPaths;
+    sentPaths = payloadPaths;
+    if (!receipt && (remote || ahead || (asleep && !cloudReply))) {
+      if (remote) waitFor(provisional, server, payloadPaths);
       const gate = (async () => {
         await ahead;
-        if (asleep) {
+        if (asleep && !cloudReply) {
           await resumeBoat(server).catch((e) => {
             throw wokenBySend(server) ? `Couldn't wake its Cloud machine: ${e}` : e;
           });
         }
-        return remote ? Promise.all(attachments.map((a) => upload(server, a.path, a.size))) : attachmentPaths;
+        if (!remote) return payloadPaths;
+        const files = payloadPaths.map((path, index) => ({ path, size: attachments[index].size }));
+        return cloudReply
+          ? uploadCloudReply(server, files, (uploaded) => cloudReply.pinDelivery(server, uploaded, payloadPaths))
+          : Promise.all(files.map(({ path, size }) => upload(server, path, size)));
       })();
       const settled = gate.then(
         () => {},
@@ -1407,7 +1444,7 @@ const handleSendMsg = async (
       uploadsAhead.set(sessionId, settled);
       try {
         sentPaths = await gate;
-        if (remote) forget(server, attachmentPaths);
+        if (remote && !cloudReply) forget(server, payloadPaths);
       } finally {
         stopWaiting(provisional);
         if (uploadsAhead.get(sessionId) === settled) uploadsAhead.delete(sessionId);
@@ -1416,7 +1453,7 @@ const handleSendMsg = async (
     // A task moving agent moves ahead of its send, once its machine is awake,
     // so a server from before #1414 refuses it rather than the old agent
     // answering under the new one's name.
-    if (moving && !switching) {
+    if (!receipt && moving && !switching) {
       await invoke("switch_agent", { sessionId, harness, model: modelId, effort, permissionMode: stance, fast }).catch(
         (e) => {
           throw String(e).includes("unknown command")
@@ -1426,7 +1463,11 @@ const handleSendMsg = async (
       );
     }
     const approval = codexOptionsAtSend.current;
-    const outcome = await dispatchTaskPrompt<SendOutcome>({
+    if (!receipt && cloudReply) {
+      cloudReply.stage(harness === "opencode" ? "dispatching" : "sending", true);
+      attempted = true;
+    }
+    const outcome = receipt ?? await dispatchTaskPrompt<SendOutcome>({
       sessionId,
       prompt: message,
       attachmentPaths: sentPaths,
@@ -1455,6 +1496,7 @@ const handleSendMsg = async (
       // Placed sessions are a server's own picks, never this picker's.
       baseRef: isNewSession && worktree ? (baseRef ?? (placed ? null : worktreeBranch)) : null,
       isNewSession,
+      messageId: cloudReply?.id,
       device: DEVICE,
       sentAt: localNow(),
     }, approval?.cwd === cwd ? approval.value : null);
@@ -1518,11 +1560,12 @@ const handleSendMsg = async (
     }
 
     if (outcome.queued) {
+      cloudReply?.queued();
       const queued = outcome.queued;
       // The prompt is held, and the queue draws its own pending row — so the
       // provisional would be that sentence on screen twice.
       dropProvisional(sessionId, provisional);
-      setQueuedBySession((prev) => ({
+      if (!cloudReply) setQueuedBySession((prev) => ({
         ...prev,
         // By id: the server's `queue_changed` usually lands before this reply.
         [sessionId]: [
@@ -1562,7 +1605,7 @@ const handleSendMsg = async (
     // clear the status — release it here rather than leaving the composer stuck.
     // Unless a turn was already running: that one is untouched by this prompt
     // failing, and clearing it would strand a live session as idle.
-    if (!wasBusy) {
+    if (!cloudReply && !wasBusy) {
       setStatusBySession((prev) => ({ ...prev, [sessionId]: "idle" }));
       setWorkingBySession((prev) => ({ ...prev, [sessionId]: null }));
     }
@@ -1588,7 +1631,18 @@ const handleSendMsg = async (
       // the composer still holds the text and the error says why.
       dropProvisional(sessionId, provisional);
     }
-    fail(e);
+    if (cloudReply) {
+      if (attempted) {
+        const status = await readCloudRecoveryStatus(serverOfPath(cwd), sessionId, cloudReply.id).catch(() => "unconfirmed");
+        if (status === "sent" || status === "queued") {
+          if (status === "queued") cloudReply.queued();
+          return true;
+        }
+        ambiguous = status !== "retryable";
+      }
+      cloudReply.stage(ambiguous ? "unconfirmed" : waking ? "wake_failed" : "send_failed");
+    }
+    else fail(e);
     return false;
   } finally {
     letGo?.();
@@ -2763,11 +2817,12 @@ const deleteSession = async (sessionId: string): Promise<boolean> => {
 /// Lets go of everything held for a deleted session: its row, transcript and
 /// live state. Run by this app's own delete and by `session_deleted`, which
 /// says another client deleted it.
-const forgetDeleted = (sessionId: string) => {
+const forgetDeleted = (sessionId: string, server = homeOf(sessionId)) => {
   // Its child dying is the last thing a deleted session says.
   deletedRef.current.add(sessionId);
   endStart(sessionId);
   startingRows.delete(sessionId);
+  discardCloudReplies(server, sessionId);
   setSessionIndexItems((prev) => prev.filter((i) => i.sessionId !== sessionId));
   setSessions((prev) => prev.filter((s) => s.sessionId !== sessionId));
   retireStreamingBlock(sessionId);
@@ -4665,8 +4720,8 @@ useEffect(() => {
 const forgetDeletedRef = useRef(forgetDeleted);
 forgetDeletedRef.current = forgetDeleted;
 useEffect(() => {
-  const listenerPromise = listen<SessionDeletedEvent>("session_deleted", ({ payload }) => {
-    forgetDeletedRef.current(payload.sessionId);
+  const listenerPromise = listen<SessionDeletedEvent>("session_deleted", ({ payload, server }) => {
+    forgetDeletedRef.current(payload.sessionId, server);
   });
   return () => {
     listenerPromise.then((unlisten) => unlisten());
