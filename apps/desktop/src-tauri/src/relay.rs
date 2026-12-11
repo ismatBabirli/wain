@@ -572,6 +572,8 @@ impl BridgeState {
                     .await
                     .map_err(|_| anyhow!("TLS handshake timed out"))?
                     .context("TLS handshake")?;
+                let kex = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+                log(&format!("visitor {conn} key exchange {kex:?}"));
                 let mut upstream = tokio::net::TcpStream::connect(&target).await.with_context(|| format!("connect {target}"))?;
                 let _ = upstream.set_nodelay(true);
                 let mut tls = tls;
@@ -624,7 +626,7 @@ fn acceptor(chain_pem: &[u8], key_pem: &[u8]) -> Result<TlsAcceptor> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let certs = CertificateDer::pem_slice_iter(chain_pem).collect::<std::result::Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_slice(key_pem)?;
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
@@ -728,6 +730,52 @@ mod tests {
         *bridge.acceptor.write().unwrap() = Some(loaded);
         assert!(!bridge.needs_certificate(host), "loaded and fresh");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A visitor's handshake here, and the app's own `wss://` and reqwest
+    /// clients, which build on the process default `install_tls` sets.
+    #[tokio::test]
+    async fn tls_here_and_through_the_default_client_is_post_quantum() {
+        use rustls::crypto::{aws_lc_rs, CryptoProvider};
+        use rustls::NamedGroup;
+        crate::install_tls();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["abc.relay.localhost".to_string()]).unwrap().self_signed(&key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let handshake = |server: TlsAcceptor, client: rustls::ClientConfig| async move {
+            let (a, b) = tokio::io::duplex(1 << 16);
+            let name = rustls::pki_types::ServerName::try_from("abc.relay.localhost").unwrap();
+            let (served, dialed) = tokio::join!(server.accept(a), tokio_rustls::TlsConnector::from(Arc::new(client)).connect(name, b));
+            let group = |g: Option<&'static dyn rustls::crypto::SupportedKxGroup>| g.map(|g| g.name());
+            (group(served.unwrap().get_ref().1.negotiated_key_exchange_group()), group(dialed.unwrap().get_ref().1.negotiated_key_exchange_group()))
+        };
+        let ours = acceptor(cert.pem().as_bytes(), key.serialize_pem().as_bytes()).unwrap();
+        let default = rustls::ClientConfig::builder().with_root_certificates(roots.clone()).with_no_client_auth();
+        let hybrid = Some(NamedGroup::X25519MLKEM768);
+        assert_eq!(handshake(ours.clone(), default.clone()).await, (hybrid, hybrid));
+
+        // An app or server from before, on ring, offers no ML-KEM: both ways
+        // still connect, on X25519.
+        let classic = || CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1, aws_lc_rs::kx_group::SECP384R1],
+            ..aws_lc_rs::default_provider()
+        };
+        let old_client = rustls::ClientConfig::builder_with_provider(Arc::new(classic()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut old_server = rustls::ServerConfig::builder_with_provider(Arc::new(classic()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()))
+            .unwrap();
+        old_server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let x25519 = Some(NamedGroup::X25519);
+        assert_eq!(handshake(ours, old_client).await, (x25519, x25519));
+        assert_eq!(handshake(TlsAcceptor::from(Arc::new(old_server)), default).await, (x25519, x25519));
     }
 
     #[test]

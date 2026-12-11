@@ -266,18 +266,24 @@ impl serde::Serialize for Fail {
     }
 }
 
+/// Makes aws-lc-rs the process's rustls provider, so every connection built
+/// on the default (reqwest, the updater, `wss://`) offers X25519MLKEM768
+/// first and falls back to X25519. Called first thing in `main`: opentunnel
+/// installs ring when it starts, and the first install wins.
+pub fn install_tls() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// The app's one HTTP client, shared because a `Client` owns the connection
 /// pool. No timeout here: each caller sets its own on the request. Every
 /// request goes through it, never `reqwest::Client::new()` or `reqwest::get`:
 /// `reqwest` is built with `rustls-no-provider` and panics building a client
-/// before a provider is installed, and this is the one place that installs it.
+/// before a provider is installed.
 pub fn http() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 
     CLIENT.get_or_init(|| {
-        // Ring, not reqwest's own aws-lc-rs: opentunnel and the updater already
-        // use ring. Err means one of them installed it first.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_tls();
         reqwest::Client::builder()
             .user_agent(concat!("Wain/", env!("CARGO_PKG_VERSION")))
             .build()

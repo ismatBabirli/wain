@@ -29,6 +29,7 @@ fn main() {
     ade_lib::cloud_machine::prepare();
     #[cfg(unix)]
     ade_lib::cloud_github::prepare();
+    ade_lib::install_tls();
     ade_lib::runtime().block_on(serve(port));
 }
 

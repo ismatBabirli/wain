@@ -27,13 +27,48 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
-/** One HTTP client for every socket and file read, so connections and their pools are shared. */
-val http: OkHttpClient = OkHttpClient.Builder()
+/**
+ * A TLS factory offering the hybrid X25519MLKEM768 group first (#457).
+ *
+ * The platform's Conscrypt has ML-KEM in its BoringSSL but no Java way to ask
+ * for the group, so every handshake falls back to classic X25519. The bundled
+ * Conscrypt (`org.conscrypt`, a different package from the platform's
+ * `com.android.org.conscrypt`, so nothing collides) exposes named groups:
+ * offer the hybrid first, classic groups after it, so a pre-hybrid server
+ * still connects. Trust stays the platform's own chain validation.
+ * Any failure to build it — an old platform without the native library —
+ * falls back to the platform factory unchanged.
+ */
+private val pqGroups = arrayOf("X25519MLKEM768", "X25519", "P-256", "P-384", "P-521")
+
+private fun platformTrust(): X509TrustManager =
+    TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        .apply { init(null as java.security.KeyStore?) }
+        .trustManagers.filterIsInstance<X509TrustManager>().first()
+
+private fun pqSocketFactory(trust: X509TrustManager): SSLSocketFactory =
+    runCatching {
+        org.conscrypt.Conscrypt.checkAvailability()
+        val context = SSLContext.getInstance("TLS", org.conscrypt.Conscrypt.newProvider())
+        context.init(null, arrayOf(trust), null)
+        context.socketFactory.also { org.conscrypt.Conscrypt.setNamedGroups(it, pqGroups) }
+    }.getOrElse { SSLContext.getDefault().socketFactory }
+
+/** A client on the hybrid-first factory trusting `trust`; `http` is this with the platform's own. */
+fun httpWith(trust: X509TrustManager): OkHttpClient = OkHttpClient.Builder()
+    .sslSocketFactory(pqSocketFactory(trust), trust)
     .connectTimeout(12, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.SECONDS)
     // No pingInterval: each Connection probes its own socket, since a relay answers pings for the machine behind it.
     .build()
+
+/** One HTTP client for every socket and file read, so connections and their pools are shared. */
+val http: OkHttpClient = httpWith(platformTrust())
 
 /** Why a server is not connected, in the terms its cure needs. */
 sealed interface Problem {

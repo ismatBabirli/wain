@@ -183,7 +183,7 @@ impl Challenges {
         let mut params = CertificateParams::new(vec![name.to_string()]).map_err(|e| e.to_string())?;
         params.custom_extensions = vec![CustomExtension::new_acme_identifier(digest)];
         let cert = params.self_signed(&key).map_err(|e| e.to_string())?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
         let signer = provider.key_provider.load_private_key(der).map_err(|e| e.to_string())?;
         // A resolver, not `with_single_cert`: that one parses the certificate
@@ -463,10 +463,10 @@ mod tests {
                 Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
             }
             fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-                rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+                rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
             }
         }
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .dangerous()
