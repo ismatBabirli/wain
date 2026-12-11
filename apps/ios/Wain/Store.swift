@@ -1264,22 +1264,32 @@ final class Store {
             for i in 0..<min(ea.count, eb.count) where ea[i] != eb[i] { return ea[i] < eb[i] }
             return ea.count < eb.count
         }
-        func stamped(_ at: (Project) -> String?) -> [(project: Project, date: Date)] {
-            sibs.map(\.project).compactMap { p in at(p).flatMap { fmt.date(from: $0) }.map { (p, $0) } }
+        typealias Stamp = (project: Project, date: Date)
+        func stamped(_ at: (Project) -> String?) -> [Stamp] {
+            sibs.map(\.project).compactMap { (p: Project) -> Stamp? in
+                guard let raw = at(p), let date = fmt.date(from: raw) else { return nil }
+                return (p, date)
+            }
         }
-        let labelWinner = stamped(\.labelAt).max(by: { a, b in
-            a.date != b.date ? a.date < b.date : labelLess(a.project.displayName, b.project.displayName)
+        // Typed parts throughout (#474): Xcode 26.3 gave up type-checking the
+        // label's one-expression `??` chain and broke every release build.
+        let labelWinner: Project? = stamped(\.labelAt).max(by: { (a: Stamp, b: Stamp) -> Bool in
+            if a.date != b.date { return a.date < b.date }
+            return labelLess(a.project.displayName, b.project.displayName)
         })?.project
-        let collapsedWinner = stamped(\.collapsedAt).max(by: { a, b in
-            a.date != b.date ? a.date < b.date : !(a.project.collapsed ?? false) && (b.project.collapsed ?? false)
+        let collapsedWinner: Project? = stamped(\.collapsedAt).max(by: { (a: Stamp, b: Stamp) -> Bool in
+            if a.date != b.date { return a.date < b.date }
+            let aCollapsed: Bool = a.project.collapsed ?? false
+            let bCollapsed: Bool = b.project.collapsed ?? false
+            return !aCollapsed && bCollapsed
         })?.project
         let connected = serverState[e.key.server] == .connected
-        let label = labelWinner.map { $0.displayName ?? $0.name }
-            ?? (connected ? p.displayName : nil)
-            ?? authority.lazy.compactMap(\.project.displayName).first
-            ?? sibs.lazy.compactMap(\.project.displayName).first
-            ?? p.name
-        let collapsed = collapsedWinner.map { $0.collapsed == true } ?? (authority.first?.project.collapsed == true)
+        let stampedLabel: String? = labelWinner.map { (w: Project) -> String in w.displayName ?? w.name }
+        let liveLabel: String? = connected ? p.displayName : nil
+        let authorityLabel: String? = authority.lazy.compactMap { $0.project.displayName }.first
+        let anyLabel: String? = sibs.lazy.compactMap { $0.project.displayName }.first
+        let label: String = stampedLabel ?? liveLabel ?? authorityLabel ?? anyLabel ?? p.name
+        let collapsed: Bool = collapsedWinner.map { $0.collapsed == true } ?? (authority.first?.project.collapsed == true)
         return (key, label, collapsed, true, ProjectKey(server: e.key.server, path: path))
     }
 
