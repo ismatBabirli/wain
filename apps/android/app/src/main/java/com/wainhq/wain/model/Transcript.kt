@@ -70,7 +70,7 @@ sealed interface Item {
     /** A command the agent ran in a shared terminal (#270): "Running npm test in Terminal 2 · Open". */
     data class Terminal(
         override val id: String, val terminalId: String, val terminal: String, val command: String,
-        val ended: Boolean, val exitCode: Int?, val stopped: Boolean,
+        val ended: Boolean, val exitCode: Int?, val stopped: Boolean, val failed: String? = null,
     ) : Item
     /**
      * Where a secret went: a closed card, or a task's ask its bot's chat on another machine draws
@@ -380,7 +380,7 @@ fun buildTurns(events: List<AgentEvent>, busy: Boolean): List<Turn> {
                 ensureTurn(e)
                 flushCalls()
                 val end = terminalEnds[p.commandId]
-                append(Item.Terminal(e.id, p.terminalId, p.terminal, p.command, end != null, end?.exitCode, end?.stopped == true))
+                append(Item.Terminal(e.id, p.terminalId, p.terminal, p.command, end != null, end?.exitCode, end?.stopped == true, end?.failed))
             }
             is Payload.TurnCompleted -> {
                 ensureTurn(e)

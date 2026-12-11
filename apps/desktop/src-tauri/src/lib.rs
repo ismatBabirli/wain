@@ -991,7 +991,7 @@ async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &s
         return Ok(EndOutcome::applied(Some(item)));
     }
     if phase == Ready {
-        manager().verify_shutdown_locked(session_id).await?;
+        manager().verify_shutdown_locked(session_id, false).await?;
     }
     // Git unlocks and removes by path, which can be rebound after verification.
     let relocate = store::held_merge_checkout_needs_relocation(&item).await.unwrap_or(false);
@@ -1156,7 +1156,7 @@ async fn settle_archived(targets: &[store::ArchiveTarget], sink: &Sink) -> Resul
             return Ok(());
         }
         notify::forget_chat(&target.id, sink).await;
-        manager().settle_locked(&target.id, true).await
+        manager().settle_locked(&target.id, true, false).await
             .map_err(|error| anyhow::Error::from(ArchiveCleanupPending(error)))
     })).await;
     for result in results {
@@ -1256,8 +1256,8 @@ async fn delete_session_locked(
     drop(cascade);
     store::check_delete(&plan).await?;
 
-    manager().verify_shutdown_locked(session_id).await?;
-    for result in futures_util::future::join_all(plan.ids().skip(1).map(|id| manager().verify_shutdown_locked(id))).await {
+    manager().verify_shutdown_locked(session_id, true).await?;
+    for result in futures_util::future::join_all(plan.ids().skip(1).map(|id| manager().verify_shutdown_locked(id, true))).await {
         result?;
     }
 
@@ -1434,6 +1434,30 @@ async fn interrupt_session(
     sink: Sink,
 ) -> Result<(), Fail> {
     Ok(manager().interrupt(session_id, &sink).await?)
+}
+
+/// Puts a session to sleep (#396): stops its turn, tasks, agent, terminals
+/// and what they started, keeping conversation and worktree. Unconfirmed
+/// with work live it answers the blockers and stops nothing; the reader's
+/// go-ahead repeats with the blockers' `blocked_token`. Answers what was
+/// stopped either way.
+#[cfg_attr(feature = "desktop", tauri::command)]
+async fn sleep_session(
+    session_id: &str,
+    blocked_token: Option<String>,
+    sink: Sink,
+) -> Result<session::SleepOutcome, Fail> {
+    Ok(manager().sleep(session_id, blocked_token.as_deref(), &sink).await?)
+}
+
+/// Wakes a sleeping session (#396). Clears the mark; the next send resumes
+/// the same conversation through the ordinary path.
+#[cfg_attr(feature = "desktop", tauri::command)]
+async fn wake_session(
+    session_id: &str,
+    sink: Sink,
+) -> Result<session::SleepOutcome, Fail> {
+    Ok(manager().wake(session_id, &sink).await?)
 }
 
 /// Stops one background task without touching the rest of the session.

@@ -64,12 +64,13 @@ const ACTION: Record<NoticeKind, string> = {
   "draft-saved": "View",
   failed: "View",
   cloud: "Open",
+  sleep: "View",
 };
 
 /// The kinds that go somewhere when taken. Everything else is read and
 /// dismissed, and stating the set here is what stops `take` from calling
 /// `onSelect` with something that is not a session id at all.
-const NAVIGATES: NoticeKind[] = ["completed", "asking", "pr", "worktree-failed", "failed"];
+const NAVIGATES: NoticeKind[] = ["completed", "asking", "pr", "worktree-failed", "failed", "sleep"];
 
 /// The bar's colour, matching the rail mark the row will be wearing when the
 /// reader gets there.
@@ -98,6 +99,7 @@ const BAR: Record<NoticeKind, string> = {
   "draft-saved": "bg-muted-foreground/40",
   failed: "bg-destructive/70",
   cloud: "bg-accent-command/70",
+  sleep: "bg-muted-foreground/40",
 };
 
 /// How long the card lingers after its work is done, to say so. Long enough to

@@ -70,6 +70,7 @@ const task = (sessionId: string, title: string, created: string, branch: string 
     pinned: false,
     hidden: false,
     aside: false,
+    sleeping: false,
     continueOff: false,
   }) as SessionIndexItem;
 
