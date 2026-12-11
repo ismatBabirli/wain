@@ -3151,10 +3151,16 @@ impl SessionManager {
     }
 
     /// Verify shutdown before a lifecycle action can remove session data.
-    /// `delete_owed` marks survivors as Delete obligations: an Archive that
-    /// verifies for checkout safety does not, since a reopen moots those.
-    pub(crate) async fn verify_shutdown_locked(&self, session_id: &str) -> Result<()> {
-        self.stop_processes_locked(session_id, true, true).await
+    /// The caller names the policy explicitly: only a Delete's verification
+    /// marks survivors as Delete obligations (`delete_owed`); the queued
+    /// merge's checkout verification is Archive policy, and a reopen moots
+    /// those records like any archive's.
+    pub(crate) async fn verify_shutdown_locked(
+        &self,
+        session_id: &str,
+        delete_owed: bool,
+    ) -> Result<()> {
+        self.stop_processes_locked(session_id, true, delete_owed).await
     }
 
     async fn stop_processes_locked(

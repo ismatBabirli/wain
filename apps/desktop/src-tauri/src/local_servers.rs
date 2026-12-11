@@ -432,6 +432,20 @@ fn pending_dir(home: &Path) -> PathBuf {
     home.join("leftover-cleanup")
 }
 
+/// One session's journal, strictly: a missing file is an empty journal, but
+/// an unreadable or damaged one is an error — a verified Delete must not
+/// read a broken journal as "nothing pending" over a reparented process
+/// whose only ownership evidence was in it.
+fn load_pending_strict(home: &Path, session_id: &str) -> Result<Vec<OwnedRecord>, String> {
+    let path = pending_dir(home).join(format!("{session_id}.json"));
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("could not read pending cleanup for {session_id}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("could not read pending cleanup for {session_id}: {e}")),
+    }
+}
+
 fn load_pending(home: &Path) -> Vec<OwnedRecord> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(pending_dir(home)) else { return out };
@@ -602,7 +616,17 @@ fn identity_alive(pid: u32, born: Option<u64>) -> bool {
 /// parent-link read and the birth read would enter with a valid stamp
 /// belonging to an unrelated process, ancestry sampled for its predecessor.
 /// A root that exited and whose pid was reused admits no children at all.
-fn bound_tree(root: u32, root_born: Option<u64>) -> HashMap<u32, Option<u64>> {
+///
+/// Members the two reads cannot settle (parent changed, birth became
+/// unreadable, root exited mid-walk) come back separately as `unresolved`:
+/// never signalled from this walk, but retained as survivor records so an
+/// exit or reparent during the snapshot cannot silently drop a child that
+/// may still be running — the caller journals them and retry re-verifies
+/// each by its own recorded identity before any signal.
+fn bound_tree(
+    root: u32,
+    root_born: Option<u64>,
+) -> (HashMap<u32, Option<u64>>, Vec<(u32, Option<u64>, String)>) {
     let invert = |children: &HashMap<u32, Vec<u32>>| {
         let mut parent: HashMap<u32, u32> = HashMap::new();
         for (ppid, kids) in children {
@@ -629,24 +653,28 @@ fn bound_tree(root: u32, root_born: Option<u64>) -> HashMap<u32, Option<u64>> {
     let candidates: Vec<u32> = subtree(&first.children, root).into_iter().filter(|&p| p != root).collect();
     let births1: HashMap<u32, Option<u64>> =
         candidates.iter().map(|&p| (p, birth_of(p))).collect();
+    let root_bound = root_born.is_none() || birth_of(root) == root_born;
     let second = processes();
     let parent2 = invert(&second.children);
     let mut tree: HashMap<u32, Option<u64>> = HashMap::from([(root, root_born.or_else(|| birth_of(root)))]);
-    if root_born.is_some() && birth_of(root) != root_born {
-        return tree;
-    }
+    let mut unresolved: Vec<(u32, Option<u64>, String)> = Vec::new();
     for pid in candidates {
-        if parent1.get(&pid) != parent2.get(&pid) {
-            continue;
-        }
-        if !reaches(&parent1, pid) || !reaches(&parent2, pid) {
-            continue;
-        }
-        if birth_of(pid) == births1[&pid] {
+        let settled = root_bound
+            && parent1.get(&pid) == parent2.get(&pid)
+            && reaches(&parent1, pid)
+            && reaches(&parent2, pid)
+            && birth_of(pid) == births1[&pid];
+        if settled {
             tree.insert(pid, births1[&pid]);
+        } else {
+            unresolved.push((
+                pid,
+                births1[&pid],
+                first.args.get(&pid).cloned().unwrap_or_default(),
+            ));
         }
     }
-    tree
+    (tree, unresolved)
 }
 
 /// TERMs the whole owned tree, polls, KILLs survivors, polls again, and
@@ -716,16 +744,23 @@ fn terminate_record(record: &OwnedRecord) -> TerminateOutcome {
     if pid_gone(record.pid) {
         return TerminateOutcome::done();
     }
-    match record.born {
+    // Establish the incarnation first, before any fallback evidence is
+    // re-read: a birthless record adopts the stamp read now, and every
+    // later read (name, cwd, the tree walk) must still describe that same
+    // incarnation or nothing is signalled.
+    let effective_born = match record.born {
         Some(born) => match birth_of(record.pid) {
-            Some(b) if b == born => {}
+            Some(b) if b == born => born,
             // Another process holds the pid now: the recorded one is gone.
             Some(_) => return TerminateOutcome::done(),
             // Unreadable: inconclusive, neither dropped nor signalled.
             None => return TerminateOutcome::pending(),
         },
-        None => {}
-    }
+        None => match birth_of(record.pid) {
+            Some(b) => b,
+            None => return TerminateOutcome::pending(),
+        },
+    };
     let listeners = listening_checked();
     if record.born.is_none() {
         // No stamp to hold (the read failed at snapshot time): only a
@@ -764,10 +799,10 @@ fn terminate_record(record: &OwnedRecord) -> TerminateOutcome {
             _ => return TerminateOutcome::pending(),
         }
     }
-    let tree = bound_tree(record.pid, record.born);
+    let (tree, unresolved) = bound_tree(record.pid, Some(effective_born));
     let all_dead = terminate_tree(&tree);
     let procs = processes();
-    let survivors: Vec<OwnedRecord> = tree
+    let mut survivors: Vec<OwnedRecord> = tree
         .iter()
         .filter(|(&pid, &born)| pid != record.pid && identity_state(pid, born) != IdentityState::Gone)
         .map(|(&pid, &born)| OwnedRecord {
@@ -780,6 +815,18 @@ fn terminate_record(record: &OwnedRecord) -> TerminateOutcome {
             delete_owed: record.delete_owed,
         })
         .collect();
+    // Unresolved members were never authorized to signal, but their
+    // ownership evidence is retained: journaled here, each is re-verified
+    // by its own identity on the next pass instead of being lost.
+    survivors.extend(unresolved.into_iter().map(|(pid, born, process)| OwnedRecord {
+        session_id: record.session_id.clone(),
+        pid,
+        port: 0,
+        process,
+        cwd: None,
+        born,
+        delete_owed: record.delete_owed,
+    }));
     if !all_dead || !survivors.is_empty() {
         return TerminateOutcome { done: false, survivors };
     }
@@ -1118,11 +1165,7 @@ pub(crate) async fn stop_cwd_owned(
     let home = crate::store::get_home_app_dir().await?;
     let mut records = snapshot.cwd_owned.clone();
     if verify {
-        let journaled: Vec<OwnedRecord> = load_pending(&home)
-            .into_iter()
-            .filter(|r| r.session_id == snapshot.session_id)
-            .collect();
-        for record in journaled {
+        for record in load_pending_strict(&home, &snapshot.session_id).map_err(|e| anyhow::anyhow!(e))? {
             if !records
                 .iter()
                 .any(|r| r.pid == record.pid && r.port == record.port && r.born == record.born)
@@ -1134,10 +1177,29 @@ pub(crate) async fn stop_cwd_owned(
     if records.is_empty() {
         return Ok(());
     }
+    // Journaled records are older evidence: re-apply the live-owned and
+    // shared-tree exclusions at signal time, or a second Delete could kill
+    // a server another live session now shares this checkout with.
+    let (items2, roots2) = live_roots().await;
+    let shared2: Vec<PathBuf> = items2
+        .iter()
+        .filter(|i| !i.archived && i.session_id != snapshot.session_id)
+        .map(|i| resolved(Path::new(&i.cwd)))
+        .collect();
+    let live_owned2 = tokio::task::spawn_blocking(move || owned_under(&roots2))
+        .await
+        .unwrap_or_default();
     let (survivors, pending) = tokio::task::spawn_blocking(move || {
         let mut survivors = Vec::new();
         let mut pending = Vec::new();
         for r in &records {
+            let shared_now = r.cwd.as_ref().is_some_and(|cwd| {
+                let cwd = resolved(cwd);
+                shared2.iter().any(|t| cwd.starts_with(t))
+            });
+            if live_owned2.contains(&r.pid) || shared_now {
+                continue;
+            }
             let outcome = terminate_record(r);
             if !outcome.done {
                 pending.push(r.clone());
@@ -1407,8 +1469,7 @@ fn listening_checked() -> Option<Vec<(u32, String, u16)>> {
     // answer; any other failure (errors on stderr, exit >= 2, a signal) is
     // inconclusive and must not read as "no listeners".
     match out.status.code() {
-        Some(0) => {}
-        Some(1) if out.stderr.is_empty() => {}
+        Some(0) | Some(1) if out.stderr.is_empty() => {}
         _ => return None,
     }
     Some(parse_lsof(&String::from_utf8_lossy(&out.stdout)))

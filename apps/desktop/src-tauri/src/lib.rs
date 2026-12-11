@@ -989,7 +989,7 @@ async fn finish_held_merge_checkout(session_id: &str, created: &str, request: &s
         return Ok(EndOutcome::applied(Some(item)));
     }
     if phase == Ready {
-        manager().verify_shutdown_locked(session_id).await?;
+        manager().verify_shutdown_locked(session_id, false).await?;
     }
     // Git unlocks and removes by path, which can be rebound after verification.
     let relocate = store::held_merge_checkout_needs_relocation(&item).await.unwrap_or(false);
@@ -1254,8 +1254,8 @@ async fn delete_session_locked(
     drop(cascade);
     store::check_delete(&plan).await?;
 
-    manager().verify_shutdown_locked(session_id).await?;
-    for result in futures_util::future::join_all(plan.ids().skip(1).map(|id| manager().verify_shutdown_locked(id))).await {
+    manager().verify_shutdown_locked(session_id, true).await?;
+    for result in futures_util::future::join_all(plan.ids().skip(1).map(|id| manager().verify_shutdown_locked(id, true))).await {
         result?;
     }
 
