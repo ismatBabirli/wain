@@ -66,6 +66,14 @@ pub fn kill(pid: u32) {
     imp::kill(pid)
 }
 
+/// Terminates `pid` only if it is still the process `born` (its creation
+/// FILETIME) describes, checked and killed through one handle: a second
+/// open after a separate check would reintroduce the reuse window.
+#[cfg(windows)]
+pub fn terminate_bound(pid: u32, born: u64) {
+    imp::terminate_bound(pid, born)
+}
+
 /// Keeps a console child from opening a console window of its own, which every
 /// one does under a GUI app with no console to inherit.
 #[cfg(windows)]
@@ -573,6 +581,26 @@ mod imp {
                 TerminateProcess(handle, 1);
                 CloseHandle(handle);
             }
+        }
+    }
+
+    pub fn terminate_bound(pid: u32, born: u64) {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+        // SAFETY: the handle is checked and closed; times are locals.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid);
+            if handle.is_null() {
+                return;
+            }
+            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
+            let ok = GetProcessTimes(handle, &mut c, &mut e, &mut k, &mut u) != 0;
+            let stamp = (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime);
+            if ok && stamp == born {
+                TerminateProcess(handle, 1);
+            }
+            CloseHandle(handle);
         }
     }
 

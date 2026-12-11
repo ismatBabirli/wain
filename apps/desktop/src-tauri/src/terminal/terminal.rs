@@ -1948,6 +1948,31 @@ async fn remove(term: &Arc<Term>) {
     emit(REMOVED, json!({ "id": term.id, "sessionId": term.session_id }));
 }
 
+/// The shell pid of every running terminal, for ownership walks that must
+/// never class a live session's server as a leftover.
+pub(crate) fn live_pids() -> Vec<u32> {
+    TERMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter_map(|term| lock(&term.inner).running.as_ref().and_then(|r| r.pid))
+        .collect()
+}
+
+/// The shell pids of one session's running terminals, for the same walks.
+/// Off Unix only: there it feeds the descendant snapshot, where Unix scopes
+/// already hold the terminal's tree.
+#[cfg(not(unix))]
+pub(crate) fn live_pids_for(session_id: &str) -> Vec<u32> {
+    TERMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|term| term.session_id == session_id)
+        .filter_map(|term| lock(&term.inner).running.as_ref().and_then(|r| r.pid))
+        .collect()
+}
+
 /// How many of the session's terminals have work of their own running —
 /// sleep's blocker list asks before it ends them (#396) — with the identity
 /// behind that count: descendant pids and tracked command ids, sorted, for
