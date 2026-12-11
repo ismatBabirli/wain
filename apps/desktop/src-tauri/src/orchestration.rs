@@ -4081,6 +4081,9 @@ pub async fn nudge_bot(
     if task.status == store::SessionStatus::InProgress || judged.is_some_and(|m| m != task.modified) {
         return Ok(false);
     }
+    if crate::stalls::waits_on_child(&task).await {
+        return Ok(false);
+    }
     let chat = bots::bot_chat_of(&task).await;
     let owed = chat.is_none() && crate::remote_reports::owed(&session_id).await;
     let bot = chat.as_ref().map(|c| (c.session_id.clone(), c.harness));
@@ -4090,6 +4093,12 @@ pub async fn nudge_bot(
         Some(chat) if chat.session_id != task.session_id => store::live_ancestor(&task).await?.or(Some(chat.clone())),
         _ => chat,
     };
+    // The parent task already receives its child's reports.
+    if problem.is_none() && ready.is_none()
+        && to.as_ref().zip(bot.as_ref()).is_some_and(|(to, (chat, _))| &to.session_id != chat)
+    {
+        return Ok(false);
+    }
     let Some(route) = nudge_route(&task, to.as_ref(), owed) else { return Ok(false) };
     // The server judges stalls itself now (#1259), and an older app still
     // nudges beside it: whichever asks second is told it went.

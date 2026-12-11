@@ -171,22 +171,66 @@ describe("stalledTasks", () => {
   it("reads a need only where the bot wrote it since the task moved", () => {
     const stall = (need?: { text: string; at: string }) =>
       stalledTasks([row("a", {}, { need })], () => undefined, new Map(), T0 + STALL_MS, fresh)[0];
-    expect(onCard(stall())).toBe(true);
+    expect(onCard(stall())).toBe(false);
     expect(needLine(stall())).toBeUndefined();
+    expect(onCard(stall({ text: "Pick one", at: new Date(T0 + 1000).toISOString() }))).toBe(true);
     expect(needLine(stall({ text: "Pick one", at: new Date(T0 + 1000).toISOString() }))).toBe("Pick one");
-    expect(needLine(stall({ text: "Pick one", at: new Date(T0 - 1000).toISOString() }))).toBeUndefined();
+    expect(onCard(stall({ text: "Pick one", at: new Date(T0 - 1000).toISOString() }))).toBe(false);
+    expect(onCard(stall({ text: " ", at: new Date(T0).toISOString() }))).toBe(false);
     expect(onCard(stalledTasks([row("a")], () => pr(), new Map(), T0 + STALL_MS, fresh)[0])).toBe(true);
     expect(onCard(stalledTasks([row("a")], () => pr({ mergeable: "CONFLICTING" }), new Map(), T0, fresh)[0])).toBe(false);
   });
 
   it("counts the card's rows alone: no fix, nothing dismissed", () => {
-    const rows = [row("a"), row("b"), row("c")];
+    const need = { need: { text: "Choose an option", at: new Date(T0).toISOString() } };
+    const rows = [row("a", {}, need), row("b"), row("c"), row("e")];
     const prs: Record<string, PrMark> = { b: pr({ mergeable: "CONFLICTING" }), c: pr({ checksState: "FAILING" }) };
-    const stalls = stalledTasks([...rows, row("d")], (r) => prs[r.item.sessionId], new Map(), T0 + STALL_MS, fresh);
-    expect(stalls).toHaveLength(4);
-    const waiting = stalls.filter((s) => s.kind === "waiting");
-    expect(cardRows(stalls, []).map((s) => s.row.item.sessionId)).toEqual(["a", "d"]);
-    expect(cardRows(stalls, [waiting[0].key])).toEqual([waiting[1]]);
+    const stalls = stalledTasks([...rows, row("d", {}, need)], (r) => prs[r.item.sessionId], new Map(), T0 + STALL_MS, fresh);
+    expect(stalls).toHaveLength(5);
+    const shown = cardRows(stalls, []);
+    expect(shown.map((s) => s.row.item.sessionId)).toEqual(["a", "d"]);
+    expect(cardRows(stalls, [shown[0].key])).toEqual([shown[1]]);
+  });
+
+  it("holds the parent of a working hidden tester even when the server judged the tester", () => {
+    const task = row("task");
+    const unrelated = row("unrelated");
+    const now = T0 + 3 * STALL_MS;
+    for (const activity of [{ busy: true }, { background: true }, { asking: true }]) {
+      const tester = row("tester", activity, { parentSessionId: "task", hidden: true });
+      const stalls = stalledTasks([task, tester, unrelated], () => undefined, new Map(), now, fresh, new Set(["tester"]));
+      expect(stalls.map((s) => s.row.item.sessionId)).toEqual(["unrelated"]);
+    }
+  });
+
+  it("holds a parent for a recent child report and shows its action after the report lands", () => {
+    const done = T0 + 4 * STALL_MS;
+    const child = row("child", {}, { parentSessionId: "task", modified: new Date(done).toISOString() });
+    const judge = (task: CrewRow, now: number) => stalledTasks([task, child], () => undefined, new Map(), now, fresh);
+    expect(judge(row("task"), done + STALL_MS - 1)).toEqual([]);
+    const expired = judge(row("task"), done + STALL_MS);
+    expect(expired.map((s) => s.row.item.sessionId)).toEqual(["task"]);
+    expect(cardRows(expired, [])).toEqual([]);
+    const modified = new Date(done + 1).toISOString();
+    const moved = row("task", {}, { modified, need: { at: modified, text: "Confirm the test result" } });
+    expect(cardRows(judge(moved, done + 1 + STALL_MS), []).map(needLine)).toEqual(["Confirm the test result"]);
+  });
+
+  it("judges a child with a real need or PR after filtering generic child stalls", () => {
+    const task = row("task");
+    const child = (id: string, need?: SessionIndexItem["need"]) => row(id, {}, { parentSessionId: "task", need });
+    const ask = child("ask", { text: "Choose a device", at: new Date(T0).toISOString() });
+    const marks: Record<string, PrMark> = { fix: pr({ mergeable: "CONFLICTING" }), merge: pr() };
+    const stalls = stalledTasks(
+      [task, child("idle"), ask, child("fix"), child("merge")],
+      (row) => marks[row.item.sessionId],
+      new Map(),
+      T0 + STALL_MS,
+      fresh,
+      new Set(["task"]),
+    );
+    expect(stalls.map((s) => s.kind)).toEqual(["waiting", "fix", "ready"]);
+    expect(cardRows(stalls, []).map((s) => s.row.item.sessionId)).toEqual(["ask", "merge"]);
   });
 
   it("hands each stall to the banner once", () => {

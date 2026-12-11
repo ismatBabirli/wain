@@ -2,8 +2,8 @@
 //! bot's server so every client draws the same card (#1259).
 //!
 //! The rules are the desktop's `stalledTasks`, moved here whole: a task idle on
-//! the reader for [`STALL_MS`], or whose PR has been able to land for as long,
-//! is a card row; a PR the task can mend is the bot's alone, nudged at once on
+//! the reader for [`STALL_MS`] with a current need, or whose PR has been able
+//! to land for as long, is a card row. A PR the task can mend is nudged at once on
 //! a fresh read. Everything the judge reads lives on this server — the index,
 //! the live map clients get in `live_state`, and PR marks this server asks `gh`
 //! for itself — so no client has to be open for the bot to hear of a stall.
@@ -331,11 +331,61 @@ struct Judged<'a> {
     machine: Option<&'a Remote>,
 }
 
+fn working(facts: &TaskFacts) -> bool {
+    facts.busy || facts.background || facts.asking || facts.item.continue_pending()
+}
+
+/// A recent child turn can still be delivering its report. Allow one stall
+/// interval for delivery so a missing report cannot hold its parent forever.
+fn waiting_on_children<'a>(
+    tasks: impl Iterator<Item = &'a TaskFacts> + Clone,
+    now: i64,
+) -> HashSet<&'a str> {
+    let by_id: HashMap<_, _> = tasks.clone().map(|f| (f.item.session_id.as_str(), &f.item)).collect();
+    let live = by_id.keys().copied().collect();
+    let parent_of = |item: &SessionIndexItem| tree_parent(item, &live).and_then(|id| by_id.get(id).copied());
+    let mut waiting = HashSet::new();
+    for child in tasks {
+        let Some(parent) = parent_of(&child.item) else { continue };
+        let reporting = ms(&child.item.modified).zip(ms(&parent.modified)).is_some_and(|(child, parent)| {
+            child > parent && now.saturating_sub(child) < stall_ms()
+        });
+        if working(child) || reporting {
+            let mut ancestor = Some(parent);
+            while let Some(item) = ancestor {
+                if !waiting.insert(item.session_id.as_str()) {
+                    break;
+                }
+                ancestor = parent_of(item);
+            }
+        }
+    }
+    waiting
+}
+
+/// Rechecks the local tree before accepting a stall nudge from an older client.
+pub async fn waits_on_child(task: &SessionIndexItem) -> bool {
+    let items = store::read_index().await.unwrap_or_default();
+    let children = crew(&items, &[&task.session_id]);
+    if children.is_empty() {
+        return false;
+    }
+    let live = crate::serve::live_flags();
+    let facts: Vec<_> = children
+        .into_iter()
+        .chain(std::iter::once(task))
+        .map(|item| facts_of(item, &live, &HashMap::new(), &HashMap::new()))
+        .collect();
+    waiting_on_children(facts.iter(), now_ms()).contains(task.session_id.as_str())
+}
+
 /// The tasks among `tasks` that have stalled, oldest first. `ready_since` is
 /// the desktop's `readySince`, kept across calls: when each task's PR was seen
 /// turning ready, `0` where it was ready when first seen, `-1` while it is not.
 fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -> Vec<Stall> {
     let mut stalls = Vec::new();
+    let waiting = waiting_on_children(tasks.iter().map(|j| j.facts), now);
+    let ids = tasks.iter().map(|j| j.facts.item.session_id.as_str()).collect();
     for Judged { facts, machine } in tasks {
         let item = &facts.item;
         let id = &item.session_id;
@@ -363,7 +413,7 @@ fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -
         }
         // Not judged until its repo has been read: unread, a ready PR looks
         // like a task idle on the reader.
-        if !facts.pr_known || facts.busy || facts.background || facts.asking || item.aside || item.continue_pending() {
+        if !facts.pr_known || working(facts) || item.aside || waiting.contains(id.as_str()) {
             continue;
         }
         // A merge elsewhere drops every open PR there to unknown for a poll.
@@ -375,12 +425,13 @@ fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -
         }
         let touched = ms(&item.modified).unwrap_or(now);
         let offline = machine.is_some_and(|m| m.offline);
+        let need = need_line(item);
         let row = |kind, since, key: String, checking| StallRow {
             key,
             kind,
             checking,
             since,
-            need: need_line(item),
+            need: need.clone(),
             pr: pr.cloned(),
             item: item.clone(),
             machine: machine.map(|m| m.name.clone()),
@@ -403,18 +454,26 @@ fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -
                 stalls.push(Stall { row: row(StallKind::Waiting, touched, key, false), fix: Some((status, problem)) });
             }
         } else if idle {
-            let key = format!("{id}:waiting:{}", item.modified);
-            stalls.push(Stall { row: row(StallKind::Waiting, touched, key, false), fix: None });
+            let nested = tree_parent(item, &ids).is_some_and(|p| ids.contains(p));
+            if need.is_some() || !nested {
+                let key = format!("{id}:waiting:{}", item.modified);
+                stalls.push(Stall { row: row(StallKind::Waiting, touched, key, false), fix: None });
+            }
         }
     }
     stalls.sort_by_key(|s| s.row.since);
     stalls
 }
 
+/// A generic idle stall stays with the bot until it has an action for the reader.
+fn on_card(stall: &Stall) -> bool {
+    stall.fix.is_none() && (stall.row.kind == StallKind::Ready || stall.row.need.is_some())
+}
+
 /// What the bot wrote the reader needs, written since the task last moved.
 fn need_line(item: &SessionIndexItem) -> Option<String> {
     let need = item.need.as_ref()?;
-    (ms(&need.at)? >= ms(&item.modified)?).then(|| need.text.clone())
+    (!need.text.trim().is_empty() && ms(&need.at)? >= ms(&item.modified)?).then(|| need.text.clone())
 }
 
 // ── nudges ────────────────────────────────────────────────────────────────────
@@ -1018,7 +1077,7 @@ async fn pass(sink: &Sink) {
                 due_nudges.push((s.clone(), machine));
             }
         }
-        let rows: Vec<StallRow> = stalls.into_iter().filter(|s| s.fix.is_none()).map(|s| s.row).collect();
+        let rows: Vec<StallRow> = stalls.into_iter().filter(on_card).map(|s| s.row).collect();
         let count = tasks.iter().filter(|t| !t.aside).count() as u32;
         let judged = judged.iter().map(|j| j.facts.item.session_id.clone()).collect();
         cards.push(BotStalls { bot_id: bot.id.clone(), chat_id: chat_id.clone(), rows, tasks: count, fixes: Vec::new(), judged });
@@ -1211,6 +1270,67 @@ mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].row.kind, StallKind::Waiting);
         assert_eq!(s[0].row.key, format!("a:waiting:{T0}"));
+        assert!(!on_card(&s[0]));
+    }
+
+    #[test]
+    fn a_working_tester_holds_its_ancestors() {
+        let task = facts(item("task", T0), None);
+        let mut sub = facts(item("sub", T0), None);
+        sub.item.parent_session_id = Some("task".into());
+        let mut tester = facts(item("tester", T0), None);
+        tester.item.parent_session_id = Some("sub".into());
+        tester.item.hidden = true;
+        tester.busy = true;
+        let unrelated = facts(item("unrelated", T0), None);
+
+        let stalls = judge(&[task, sub, tester, unrelated], &mut HashMap::new(), at(10));
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].row.item.session_id, "unrelated");
+    }
+
+    #[test]
+    fn a_recent_child_report_holds_the_parent_until_it_moves_or_the_window_expires() {
+        let mut task = facts(item("task", T0), None);
+        let mut child = facts(item("child", "2026-01-01T00:05:00Z"), None);
+        child.item.parent_session_id = Some("task".into());
+
+        assert!(judge(&[task.clone(), child.clone()], &mut HashMap::new(), at(6)).is_empty());
+        let stalls = judge(&[task.clone(), child.clone()], &mut HashMap::new(), at(7));
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].row.item.session_id, "task");
+        assert!(!on_card(&stalls[0]));
+
+        task.item.modified = "2026-01-01T00:06:00Z".into();
+        task.item.need = Some(store::TaskNeed { text: "Confirm the test result".into(), at: task.item.modified.clone() });
+        let stalls = judge(&[task, child], &mut HashMap::new(), at(8));
+        assert_eq!(stalls.len(), 1);
+        assert_eq!(stalls[0].row.item.session_id, "task");
+        assert!(on_card(&stalls[0]));
+    }
+
+    #[test]
+    fn an_idle_child_keeps_its_explicit_need_and_pr_actions() {
+        let task = facts(item("task", T0), None);
+        let child = |id, pr| {
+            let mut item = item(id, T0);
+            item.parent_session_id = Some("task".into());
+            facts(item, pr)
+        };
+        let mut ask = child("ask", None);
+        ask.item.need = Some(store::TaskNeed { text: "Choose a device".into(), at: T0.into() });
+        let input = [
+            task,
+            child("idle", None),
+            ask,
+            child("fix", Some(mark(7, "CONFLICTING", "DIRTY", PrChecksState::Clear))),
+            child("merge", Some(mark(8, "MERGEABLE", "CLEAN", PrChecksState::Clear))),
+        ];
+        let stalls = judge(&input, &mut HashMap::new(), at(10));
+        let shown: Vec<_> = stalls.iter().filter(|s| on_card(s)).map(|s| s.row.item.session_id.as_str()).collect();
+        assert_eq!(shown, ["ask", "merge"]);
+        assert!(stalls.iter().any(|s| s.row.item.session_id == "fix" && s.fix.is_some()));
+        assert!(!stalls.iter().any(|s| s.row.item.session_id == "idle"));
     }
 
     #[test]
