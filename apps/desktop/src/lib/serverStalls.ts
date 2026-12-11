@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 
 import type { CrewRow } from "@/lib/crew";
-import type { Stall } from "@/lib/stalled";
+import { waitingOnChildren, type Stall } from "@/lib/stalled";
 import { prRepoSlug } from "@/lib/pr";
 import { invoke, listen, qualifyPaths, qualifyRecord, serverOfPath, type ServerId } from "@/lib/transport";
 import type { BotStalls, SessionIndexItem, StallRow } from "@/types/events";
@@ -90,10 +90,12 @@ export function useServerStalls(): ReadonlyMap<ServerId, BotStalls[] | null> {
 /// pass behind and the card clears the moment a task moves. A task on a
 /// machine this app holds no connection to is drawn from what the bot's
 /// server said, with nothing to open.
-export function serverCard(card: BotStalls | undefined, rows: readonly CrewRow[], server: ServerId): Stall[] {
+export function serverCard(card: BotStalls | undefined, rows: readonly CrewRow[], server: ServerId, now: number): Stall[] {
   const held = new Map(rows.map((r) => [r.item.sessionId, r]));
+  const waiting = waitingOnChildren(rows, now);
   return (card?.rows ?? []).flatMap((r): Stall[] => {
     const own = held.get(r.item.sessionId);
+    if (waiting.has(r.item.sessionId)) return [];
     if (own && (own.item.modified !== r.item.modified || own.busy || own.asking)) return [];
     const row = own ?? farRow(r, server);
     // An older server judged before dismissal filtering: a PR this task put

@@ -269,7 +269,7 @@ export default function RightPanel({
         open ? "flex" : "hidden",
       )}
     >
-      {handle}
+      {open && handle}
       <div
         // `overflow-hidden` for the reason the app header carries it: this
         // pane can be dragged narrow, and what runs out of room has to clip

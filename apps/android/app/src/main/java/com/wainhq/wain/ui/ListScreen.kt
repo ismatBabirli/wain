@@ -1,6 +1,7 @@
 package com.wainhq.wain.ui
 
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -16,6 +17,7 @@ import kotlin.math.roundToInt
 import com.wainhq.wain.store.offline
 import com.wainhq.wain.store.cloudMachine
 import com.wainhq.wain.store.chatSetting
+import com.wainhq.wain.store.sleep
 import androidx.compose.material.icons.outlined.Circle
 import com.wainhq.wain.wire.decodeList
 import com.wainhq.wain.store.DraftItem
@@ -122,6 +124,33 @@ fun ListScreen(list: LazyListState, nav: TabNav, sheets: TabSheets, machineButto
     val openSettings = nav.openSettings
     val addServer = nav.addServer
     val store = LocalStore.current
+    // What a sleep stopped (#396), said once where the reader slept it.
+    store.sleepNote?.let { note ->
+        AlertDialog(
+            onDismissRequest = { store.sleepNote = null },
+            containerColor = Wain.card,
+            title = { Text("Session asleep", style = Wain.Font.headline) },
+            text = { Text(note, style = Wain.Font.subhead.copy(color = Wain.secondary)) },
+            confirmButton = { TextButton({ store.sleepNote = null }) { Text("OK", color = Wain.secondary) } },
+        )
+    }
+    // What sleep would stop, asked before anything is interrupted (#396).
+    store.sleepAsk?.let { (askKey, ask) ->
+        val (blocked, token) = ask
+        AlertDialog(
+            onDismissRequest = { store.sleepAsk = null },
+            containerColor = Wain.card,
+            title = { Text("Sleep this session?", style = Wain.Font.headline) },
+            text = { Text(blocked.joinToString("\n"), style = Wain.Font.subhead.copy(color = Wain.secondary)) },
+            confirmButton = {
+                TextButton({
+                    store.sleepAsk = null
+                    store.scope.launch { store.sleep(askKey, confirmedToken = token) }
+                }) { Text("Sleep anyway", color = Wain.destructive) }
+            },
+            dismissButton = { TextButton({ store.sleepAsk = null }) { Text("Keep awake", color = Wain.secondary) } },
+        )
+    }
     val scope = rememberCoroutineScope()
     var settled by rememberSaveable { mutableStateOf(false) }
     var drafts by rememberSaveable { mutableStateOf(false) }
@@ -498,6 +527,7 @@ private fun SessionRow(rows: List<ListRow>, i: Int, muted: Boolean, longPress: (
         "Running".takeIf { running },
         "Finished".takeIf { finished },
         "unread replies".takeIf { unread },
+        "Asleep".takeIf { item.sleeping == true },
     ).joinToString(", ")
     val status = if (state.isEmpty()) Modifier else Modifier.semantics { stateDescription = state }
     val title: @Composable (Modifier) -> Unit = { modifier ->
@@ -508,6 +538,9 @@ private fun SessionRow(rows: List<ListRow>, i: Int, muted: Boolean, longPress: (
             )
             if (store.cloudMachine(row.key.server) != null) {
                 Icon(Icons.Outlined.Cloud, "Cloud", Modifier.padding(start = 5.dp).size(14.dp), tint = Wain.tertiary)
+            }
+            if (item.sleeping == true) {
+                Icon(Icons.Outlined.DarkMode, "Asleep", Modifier.padding(start = 5.dp).size(13.dp), tint = Wain.tertiary)
             }
         }
     }

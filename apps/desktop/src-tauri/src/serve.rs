@@ -119,35 +119,6 @@ pub fn frame_in(message: Message) -> Option<String> {
 /// would leave a transcript wrong with nothing to say so.
 const EVENT_BACKLOG: usize = 4096;
 
-/// A reply this large leaves its parse and its JSON freed but held in glibc's
-/// arenas: ~280MB resident after a 40MB transcript read.
-const TRIM_AFTER: usize = 1 << 20;
-
-/// How long after the last large reply the heap is trimmed. A scroll up a
-/// transcript is a burst of pages, and a trim after each made paging 25% slower.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-const TRIM_QUIET: std::time::Duration = std::time::Duration::from_secs(1);
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-static LARGE_REPLIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Hands freed heap back to the OS once no large reply has gone out for
-/// [`TRIM_QUIET`]. glibc keeps what a worker thread's arena frees.
-fn give_back_memory_soon() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        use std::sync::atomic::Ordering::Relaxed;
-        let this = LARGE_REPLIES.fetch_add(1, Relaxed) + 1;
-        tokio::spawn(async move {
-            tokio::time::sleep(TRIM_QUIET).await;
-            if LARGE_REPLIES.load(Relaxed) == this {
-                // SAFETY: malloc_trim only walks glibc's own arenas, under their locks.
-                let _ = tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) }).await;
-            }
-        });
-    }
-}
-
 /// How long a connection may take to prove itself — the `/file` head, or the
 /// handshake plus hello — before it is dropped. Everything before the token is
 /// checked is somebody unknown spending this process's memory.
@@ -710,6 +681,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::terminal::start(sink.clone()).await;
     #[cfg(unix)]
     tokio::spawn(crate::session_processes::run());
+    tokio::spawn(crate::local_servers::run_leftover_retry());
     tokio::spawn(crate::session::run_cleanup(sink.clone()));
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
@@ -721,6 +693,8 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::org_link::keep_alive(sink.clone());
     tokio::spawn(crate::bots::compact::run(sink.clone()));
     tokio::spawn(crate::harness::opencode::service::run());
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    tokio::spawn(crate::heap::keep_trimmed());
     // A Linux `wain-serve` fetches its own browser and ffmpeg (#169), so a
     // first install and every update, both a start, have them before an agent
     // asks. One task, so one download at a time. The Linux app's server has
@@ -1921,7 +1895,11 @@ async fn connection(
     let hello = serde_json::from_str::<Hello>(&hello).ok();
     let deflate = hello.as_ref().is_some_and(|h| h.deflate);
     write.send(Message::text(welcome.to_string())).await?;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let len = snapshot.len();
     write.send(frame_out(snapshot, deflate)).await?;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    crate::heap::sent(len);
 
     // Replies come back from concurrent tasks, so one writer owns the socket.
     let (replies, mut outgoing) = mpsc::unbounded_channel::<String>();
@@ -1964,13 +1942,13 @@ async fn connection(
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
             };
-            let big = frame.len() >= TRIM_AFTER;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            let len = frame.len();
             if write.send(frame_out(frame, deflate)).await.is_err() {
                 break;
             }
-            if big {
-                give_back_memory_soon();
-            }
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            crate::heap::sent(len);
         }
         write.close().await.ok();
     });
@@ -2476,6 +2454,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             &session_id, Some(crate::bots::Act::Stopped), &sink.clone(), crate::interrupt_session(&session_id, sink),
         ).await;
         stop_task(session_id: String, task_id: String) => crate::stop_task(&session_id, &task_id).await;
+        sleep_session(session_id: String, blocked_token: Option<String>) => crate::sleep_session(&session_id, blocked_token, sink).await;
+        wake_session(session_id: String) => crate::wake_session(&session_id, sink).await;
         switch_agent(
             session_id: String, harness: Harness, model: ModelId, effort: Option<Effort>,
             permission_mode: ApprovalPolicy, fast: bool,
@@ -2715,6 +2695,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Servers listening on *this* machine, which is the one a forwarded
         // port reaches.
         list_local_servers(session_id: String) => crate::local_servers::list_local_servers(session_id).await;
+        list_leftover_servers() => crate::local_servers::list_leftover_servers().await;
+        stop_leftover_server(pid: u32, port: u16, process: String, cwd: Option<String>, born: Option<String>) => crate::local_servers::stop_leftover_server(pid, port, process, cwd, born).await;
         share_port(session_id: String, port: u16) => crate::share::share_port(session_id, port).await;
         stop_share(session_id: String, port: u16) => ok(crate::share::stop_share(session_id, port));
         share_ready() => ok(crate::share::share_ready().await);
@@ -3173,6 +3155,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_island_is_handed_the_apps_links() {
+        // The host list is the process's, as the tests offering a host know:
+        // a call made while one is registered here waits on an answer nobody
+        // is left to give, with no timeout on this path.
+        let _one = HOSTING.lock().await;
         assert!(island_links(false).await.is_err());
         assert_eq!(island_links(true).await, Ok(json!([])), "no app connected is no links");
     }

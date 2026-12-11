@@ -363,12 +363,12 @@ fun TerminalRunRow(run: Item.Terminal) {
         when {
             !run.ended -> RunningRing(13.dp)
             run.stopped -> Icon(Icons.Outlined.StopCircle, null, Modifier.size(14.dp), tint = Wain.secondary)
-            (run.exitCode ?: 0) != 0 -> Icon(Icons.Filled.Error, null, Modifier.size(14.dp), tint = Wain.destructive)
+            run.failed != null || (run.exitCode ?: 0) != 0 -> Icon(Icons.Filled.Error, null, Modifier.size(14.dp), tint = Wain.destructive)
             else -> Icon(Icons.Outlined.CheckCircle, null, Modifier.size(14.dp), tint = Wain.secondary)
         }
-        Text(if (!run.ended) "Running" else if (run.stopped) "Stopped" else "Ran", style = Wain.Font.footnote.copy(color = Wain.secondary))
+        Text(if (!run.ended) "Running" else if (run.stopped) "Stopped" else if (run.failed != null) "Never ran" else "Ran", style = Wain.Font.footnote.copy(color = Wain.secondary))
         Text(run.command, Modifier.weight(1f, fill = false), style = Wain.Font.code, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
-        val exit = run.exitCode?.takeIf { it != 0 }?.let { " · exit $it" }.orEmpty()
+        val exit = run.failed?.let { " · $it" } ?: run.exitCode?.takeIf { it != 0 }?.let { " · exit $it" }.orEmpty()
         Text("in ${run.terminal}$exit${if (open != null) " ·" else ""}", style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1)
         if (open != null) Text("Open", style = Wain.Font.footnoteStrong)
     }

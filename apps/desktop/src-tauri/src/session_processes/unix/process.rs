@@ -11,6 +11,13 @@ pub(super) struct Identity {
     born: u64,
 }
 
+impl Identity {
+    /// The kernel birth stamp, for a caller re-verifying a pid it recorded.
+    pub(super) fn born(&self) -> u64 {
+        self.born
+    }
+}
+
 pub(super) struct Process {
     pub(super) identity: Identity,
     pub(super) sid: u32,
@@ -155,6 +162,17 @@ pub(super) fn signal(p: Identity, sid: u32, how: i32) -> bool {
         return false;
     }
     os::signal(p, sid, how)
+}
+
+/// Signals the process `pid` only if it is still the one `born` describes,
+/// with the identity check inside the signal path itself (audit token on
+/// macOS, pidfd on Linux) rather than a caller-side check-then-kill race.
+pub(super) fn signal_birth(pid: u32, born: u64, how: i32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let Some(p) = read(pid) else { return false };
+    p.identity.born == born && signal(p.identity, p.sid, how)
 }
 
 /// Whether this host can signal a descendant by its kernel identity.

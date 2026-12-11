@@ -702,7 +702,7 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         Request::SendMessage(send) => Some(send.session_id.clone()),
         _ => None,
     };
-    let mut forward = elsewhere::prepare(request).await?;
+    let mut forward = elsewhere::prepare_for_machine(request, placing).await?;
     // Named, so the answer the bot's server keeps for it is collected here
     // (#1463). With no sender the far side refuses it, as a local ask is.
     if asks_bot.is_some() && forward.sender.is_some() {
@@ -1367,7 +1367,12 @@ pub(crate) mod elsewhere {
     /// Fills in what only this machine's index knows before a request leaves:
     /// the caller and sender carried whole, a session `--base` turned into the
     /// branch it names, and the project's `origin`.
-    pub async fn prepare(mut request: Request) -> Result<Forward> {
+    pub async fn prepare(request: Request) -> Result<Forward> {
+        prepare_for_machine(request, false).await
+    }
+
+    /// Hosted tasks use the same project key as the machine picker.
+    pub(super) async fn prepare_for_machine(mut request: Request, hosted: bool) -> Result<Forward> {
         let mut forward = Forward::default();
         let mut project = None;
         match &mut request {
@@ -1429,7 +1434,11 @@ pub(crate) mod elsewhere {
             _ => {}
         }
         if let Some(path) = project {
-            forward.origin = crate::git::origin(&path).await;
+            forward.origin = if hosted {
+                crate::git::shared_remote(&path).await
+            } else {
+                crate::git::origin(&path).await
+            };
         }
         forward.line = encode_line(&Envelope::new(request))?.trim_end().to_string();
         Ok(forward)
@@ -2926,16 +2935,23 @@ pub async fn auto_merge_card(
     // A card its own task put away is hidden and counts for neither.
     let mut otherVisible = false;
     for session in &sessions {
-        let events = store::list_session_events(&session.session_id).await?;
-        for e in &events {
-            let crate::events::AgentEventPayload::MergeCard { url: u, task_id: t, .. } = &e.payload else { continue };
-            if *u != url { continue; }
-            let hidden = match CardTask::find(t).await? {
+        let mut owners = Vec::new();
+        store::visit_log_events(&session.session_id, br#""merge_card""#, |event| {
+            if let crate::events::AgentEventPayload::MergeCard { url: posted, task_id: owner, .. } = event.payload {
+                if posted == url {
+                    owners.push(owner);
+                }
+            }
+            true
+        })
+        .await?;
+        for owner in owners {
+            let hidden = match CardTask::find(&owner).await? {
                 Some(owner) => owner.row.dismissed_prs.iter().any(|d| d.url == url),
                 None => false,
             };
             if hidden { continue; }
-            if *t == task_id {
+            if owner == task_id {
                 return Ok(Some(chat.session_id.clone()));
             }
             otherVisible = true;
@@ -4071,11 +4087,14 @@ pub async fn nudge_bot(
         // A sub-task started on a machine further on: its own server nudges it.
         return forward_nudge(&session_id, problem, ready, judged).await;
     };
-    if task.status == store::SessionStatus::InProgress || judged.is_some_and(|m| m != task.modified) {
+    if task.archived || task.status == store::SessionStatus::InProgress || judged.is_some_and(|m| m != task.modified) {
         return Ok(false);
     }
-    let chat = bots::bot_chat_of(&task).await;
-    let owed = chat.is_none() && crate::remote_reports::owed(&session_id).await;
+    if crate::stalls::waits_on_child(&task).await? {
+        return Ok(false);
+    }
+    let chat = bots::try_bot_chat_of(&task).await?;
+    let owed = chat.is_none() && crate::remote_reports::owes_report(&task).await?;
     let bot = chat.as_ref().map(|c| (c.session_id.clone(), c.harness));
     // A sub-task's nudge goes where its reports do: the task that started it
     // while that is live, else the nearest live session above it.
@@ -4083,22 +4102,29 @@ pub async fn nudge_bot(
         Some(chat) if chat.session_id != task.session_id => store::live_ancestor(&task).await?.or(Some(chat.clone())),
         _ => chat,
     };
+    // The parent task already receives its child's reports.
+    if problem.is_none() && ready.is_none()
+        && to.as_ref().zip(bot.as_ref()).is_some_and(|(to, (chat, _))| &to.session_id != chat)
+    {
+        return Ok(false);
+    }
     let Some(route) = nudge_route(&task, to.as_ref(), owed) else { return Ok(false) };
-    // The server judges stalls itself now (#1259), and an older app still
-    // nudges beside it: whichever asks second is told it went.
+    // An older app can nudge beside the judge, so a sender claims the mark first.
     let mark = crate::stalls::nudge_mark(&task, problem.as_deref(), ready);
-    if !crate::stalls::claim_nudge(&mark).await {
-        return Ok(true);
+    match crate::stalls::claim_nudge(&mark).await? {
+        crate::stalls::NudgeClaim::Claimed => {}
+        crate::stalls::NudgeClaim::AlreadySent => return Ok(true),
+        crate::stalls::NudgeClaim::InFlight => return Ok(false),
     }
     // Only a bot's own task is triaged: a sub-task's nudge goes to the task
     // above it, which is no user, and a remote bot's harness is not known here.
     let triage = to.as_ref().zip(bot).filter(|(to, (chat, _))| &to.session_id == chat).map(|(_, (_, harness))| harness);
     let sent = send_nudge(&task, problem, ready, route, triage, &sink).await;
     match sent {
-        Ok(()) => crate::stalls::note_nudged(mark).await,
-        Err(_) => crate::stalls::release_nudge(&mark).await,
+        Ok(true) => crate::stalls::note_nudged(mark).await,
+        Ok(false) | Err(_) => crate::stalls::release_nudge(&mark).await,
     }
-    sent.map(|()| true).map_err(Into::into)
+    sent.map_err(Into::into)
 }
 
 /// [`nudge_bot`] for a task this server tracks on another machine rather than
@@ -4133,7 +4159,7 @@ async fn send_nudge(
     route: NudgeRoute,
     triage: Option<Harness>,
     sink: &Sink,
-) -> Result<()> {
+) -> Result<bool> {
     let session_id = task.session_id.clone();
     // A need written while the PR waited on review would outlive the review
     // on the ready row, since approving a PR does not move its task.
@@ -4144,7 +4170,7 @@ async fn send_nudge(
     // A problem is the task's to mend, which only the bot can ask of it.
     if let (None, Some(harness)) = (&problem, triage) {
         if spared_by_triage(task, harness, ready, sink).await {
-            return Ok(());
+            return Ok(true);
         }
     }
     let idle = idle_since(&task.modified);
@@ -4163,13 +4189,13 @@ async fn send_nudge(
         NudgeRoute::Chat(chat) => {
             let send = SendMessage { session_id: chat, prompt, from_session_id: Some(session_id) };
             send_message(send, None, sink).await?;
+            Ok(true)
         }
         NudgeRoute::Outbox => {
             let parent = task.parent_session_id.as_deref().unwrap_or_default();
-            crate::remote_reports::keep(&session_id, parent, &task.title, prompt).await?;
+            crate::remote_reports::keep(&session_id, parent, &task.title, prompt).await
         }
     }
-    Ok(())
 }
 
 /// Whether the stall triage (`bots::triage`) found the task only waiting on
@@ -4315,9 +4341,7 @@ pub fn report_to_parent(
         if store::tree_parent(&child).await?.is_none() {
             // A bot's task started from another machine: its bot's server
             // collects this, since this one rarely holds a way back to it.
-            if crate::remote_reports::owed(&child_id).await {
-                crate::remote_reports::keep(&child_id, &parent_id, &child.title, text).await?;
-            }
+            crate::remote_reports::keep(&child_id, &parent_id, &child.title, text).await?;
             return Ok(());
         }
         if !crate::bots::in_bot_tree(&child).await {
@@ -4327,24 +4351,24 @@ pub fn report_to_parent(
         // nearest live session above it, up to the bot's chat.
         let Some(to) = store::live_ancestor(&child).await? else { return Ok(()) };
         let Some(from) = sender(Some(&child_id)).await else { return Ok(()) };
-        deliver_report(to.session_id, text, from, app).await
+        deliver_report(to.session_id, text, from, app).await.map(drop)
     })
 }
 
 /// A task's report into the bot chat `parent_id`, from this machine's task or
 /// one collected from another (#958). The same path as `wain session send`, so
-/// the bot sees it exactly as it would a message the task sent itself.
+/// the bot sees it as a message from the task. False if the chat already closed.
 pub fn deliver_report(
     parent_id: String,
     text: String,
     from: MessageSender,
     app: Sink,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send>> {
     Box::pin(async move {
         // A settled parent — a task put away, or a chat an older build settled —
         // takes no more reports: sending would resume a conversation the reader closed.
         if store::get_session_index_item(&parent_id).await?.is_none_or(|p| p.archived) {
-            return Ok(());
+            return Ok(false);
         }
         let send = SendMessage { session_id: parent_id.clone(), prompt: text, from_session_id: Some(from.session_id.clone()) };
         send_message(send, Some(from), &app).await?;
@@ -4355,7 +4379,7 @@ pub fn deliver_report(
         if store::get_session_index_item(&parent_id).await?.is_some_and(|p| p.archived) {
             manager().settle(&parent_id).await?;
         }
-        Ok(())
+        Ok(true)
     })
 }
 

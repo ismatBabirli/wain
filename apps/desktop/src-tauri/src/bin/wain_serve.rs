@@ -5,6 +5,8 @@
 const DEFAULT_PORT: u16 = wain_proto::SERVE_PORT;
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    ade_lib::heap::tune();
     // What `wain update` compares the installer's pick against, since beside
     // the Mac app the `wain` next to this one no longer says what it is.
     if std::env::args().nth(1).as_deref() == Some("--version") {

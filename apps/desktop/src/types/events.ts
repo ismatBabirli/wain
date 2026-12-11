@@ -532,7 +532,12 @@ exitCode: number | null,
 /**
  * Stopped from Wain or with Ctrl-C.
  */
-stopped?: boolean, stoppedBy?: string, } | { "type": "repo_changed", pullRequest: boolean, } | { "type": "model_request_started" } | { "type": "context_compaction_started" } | { "type": "api_retry", attempt: number, maxRetries: number,
+stopped?: boolean, stoppedBy?: string,
+/**
+ * The command never started (its write was discarded, or the
+ * shell skipped the line): why, so its row does not read "Ran".
+ */
+failed?: string, } | { "type": "repo_changed", pullRequest: boolean, } | { "type": "model_request_started" } | { "type": "context_compaction_started" } | { "type": "api_retry", attempt: number, maxRetries: number,
 /**
  * HTTP status, where the harness knew one. 529 (overloaded) and 500
  * are the only two observed.
@@ -2997,6 +3002,16 @@ hidden: boolean,
  */
 aside: boolean,
 /**
+ * Put to sleep by the reader (#396): agent, terminals and the processes
+ * the session started are stopped, the conversation and worktree kept.
+ * History reads as usual without waking it; any send clears it, resuming
+ * the same conversation through the ordinary path. Independent of
+ * `archived`: a settled session asleep stays asleep when unsettled.
+ *
+ * `#[serde(default)]`: an entry written before the field reads as awake.
+ */
+sleeping: boolean,
+/**
  * When the server sends this session `continue`, RFC3339 — set when a
  * turn dies on the usage limit, cleared by any send or once it fires. On
  * the index rather than in memory so a server restart re-arms it
@@ -3223,6 +3238,16 @@ hidden: boolean,
  */
 aside: boolean,
 /**
+ * Put to sleep by the reader (#396): agent, terminals and the processes
+ * the session started are stopped, the conversation and worktree kept.
+ * History reads as usual without waking it; any send clears it, resuming
+ * the same conversation through the ordinary path. Independent of
+ * `archived`: a settled session asleep stays asleep when unsettled.
+ *
+ * `#[serde(default)]`: an entry written before the field reads as awake.
+ */
+sleeping: boolean,
+/**
  * When the server sends this session `continue`, RFC3339 — set when a
  * turn dies on the usage limit, cleared by any send or once it fires. On
  * the index rather than in memory so a server restart re-arms it
@@ -3337,6 +3362,22 @@ argumentHint: string,
  * Other names that reach the same command. Absent on most.
  */
 aliases: Array<string>, };
+
+/**
+ * What a sleep or a wake did (#396): the entry as written, and one line per
+ * thing sleep stopped, for a client to show. `stopped` is empty on a wake,
+ * and on a sleep that found nothing running.
+ *
+ * A sleep asked for while work is live and not confirmed answers with
+ * `blocked` instead — one line per thing sleep would stop — and stops
+ * nothing. The client explains those lines and only then repeats the ask
+ * with `blocked_token`, the fingerprint of the blocker list it was shown:
+ * a confirmed ask whose blockers have since changed (the warned turn
+ * ended, another started) answers the new list instead of stopping work
+ * nobody was shown. Nothing is interrupted before the reader has seen
+ * what it costs, specifically.
+ */
+export type SleepOutcome = { sessionId: string, sleeping: boolean, stopped: Array<string>, blocked: Array<string>, blockedToken: string, item: SessionIndexItem | null, };
 
 export type Stage = "connecting" | "finding" | "starting";
 
