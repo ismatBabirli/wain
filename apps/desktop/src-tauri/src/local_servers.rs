@@ -1082,11 +1082,18 @@ pub(crate) async fn snapshot_session_end(session_id: &str) -> SessionEndSnapshot
             descendants: Vec::new(),
         };
     };
-    // Only the session's own tree is exclusively its: for a worktree session
-    // the base project is shared ground where an independently started
-    // server is not this session's to stop. Its project is its cwd whenever
-    // it has no worktree, so one tree covers both shapes.
-    let trees = vec![resolved(Path::new(&item.cwd))];
+    // Only a tree nobody else works in is exclusively this session's. A
+    // worktree session's cwd is its own; a plain session's cwd is the
+    // project root, where the reader's own servers (an IDE `pnpm dev`, a
+    // database) also live — matching those by cwd alone would stop
+    // processes Wain never started, so for them cwd-owned listeners stay
+    // candidates for the review surface instead of an automatic stop.
+    let exclusive = resolved(Path::new(&item.cwd)) != resolved(Path::new(&item.project_path));
+    let trees: Vec<PathBuf> = if exclusive {
+        vec![resolved(Path::new(&item.cwd))]
+    } else {
+        Vec::new()
+    };
     let shared: Vec<PathBuf> = items
         .iter()
         .filter(|i| !i.archived && i.session_id != session_id)

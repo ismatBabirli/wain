@@ -19,6 +19,9 @@ export default function LeftoverServers({ machines }: { machines: ServerId[] }) 
   const server = options.includes(picked) ? picked : LOCAL;
   const [rows, setRows] = useState<LeftoverServer[] | null>(null);
   const [unreachable, setUnreachable] = useState(false);
+  // A server from before this card existed answers "unknown command": it is
+  // connected and has no pending cleanup, so it must not read as unreachable.
+  const [outdated, setOutdated] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -40,14 +43,21 @@ export default function LeftoverServers({ machines }: { machines: ServerId[] }) 
     const seq = ++readSeq.current;
     setRows(null);
     setUnreachable(false);
+    setOutdated(false);
     invoke<LeftoverServer[]>("list_leftover_servers", {}, target)
       .then((found) => {
         if (readSeq.current === seq && serverRef.current === target) {
           setRows(found);
         }
       })
-      .catch(() => {
-        if (readSeq.current === seq && serverRef.current === target) setUnreachable(true);
+      .catch((e) => {
+        if (readSeq.current !== seq || serverRef.current !== target) return;
+        if (String(e).includes("unknown command")) {
+          setRows([]);
+          setOutdated(true);
+        } else {
+          setUnreachable(true);
+        }
       });
   }, [server]);
 
@@ -109,6 +119,13 @@ export default function LeftoverServers({ machines }: { machines: ServerId[] }) 
             icon={<IconTile dim><Server /></IconTile>}
             title="That machine isn't reachable"
             detail="Its cleanup stays pending there until it reconnects."
+            dim
+          />
+        ) : outdated ? (
+          <CardRow
+            icon={<IconTile dim><Server /></IconTile>}
+            title="This server needs an update"
+            detail="It predates leftover cleanup, so it has no list to show."
             dim
           />
         ) : rows === null ? (
