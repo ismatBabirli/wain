@@ -79,8 +79,10 @@ pub mod login;
 /// like success. v43 added `tailscale` on `set_remote_access`: an older app
 /// ignores it and turns the relay on, a public address where a tailnet-only
 /// one was asked for. v44 added caller identity on a settle: an older app
-/// ignores it and can settle the very session that asked.
-pub const PROTOCOL_VERSION: u32 = 44;
+/// ignores it and can settle the very session that asked. v45 added
+/// `visible` on `wain terminal new`/`run`: an older app ignores it and shows
+/// the terminal, which is today's behaviour.
+pub const PROTOCOL_VERSION: u32 = 45;
 
 /// Remote MCP (#863), held out of release builds until Wain accounts (#874)
 /// land (#900). Gates `/mcp`, the assistant commands and the CLI's `assistant`
@@ -202,6 +204,11 @@ impl Request {
             Request::SetBotGroup(_) => 34,
             Request::GithubToken(_) => 37,
             Request::SetChatNotify(_) | Request::ListChatNotify | Request::ForUser(_) => 38,
+            Request::Terminal(t)
+                if matches!(t.action, TerminalAction::New { visible: true, .. } | TerminalAction::Run { visible: true, .. }) =>
+            {
+                45
+            }
             Request::Terminal(_) => 41,
         }
     }
@@ -1156,6 +1163,10 @@ pub enum TerminalAction {
     New {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Work the user explicitly asked to watch or use: shown, not held
+        /// back as routine agent background (#425). Absent on an older CLI.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        visible: bool,
     },
     /// The screen as it stands; with `new`, everything since the agent last
     /// read; with `lines`, the last that many lines of output.
@@ -1179,6 +1190,10 @@ pub enum TerminalAction {
         new: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Work the user explicitly asked to watch or use: shown, not held
+        /// back as routine agent background (#425). Absent on an older CLI.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        visible: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_for: Option<String>,
         #[serde(default)]
@@ -2202,6 +2217,11 @@ mod tests {
             cloud: None,
         });
         assert_eq!(paired_settle.version(), 44);
+        let visible_terminal = Request::Terminal(TerminalRequest {
+            session_id: "s".into(),
+            action: TerminalAction::New { name: None, visible: true },
+        });
+        assert_eq!(visible_terminal.version(), 45);
         let newest = old
             .iter()
             .chain(&drafts)
@@ -2226,7 +2246,7 @@ mod tests {
             .chain(&notify)
             .chain([&sized, &terminal])
             .chain(&cloud)
-            .chain([&several, &tailnet, &paired_settle])
+            .chain([&several, &tailnet, &paired_settle, &visible_terminal])
             .map(Request::version)
             .max();
         assert_eq!(newest, Some(PROTOCOL_VERSION));
@@ -2244,6 +2264,7 @@ mod tests {
             wait_for: Some("ready".into()),
             wait_exit: false,
             timeout_secs: None,
+            visible: false,
         };
         let line = encode_line(&Envelope::new(Request::Terminal(TerminalRequest { session_id: "s".into(), action: run }))).unwrap();
         assert_eq!(
@@ -2251,7 +2272,22 @@ mod tests {
             r#"{"v":41,"cmd":"terminal","sessionId":"s","action":{"action":"run","terminal":"2","command":"pnpm dev","new":false,"waitFor":"ready","waitExit":false}}"#
         );
         let back: Envelope = serde_json::from_str(&line).unwrap();
-        assert!(matches!(back.request, Request::Terminal(TerminalRequest { action: TerminalAction::Run { .. }, .. })));
+        assert!(matches!(back.request, Request::Terminal(TerminalRequest { action: TerminalAction::Run { visible: false, .. }, .. })));
+        // A visible run needs v45, and an older line without the field reads as not visible.
+        let shown = TerminalAction::Run {
+            terminal: None,
+            command: "npm run dev".into(),
+            new: true,
+            name: None,
+            wait_for: None,
+            wait_exit: false,
+            timeout_secs: None,
+            visible: true,
+        };
+        let ask = Request::Terminal(TerminalRequest { session_id: "s".into(), action: shown });
+        assert_eq!(ask.version(), 45);
+        let old: Envelope = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(old.request.version(), 41);
     }
 
     /// `github_token` was a bare command before it carried a repo: the old

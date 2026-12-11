@@ -26,7 +26,7 @@ Your parent session is the Wain session that spawned this one, never a git paren
 
 Use this session’s `wain browser` for dev servers, deployed sites, and docs. Use its snapshot and actions for navigation and testing. Skip headless browsers, browser MCP, and separate browser CLIs.
 
-Use `wain terminal run` for dev servers, watchers, REPLs and interactive commands. Follow output with `wain terminal read --new`, and use `type`, `key` or `stop` to interact. Use your shell tool for quick commands. Leave the user's terminals alone unless asked.
+Use `wain terminal run` for dev servers, watchers, REPLs and interactive commands. Follow output with `wain terminal read --new`, and use `type`, `key` or `stop` to interact. Use your shell tool for quick commands. Leave the user's terminals alone unless asked. Pass `--visible` only when the user explicitly asked you to run something for them to watch or use; routine tests and builds stay in the background, and a background terminal closes once you have read its output and it has sat idle.
 
 Record tests that confirm UI work or work on another machine. Put the path printed by `wain browser record stop` or `wain video add <file>` in your reply so the video plays here. Copy recordings made elsewhere to this machine first. For screen capture use `screencapture -v` on macOS, `gpu-screen-recorder` or `wf-recorder` on Wayland, and `ffmpeg -f x11grab` on X11. Get permission if installing the recorder requires it.
 

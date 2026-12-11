@@ -21,6 +21,7 @@ fn meta(id: &str, session: &str, number: u32) -> Meta {
         cols: 80,
         rows: 24,
         private: false,
+        background: false,
     }
 }
 
@@ -591,6 +592,169 @@ fn the_agent_stopping_its_own_command_is_not_reported_back() {
     }
     let fx = ingest(&term, b"\x1b]133;D;130\x07");
     assert!(fx.report.unwrap().starts_with("Ismat stopped `pnpm dev`"));
+}
+
+/// An agent background terminal whose last command finished, was read, and
+/// has been idle past the grace is the sweep's (#425); every hold-open shape
+/// around it is not.
+#[test]
+fn an_idle_agent_background_terminal_waits_for_its_output_to_be_read() {
+    let session = uuid::Uuid::now_v7().to_string();
+    let term = term_in(&session, 1);
+    {
+        let mut inner = lock(&term.inner);
+        inner.meta.opened_by = Who::Agent;
+        inner.meta.background = true;
+    }
+    let _keys = live(&term);
+    ingest(&term, PROMPT);
+    {
+        let mut inner = lock(&term.inner);
+        inner.pending = Some(Pending { text: "true".into(), id: "c".into(), at: Instant::now() });
+    }
+    ingest(&term, b"\x1b]633;E;true\x07\x1b]133;C\x07");
+    ingest(&term, b"done\r\n\x1b]133;D;0\x07");
+    {
+        let mut inner = lock(&term.inner);
+        assert!(inner.finished_by_agent);
+        // The prompt redraw after the exit is not the command's output:
+        // reading only up to the finish is enough.
+        inner.agent_read = inner.finished_end;
+        inner.finished_at = Some(Instant::now() - Duration::from_secs(60));
+    }
+    assert!(lock(&term.inner).idle_to_close(), "read, finished, and long idle");
+    assert!(term.info().background && describe(&term.info()).contains("background"));
+    // Unread output holds it open, however long it has sat.
+    {
+        let mut inner = lock(&term.inner);
+        inner.agent_read = 0;
+    }
+    assert!(!lock(&term.inner).idle_to_close());
+    // A reader attached to it holds it open.
+    let _outbox = subscribe(&term, 41);
+    {
+        let mut inner = lock(&term.inner);
+        inner.agent_read = inner.finished_end;
+    }
+    assert!(!lock(&term.inner).idle_to_close());
+    lock(&term.inner).subs.remove(&41);
+    // Freshly finished is inside the grace.
+    {
+        let mut inner = lock(&term.inner);
+        inner.finished_at = Some(Instant::now());
+    }
+    assert!(!lock(&term.inner).idle_to_close());
+    // Shown work and the reader's own terminals are never the sweep's.
+    {
+        let mut inner = lock(&term.inner);
+        inner.finished_at = Some(Instant::now() - Duration::from_secs(60));
+        inner.meta.background = false;
+    }
+    assert!(!lock(&term.inner).idle_to_close());
+    {
+        let mut inner = lock(&term.inner);
+        inner.meta.background = true;
+        inner.meta.opened_by = Who::User;
+    }
+    assert!(!lock(&term.inner).idle_to_close());
+}
+
+/// A never-used agent shell closes on the same clock, and a command the
+/// reader ran in an agent's terminal is not the agent's to sweep.
+#[test]
+fn a_never_used_agent_shell_sweeps_but_a_users_command_does_not() {
+    let session = uuid::Uuid::now_v7().to_string();
+    let term = term_in(&session, 1);
+    {
+        let mut inner = lock(&term.inner);
+        inner.meta.opened_by = Who::Agent;
+        inner.meta.background = true;
+        inner.opened = Instant::now() - Duration::from_secs(60);
+    }
+    let _keys = live(&term);
+    assert!(lock(&term.inner).idle_to_close(), "opened long ago, nothing ever ran");
+    // The agent's own recent touch holds it open between steps, and a name
+    // chosen for work not started yet holds it however long ago that was.
+    {
+        let mut inner = lock(&term.inner);
+        inner.agent_seen = Some(Instant::now());
+    }
+    assert!(!lock(&term.inner).idle_to_close(), "the agent just looked at it");
+    {
+        let mut inner = lock(&term.inner);
+        inner.agent_seen = None;
+        inner.meta.name = Some("dev server".into());
+    }
+    assert!(!lock(&term.inner).idle_to_close(), "named for work not started yet");
+
+    let other = term_in(&session, 2);
+    {
+        let mut inner = lock(&other.inner);
+        inner.meta.opened_by = Who::Agent;
+        inner.meta.background = true;
+    }
+    let _keys = live(&other);
+    ingest(&other, PROMPT);
+    ingest(&other, b"\x1b]633;E;ls\x07\x1b]133;C\x07");
+    ingest(&other, b"\x1b]133;D;0\x07");
+    {
+        let mut inner = lock(&other.inner);
+        assert!(!inner.finished_by_agent);
+        inner.finished_at = Some(Instant::now() - Duration::from_secs(60));
+        inner.agent_read = inner.end;
+    }
+    assert!(!lock(&other.inner).idle_to_close());
+}
+
+/// A shown attach is the reader taking a background terminal over (#425):
+/// promoted at once, and the snapshot it answers already says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shown_attach_promotes_a_background_terminal() {
+    let term = term();
+    {
+        let mut inner = lock(&term.inner);
+        inner.meta.opened_by = Who::Agent;
+        inner.meta.background = true;
+    }
+    let _keys = live(&term);
+    let outbox = Arc::new(Outbox::default());
+    let (replies, _answers) = tokio::sync::mpsc::unbounded_channel();
+    let args = json!({ "id": term.id, "cols": 80, "rows": 24, "client": "phone", "label": "iPhone", "show": false });
+    call(51, &outbox, &replies, "terminal_attach", args, |_| String::new());
+    assert!(term.info().background, "a hidden attach only listens");
+
+    let args = json!({ "id": term.id, "cols": 80, "rows": 24, "client": "phone", "label": "iPhone", "show": true });
+    call(51, &outbox, &replies, "terminal_attach", args, |_| String::new());
+    assert!(!term.info().background, "on screen is taken over");
+}
+
+/// The sweep's process guard: a shell with a live child under it — a
+/// backgrounded server — is kept, however idle the prompt looks (#425).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sweep_keeps_a_terminal_with_a_live_child() {
+    let session = uuid::Uuid::now_v7().to_string();
+    let term = term_in(&session, 1);
+    let mut child = std::process::Command::new("/bin/sh").args(["-c", "sleep 30 & wait"]).spawn().unwrap();
+    {
+        let mut inner = lock(&term.inner);
+        inner.meta.opened_by = Who::Agent;
+        inner.meta.background = true;
+        inner.opened = Instant::now() - Duration::from_secs(60);
+        let (input, _keys) = std::sync::mpsc::channel();
+        let pair = portable_pty::native_pty_system().openpty(portable_pty::PtySize::default()).unwrap();
+        inner.running = Some(Running { master: pair.master, input, pid: Some(child.id()) });
+    }
+    assert!(lock(&term.inner).idle_to_close(), "the prompt alone looks idle");
+    // The backgrounded sleep may need a moment to exist under the shell.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crate::local_servers::descendants(child.id()).len() < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sweep_idle().await;
+    assert!(get(&term.id).is_some(), "the backgrounded child holds the terminal open");
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]

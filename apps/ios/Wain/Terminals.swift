@@ -39,6 +39,10 @@ struct TerminalInfo: Decodable, Identifiable, Equatable {
     /// A Cloud agent's own sign-in (#257): kept off disk and out of the agent's reach, and
     /// nothing of it goes into the chat.
     var isPrivate = false
+    /// Routine agent work (#425): opened by the agent without `--visible` and never
+    /// taken over here. Drawn like any other terminal today; the classification a
+    /// later visibility change hides behind. Absent from an older server: shown.
+    var background = false
 
     struct Ended: Decodable, Equatable {
         /// `exit` or `restart`.
@@ -66,7 +70,7 @@ struct TerminalInfo: Decodable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, sessionId, number, name, customName, openedBy, cwd, createdAt, ended, command, lastCommand, lastExit,
-             ports, waiting, needsYou, agent, stopPending, cols, rows, driver, end
+             ports, waiting, needsYou, agent, stopPending, cols, rows, driver, end, background
         case isPrivate = "private"
     }
 
@@ -95,6 +99,7 @@ struct TerminalInfo: Decodable, Identifiable, Equatable {
         driver = try? c.decodeIfPresent(Driver.self, forKey: .driver)
         end = (try? c.decode(Int.self, forKey: .end)) ?? 0
         isPrivate = (try? c.decode(Bool.self, forKey: .isPrivate)) ?? false
+        background = (try? c.decode(Bool.self, forKey: .background)) ?? false
     }
 
     var isEnded: Bool { ended != nil }

@@ -100,6 +100,15 @@ pub(crate) fn descendants(root: u32) -> HashSet<u32> {
     subtree(&processes().children, root)
 }
 
+/// `root`'s subtree, or `None` when the process table could not be read: a
+/// live root missing from the listing means the listing failed (no `ps`, an
+/// empty one), and an empty answer must never read as "nothing runs there".
+/// Callers about to stop something on the answer keep it running on `None`.
+pub(crate) fn descendants_checked(root: u32) -> Option<HashSet<u32>> {
+    let p = processes();
+    p.args.contains_key(&root).then(|| subtree(&p.children, root))
+}
+
 /// The machine's processes: who started whom, and each one's command line.
 #[derive(Default)]
 struct Processes {
@@ -1714,6 +1723,14 @@ fn parse_lsof(text: &str) -> Vec<(u32, String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A root the table cannot list is unverifiable, never childless: the
+    /// sweep keeps such a terminal open rather than ending its shell.
+    #[test]
+    fn a_root_missing_from_the_table_is_unverifiable() {
+        assert!(descendants_checked(std::process::id()).is_some(), "this process lists itself");
+        assert!(descendants_checked(u32::MAX).is_none());
+    }
 
     #[test]
     fn parses_lsof_machine_format() {
