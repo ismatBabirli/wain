@@ -2247,7 +2247,9 @@ async fn sweep_idle() {
         move || {
             roots
                 .iter()
-                .map(|root| crate::local_servers::descendants(*root).iter().any(|p| p != root))
+                // Unverifiable (the listing itself failed) keeps the terminal
+                // open, exactly as a child under the shell does.
+                .map(|root| crate::local_servers::descendants_checked(*root).map_or(true, |d| d.iter().any(|p| p != root)))
                 .collect::<Vec<_>>()
         }
     })
