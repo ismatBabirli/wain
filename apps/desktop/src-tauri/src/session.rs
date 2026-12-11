@@ -3285,7 +3285,7 @@ impl SessionManager {
         }
         if running_terms > 0 {
             lines.push(format!(
-                "End what is running in {} terminal{} — fresh shells open on wake",
+                "End what is running in {} terminal{}",
                 running_terms,
                 if running_terms == 1 { "" } else { "s" }
             ));
@@ -3482,7 +3482,7 @@ impl SessionManager {
         }
         if terminals > 0 {
             stopped.push(format!(
-                "Ended {terminals} terminal{} — fresh shells open on wake",
+                "Ended {terminals} terminal{}",
                 if terminals == 1 { "" } else { "s" }
             ));
         }
