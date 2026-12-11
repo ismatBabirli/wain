@@ -136,6 +136,14 @@ fun runItems(events: List<AgentEvent>, done: Boolean): List<Item> {
     }
 }
 
+/** OpenCode records the child's reply as the spawning call's result. */
+fun AgentRun.chatItems(events: List<AgentEvent>): List<Item> {
+    val items = runItems(events, done)
+    val reply = answer
+    if (harness != "opencode" || !done || reply.isNullOrBlank()) return items
+    return items + Item.Text("$id:reply", reply)
+}
+
 private val AgentEvent.mainThread: Boolean get() = subagent == null || subagent == JsonNull
 
 /** A backgrounded shell's output file, which its spawning call's answer names. */
