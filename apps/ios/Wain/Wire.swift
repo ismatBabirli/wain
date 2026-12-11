@@ -1058,7 +1058,7 @@ enum Payload: Decodable {
     case notifySet(NotifySet)
     /// The agent ran a command in one of the session's terminals (#270), and how it ended.
     case terminalCommand(commandId: String, terminalId: String, terminal: String, command: String)
-    case terminalCommandEnded(commandId: String, exitCode: Int?, stopped: Bool)
+    case terminalCommandEnded(commandId: String, exitCode: Int?, stopped: Bool, failed: String?)
     case error(String)
     /// A line Wain wrote into the chat: a Wain Cloud bot's machine posts its lines this way (#258).
     case notice(String)
@@ -1170,7 +1170,8 @@ enum Payload: Decodable {
             case "terminal_command_ended":
                 self = .terminalCommandEnded(commandId: try c.decode(String.self, forKey: "commandId"),
                                              exitCode: try? c.decodeIfPresent(Int.self, forKey: "exitCode"),
-                                             stopped: (try? c.decode(Bool.self, forKey: "stopped")) ?? false)
+                                             stopped: (try? c.decode(Bool.self, forKey: "stopped")) ?? false,
+                                             failed: (try? c.decodeIfPresent(String.self, forKey: "failed")) ?? nil)
             default:
                 self = .other(type)
             }

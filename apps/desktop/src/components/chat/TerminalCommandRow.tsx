@@ -30,7 +30,7 @@ export default function TerminalCommandRow({
     <div className="flex w-full min-w-0 items-center gap-1.5 text-chat">
       {running && <Spinner className="size-3.5 text-muted-foreground" />}
       {stopped?.stopped && <StopIcon aria-hidden className="size-3 shrink-0 text-muted-foreground" />}
-      <span className="shrink-0 text-foreground/80">Ran</span>
+      <span className="shrink-0 text-foreground/80">{stopped?.failed ? "Never ran" : "Ran"}</span>
       <code className="min-w-0 truncate font-mono text-code">{command}</code>
       <span className="shrink-0 text-muted-foreground">in {terminalName}</span>
       {stopped?.stopped ? (
@@ -38,7 +38,7 @@ export default function TerminalCommandRow({
           · Stopped{stopped.stoppedBy ? ` by ${stopped.stoppedBy}` : ""}
         </span>
       ) : stopped?.failed ? (
-        <span className="shrink-0 text-destructive">· never ran: {stopped.failed}</span>
+        <span className="shrink-0 text-destructive">· {stopped.failed}</span>
       ) : (
         code != null && code !== 0 && <span className="shrink-0 text-destructive">· exit code {code}</span>
       )}

@@ -52,7 +52,7 @@ fn ingest(term: &Term, bytes: &[u8]) -> Effects {
 
 fn subscribe(term: &Term, conn: u64) -> Arc<Outbox> {
     let outbox = Arc::new(Outbox::default());
-    let sub = Sub { outbox: outbox.clone(), client: "c".into(), label: "Mac".into(), name: None, cols: 80, rows: 24, generation: 1, paste: false, line: Vec::new(), line_unknown: false };
+    let sub = Sub { outbox: outbox.clone(), client: "c".into(), label: "Mac".into(), name: None, cols: 80, rows: 24, generation: 1, paste: false, line: Vec::new(), line_unknown: false, line_in_foreground: false };
     lock(&term.inner).subs.insert(conn, sub);
     outbox
 }
@@ -462,7 +462,7 @@ async fn typing_stops_at_a_password_prompt() {
     ingest(&term, PROMPT);
     let typing = tokio::spawn({
         let term = term.clone();
-        async move { type_in(&term, "sudo true\nhunter2", true).await }
+        async move { type_in(&term, "sudo true\nhunter2", true, None).await }
     });
     let mut typed = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);

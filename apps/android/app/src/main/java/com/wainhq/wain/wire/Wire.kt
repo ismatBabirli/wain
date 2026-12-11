@@ -522,7 +522,7 @@ sealed interface Payload {
     data class AgentSwitched(val from: String?, val to: String) : Payload
     /** The agent ran a command in a shared terminal (#270): a row that opens it. */
     data class TerminalCommand(val commandId: String, val terminalId: String, val terminal: String, val command: String) : Payload
-    data class TerminalCommandEnded(val commandId: String, val exitCode: Int?, val stopped: Boolean) : Payload
+    data class TerminalCommandEnded(val commandId: String, val exitCode: Int?, val stopped: Boolean, val failed: String? = null) : Payload
     data class Other(val type: String) : Payload
 
     /** Superseded or running counters the server never logs either. */
@@ -594,7 +594,7 @@ sealed interface Payload {
             "terminal_command" -> TerminalCommand(
                 o["commandId"].str ?: return null, o["terminalId"].str ?: return null, o["terminal"].str ?: "Terminal", o["command"].str ?: return null,
             )
-            "terminal_command_ended" -> TerminalCommandEnded(o["commandId"].str ?: return null, o["exitCode"].int, o["stopped"].bool ?: false)
+            "terminal_command_ended" -> TerminalCommandEnded(o["commandId"].str ?: return null, o["exitCode"].int, o["stopped"].bool ?: false, o["failed"].str)
             "background_tasks_changed" -> BackgroundTasks(decodeList(o["tasks"]))
             "subagent_started" -> SubagentStarted(o["agentId"].str ?: "", o["label"].str, o["description"].str)
             "subagent_progress" -> SubagentProgress(o["agentId"].str ?: "", o["description"].str)

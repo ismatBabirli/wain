@@ -365,6 +365,11 @@ struct Sub {
     /// control sequence edited it in ways not modelled here, or it passed
     /// the cap): its submission must never be ack-matched by guess.
     line_unknown: bool,
+    /// Part of `line` was typed while a foreground program ran: those keys
+    /// went to the program (a pager's `q`), not into a shell line being
+    /// edited, so they retire at that command's exit instead of pinning
+    /// the reader-busy gate forever.
+    line_in_foreground: bool,
 }
 
 struct Running {
@@ -468,8 +473,9 @@ struct Inner {
     /// A start the shell emitted while pending was already delivered went
     /// to someone else (an earlier reader line ahead of it in the shell):
     /// pending is queued behind that command, not skipped, and the
-    /// idle-prompt settle must not fail it.
-    pending_missed_start: bool,
+    /// idle-prompt settle must not fail it — for that command's prompt
+    /// cycle only (its id), cleared at the PromptEnd that ends it.
+    pending_missed_start: Option<String>,
     /// When the shell last became ready to consume a line — its next prompt
     /// drawn, not merely the previous command's exit (precmd hooks run
     /// between the two): a delivered line's freshness window runs from
@@ -752,6 +758,20 @@ impl Inner {
     /// reader typing does, and checking it mid-type would abort the agent
     /// for its own echo. Subscriptions are the reader alone: agent writes
     /// never touch them.
+    /// Retires subscription lines typed into a foreground program: the
+    /// program consumed those keys, so they are not a reader line being
+    /// edited at the next prompt. Lines typed at the prompt itself keep
+    /// counting. Called at command exit and at PromptEnd.
+    fn retire_foreground_lines(&mut self) {
+        for sub in self.subs.values_mut() {
+            if sub.line_in_foreground {
+                sub.line.clear();
+                sub.line_unknown = false;
+                sub.line_in_foreground = false;
+            }
+        }
+    }
+
     fn reader_line_busy(&self) -> bool {
         self.user_key_at.is_some_and(|at| at.elapsed() < PAUSE)
             || self.subs.values().any(|sub| !sub.line.is_empty())
@@ -795,48 +815,40 @@ impl Inner {
                     !entry.unknown
                         && (entry.text == *ack || (entry.text.len() >= 128 && ack.starts_with(&entry.text)))
                 };
-                // Delivered matches first, then ones the writer has begun:
-                // the output pump can process CommandStart before the
-                // writer thread records delivery (write+flush precedes its
-                // callback), and that ack is still this line's — leaving it
-                // would strand it as a phantom blocker after the command it
-                // finished. Only write-ordered entries qualify: a frame
-                // still queued in a worker has not reached the PTY, so this
-                // start cannot be its, however equal the text. Within each
-                // class the earliest PTY write wins — stamp order is not
-                // write order (a queued reader stamp can precede an agent
-                // frame that writes first).
-                let earliest = |delivered: bool| {
-                    self.submitted
+                // Match within the oldest eligible boundary. Eligible =
+                // delivered or write-ordered (the output pump can process
+                // CommandStart before the writer records delivery; a frame
+                // still queued in a worker has not reached the PTY and
+                // cannot be this start), ordered by PTY write order —
+                // shells consume lines in that order. The oldest eligible
+                // entry bounds the match: if its text is unknown (a
+                // history-recalled line we could not reconstruct), this
+                // start is that line whatever it reports, and a later
+                // textual match must not steal it. If the oldest is known
+                // and matches nothing, either the shell skipped it (a
+                // comment) and a later textual match is this start, or
+                // history expansion rewrote its text wholesale and it is
+                // this start anyway — textual earliest, else the oldest.
+                let mut ordered: Vec<usize> = self
+                    .submitted
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        (entry.delivered.is_some() || entry.write_order.is_some())
+                            && !(entry.text.is_empty() && !entry.unknown)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                ordered.sort_by_key(|&i| self.submitted[i].write_order.unwrap_or(u64::MAX));
+                match ordered.first() {
+                    Some(&first) if self.submitted[first].unknown => Some(first),
+                    Some(&first) => ordered
                         .iter()
-                        .enumerate()
-                        .filter(|(_, entry)| {
-                            textual(entry)
-                                && if delivered {
-                                    entry.delivered.is_some()
-                                } else {
-                                    entry.write_order.is_some()
-                                }
-                        })
-                        .min_by_key(|(_, entry)| entry.write_order.unwrap_or(u64::MAX))
-                        .map(|(i, _)| i)
-                };
-                earliest(true).or_else(|| earliest(false)).or_else(|| {
-                    // No textual match: the shell consumed a line whose
-                    // reported text is not the typed one — Bash history
-                    // expansion rewrites it wholesale, so equality (and the
-                    // prefix rule) cannot recognize it, yet it ran. Lines
-                    // reach the shell in write order, so this start is the
-                    // earliest write-ordered line not yet retired; a
-                    // reader's recalled line ahead of the agent's is
-                    // retired first and leaves pending attached.
-                    self.submitted
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, entry)| entry.write_order.is_some() && !(entry.text.is_empty() && !entry.unknown))
-                        .min_by_key(|(_, entry)| entry.write_order.unwrap_or(u64::MAX))
-                        .map(|(i, _)| i)
-                })
+                        .copied()
+                        .find(|&i| textual(&self.submitted[i]))
+                        .or(Some(first)),
+                    None => None,
+                }
             })
         } else {
             // Write order, skipping known-empty lines: a blank Enter starts
@@ -915,28 +927,31 @@ impl Inner {
         // This start went to someone else while pending's line was already
         // with the shell: pending sits behind this command in the shell's
         // own queue, so the idle-prompt settle must not fail it at the
-        // prompt this command exits into.
-        if !from_pending
+        // prompt this command exits into. Keyed by this command's id and
+        // cleared at its PromptEnd: a later prompt with no start for
+        // pending (a comment behind it) settles normally.
+        let missed_command_id = (!from_pending
             && self.pending.as_ref().is_some_and(|p| {
                 self.submitted
                     .iter()
                     .any(|entry| entry.agent_id.as_deref() == Some(&p.id) && entry.write_order.is_some())
-            })
-        {
-            self.pending_missed_start = true;
-        }
+            }))
+        .then(|| uuid::Uuid::now_v7().to_string());
         self.ready_at = None;
         if by == Who::Agent {
             self.agent = Some(AgentActivity { state: AgentState::Running, command: Some(text.clone()) });
         }
         self.command = Some(Command {
-            id: uuid::Uuid::now_v7().to_string(),
+            id: missed_command_id.clone().unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
             text,
             by,
             since: (Instant::now(), now_rfc3339()),
             agent_id: pending.map(|p| p.id),
             start_at: self.end,
         });
+        if let Some(id) = missed_command_id {
+            self.pending_missed_start = Some(id);
+        }
         self.at_prompt = false;
         self.user_typed = false;
         // They describe the last command to finish. One a restart cuts off
@@ -951,6 +966,7 @@ impl Inner {
     /// Closes the running command, leaving what the caller must do outside the lock.
     fn finish_command(&mut self, id: &str, code: Option<i32>, fx: &mut Effects) {
         let Some(command) = self.command.take() else { return };
+        self.retire_foreground_lines();
         // Unintegrated shells have no precmd hooks: the exit is the ready
         // moment. Integrated ones redraw the prompt first (PromptEnd below).
         if !self.integrated {
@@ -1026,7 +1042,7 @@ impl Inner {
     fn fail_pending(&mut self, id: &str, reason: &str, fx: &mut Effects) {
         let Some(pending) = self.pending.take() else { return };
         self.pending_orphaned = None;
-        self.pending_missed_start = false;
+        self.pending_missed_start = None;
         self.submitted.retain(|entry| entry.agent_id.as_deref() != Some(&pending.id));
         self.agent = None;
         fx.logs.push(AgentEventPayload::TerminalCommandEnded {
@@ -1109,6 +1125,12 @@ impl Inner {
                     self.no_prompt_end = false;
                     self.ready_at = Some(Instant::now());
                     self.user_typed = false;
+                    // The earlier command's prompt cycle ends here: a
+                    // missed-start protection latched for it does not
+                    // carry into this prompt (pending behind it has had
+                    // its start by now, or was genuinely skipped).
+                    self.pending_missed_start = None;
+                    self.retire_foreground_lines();
                 }
                 ShellMark::CommandLine(line) => self.next_line = Some(line),
                 ShellMark::CommandStart => {
@@ -1617,7 +1639,7 @@ impl Term {
                 write_seq: 0,
                 writer_closed: false,
                 pending_orphaned: None,
-                pending_missed_start: false,
+                pending_missed_start: None,
                 ready_at: None,
                 no_prompt_end: false,
                 prompt_cycle_open: false,
@@ -1996,7 +2018,7 @@ async fn poll() {
                 if inner.integrated
                     && inner.pending.is_some()
                     && inner.command.is_none()
-                    && !inner.pending_missed_start
+                    && inner.pending_missed_start.is_none()
                     && (inner.at_prompt || inner.no_prompt_end)
                 {
                     let settled = inner.pending.as_ref().is_some_and(|p| {
@@ -2371,8 +2393,16 @@ fn queue_input(
                 }
             }
         }
+        let foreground = inner.command.is_some();
         if let Some(sub) = inner.subs.get_mut(&conn) {
             sub.paste = paste;
+            sub.line_in_foreground = if line.is_empty() {
+                false
+            } else if foreground {
+                true
+            } else {
+                sub.line_in_foreground
+            };
             sub.line = line;
             sub.line_unknown = unknown;
         }
@@ -2484,7 +2514,7 @@ pub fn call(
                 };
                 inner.subs.insert(
                     conn,
-                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste, line, line_unknown },
+                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste, line, line_unknown, line_in_foreground: false },
                 );
                 let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
                 let info = inner.info(&term.id);
@@ -2905,11 +2935,23 @@ async fn gate(term: &Arc<Term>, check: impl Fn(&Term) -> Result<()>) -> Result<O
 /// Types `text` as the agent, a line at a time, each line marked, at a pace
 /// the reader can watch. Every write checks for a password prompt first,
 /// since an earlier line may have started one.
-async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
+async fn type_in(term: &Arc<Term>, text: &str, enter: bool, pending_id: Option<&str>) -> Result<()> {
     // The lifecycle lock, as reader keys take it: a sleep in flight either
     // finishes first (this typing then lands on an ended terminal and
     // fails) or waits for the typed line, which its blocker re-read sees.
     let _lifecycle = crate::session_processes::lock(&term.session_id).await;
+    // A Run claims its pending slot here, under the same lock: two Runs
+    // past the idle gate used to install pending before this wait and
+    // overwrite each other, stamping whichever id was current. The loser
+    // fails before typing anything; the winner's stamps carry its own id.
+    if let Some(pid) = pending_id {
+        let mut inner = lock(&term.inner);
+        if inner.pending.is_some() {
+            bail!("Another terminal command is already being typed in {}.", inner.name());
+        }
+        inner.pending = Some(Pending { text: text.to_string(), id: pid.to_string(), at: Instant::now() });
+        inner.pending_missed_start = None;
+    }
     crate::analytics::feature_used("terminal_agent_command");
     let lines: Vec<&str> = text.split('\n').collect();
     for (i, line) in lines.iter().enumerate() {
@@ -2946,7 +2988,7 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool) -> Result<()> {
                 if inner.reader_line_busy() {
                     bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", inner.name());
                 }
-                let agent_id = inner.pending.as_ref().map(|pending| pending.id.clone());
+                let agent_id = pending_id.map(|pid| pid.to_string());
                 inner.stamp_submitted(false, 0, 0, line, false, agent_id)
             };
             term.write(b"\r", &[seq], 0)?;
@@ -3183,19 +3225,21 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             let _watch = (wait_for.is_some() || wait_exit).then(|| Watch::new(&term));
             let id = uuid::Uuid::now_v7().simple().to_string();
             let (from, name, number) = {
-                let mut inner = lock(&term.inner);
-                inner.pending = Some(Pending { text: command.clone(), id: id.clone(), at: Instant::now() });
-                inner.pending_missed_start = false;
+                let inner = lock(&term.inner);
                 (inner.end, inner.name(), inner.meta.number)
             };
-            if let Err(e) = type_in(&term, &command, true).await {
+            // Pending is claimed inside type_in under the lifecycle lock,
+            // by this Run's id; the error path clears only its own.
+            if let Err(e) = type_in(&term, &command, true, Some(id.as_str())).await {
                 {
                     let mut inner = lock(&term.inner);
-                    inner.pending = None;
+                    if inner.pending.as_ref().is_some_and(|p| p.id == id) {
+                        inner.pending = None;
+                        inner.pending_missed_start = None;
+                    }
                     if inner.pending_orphaned.as_deref() == Some(id.as_str()) {
                         inner.pending_orphaned = None;
                     }
-                    inner.pending_missed_start = false;
                 }
                 term.set_agent(None);
                 return Err(e);
@@ -3234,7 +3278,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             let term = find(session, terminal.as_deref())?;
             term.agent_touched();
             let waited = gate(&term, not_a_password).await?;
-            let result = type_in(&term, &text, enter).await;
+            let result = type_in(&term, &text, enter, None).await;
             let keep = lock(&term.inner).command.as_ref().is_some_and(|c| c.by == Who::Agent);
             if !keep {
                 term.set_agent(None);

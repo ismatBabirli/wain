@@ -662,15 +662,15 @@ struct TerminalRunRow: View {
             HStack(spacing: 6) {
                 if !run.ended {
                     RunningRing()
-                } else if run.stopped || (run.exitCode ?? 0) != 0 {
+                } else if run.stopped || run.failed != nil || (run.exitCode ?? 0) != 0 {
                     Image(systemName: run.stopped ? "stop.circle" : "exclamationmark.circle.fill")
                         .font(.system(size: 13)).foregroundStyle(run.stopped ? Theme.secondary : Theme.destructive)
                 } else {
                     Image(systemName: "checkmark.circle").font(.system(size: 13)).foregroundStyle(Theme.secondary)
                 }
-                Text(run.ended ? (run.stopped ? "Stopped" : "Ran") : "Running").foregroundStyle(Theme.secondary)
+                Text(run.ended ? (run.stopped ? "Stopped" : run.failed != nil ? "Never ran" : "Ran") : "Running").foregroundStyle(Theme.secondary)
                 Text(run.command).font(Theme.Font.code).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
-                Text("in \(run.terminal)\(run.exitCode.map { $0 == 0 ? "" : " · exit \($0)" } ?? "")\(openTerminal == nil ? "" : " ·")")
+                Text("in \(run.terminal)\(run.failed.map { " · \($0)" } ?? run.exitCode.map { $0 == 0 ? "" : " · exit \($0)" } ?? "")\(openTerminal == nil ? "" : " ·")")
                     .foregroundStyle(Theme.secondary).lineLimit(1)
                 if openTerminal != nil { Text("Open").fontWeight(.semibold).foregroundStyle(Theme.text) }
             }
