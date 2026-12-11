@@ -58,6 +58,7 @@ import com.wainhq.wain.model.AgentRun
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.TurnPrompt
 import com.wainhq.wain.model.buildRuns
+import com.wainhq.wain.model.chatItems
 import com.wainhq.wain.model.outputPath
 import com.wainhq.wain.model.runItems
 import com.wainhq.wain.store.Store
@@ -368,7 +369,7 @@ fun SubagentChat(key: SessionKey, id: String, back: () -> Unit) {
     val run = store.runsOf(key).firstOrNull { it.id == id }
     var fx by remember(id) { mutableStateOf<List<AgentEvent>?>(null) }
     var fxError by remember(id) { mutableStateOf<String?>(null) }
-    val items = run?.let { runItems(if (it.fxAgent == null) it.events else fx.orEmpty(), it.done) }.orEmpty()
+    val items = run?.let { it.chatItems(if (it.fxAgent == null) it.events else fx.orEmpty()) }.orEmpty()
     BackHandler(onBack = back)
     LaunchedEffect(run?.cutCalls) { run?.cutCalls?.forEach { store.completeCall(key, it) } }
     // fx's report landing is when the child's turn is saved and worth reading again.

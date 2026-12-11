@@ -576,6 +576,9 @@ private fun ThisTaskSheet(
     onModel: (String) -> Unit, onEffort: (String) -> Unit, onStance: (String) -> Unit, onFast: (Boolean) -> Unit, dismiss: () -> Unit,
 ) {
     val picked = models.firstOrNull { it.id == model }
+    val effortModel = picked?.takeIf { it.efforts.isNotEmpty() }
+    val offersFast = Picks.offersFast(harness, picked)
+    val offersStances = Picks.offersStances(harness)
     // One agent is no choice.
     val offersAgents = agents.size > 1
     var library by remember { mutableStateOf(false) }
@@ -600,7 +603,7 @@ private fun ThisTaskSheet(
             Section("Model", locked("model")) {
                 ModelChips(models, harness, model, onModel) { library = true }
             }
-            picked?.takeIf { it.efforts.isNotEmpty() }?.let { m ->
+            effortModel?.let { m ->
                 Section("Effort", locked("effort")) {
                     val current = Picks.usableEffort(m, effort)
                     ChipRow(focus = m.efforts.indexOf(current)) {
@@ -608,7 +611,7 @@ private fun ThisTaskSheet(
                     }
                 }
             }
-            if (Picks.offersFast(harness, picked)) {
+            if (offersFast) {
                 Row(Modifier.fillMaxWidth().alpha(if (locked("fast")) 0.35f else 1f), verticalAlignment = Alignment.CenterVertically) {
                     Text("Fast mode", Modifier.weight(1f), style = Wain.Font.body)
                     Switch(fast, onFast, enabled = !locked("fast"), colors = SwitchDefaults.colors(
@@ -616,7 +619,7 @@ private fun ThisTaskSheet(
                         uncheckedThumbColor = Wain.secondary, uncheckedBorderColor = Wain.off))
                 }
             }
-            if (Picks.offersStances(harness)) {
+            if (offersStances) {
                 Section("Permissions", locked("stance")) {
                     Column(Modifier.clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised)) {
                         if (harness == "codex") {
@@ -630,8 +633,13 @@ private fun ThisTaskSheet(
                     }
                 }
             }
-            val controls = (if (offersAgents) listOf("agent" to "Agent") else emptyList()) +
-                listOf("model" to "Model", "effort" to "Effort", "fast" to "Fast mode", "stance" to "Permissions")
+            val controls = buildList {
+                if (offersAgents) add("agent" to "Agent")
+                add("model" to "Model")
+                if (effortModel != null) add("effort" to "Effort")
+                if (offersFast) add("fast" to "Fast mode")
+                if (offersStances) add("stance" to "Permissions")
+            }
             val lockedNames = controls.filter { locked(it.first) }
             if (busy && lockedNames.isNotEmpty()) {
                 Text(

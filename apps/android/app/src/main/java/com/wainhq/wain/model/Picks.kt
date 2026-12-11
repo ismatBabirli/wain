@@ -97,6 +97,7 @@ object Picks {
         "pi" to emptyList(),
         "fx" to listOf("manual", "auto", "bypassPermissions"),
         "grok" to listOf("manual", "auto", "bypassPermissions"),
+        "opencode" to listOf("manual", "auto", "plan", "bypassPermissions"),
     )
 
     fun honours(harness: String, mode: String) = honoured[harness]?.contains(mode) ?: true
@@ -111,6 +112,7 @@ object Picks {
         return when (harness) {
             "fx", "codex" -> if (mode == "plan") "manual" else "auto"
             "grok" -> if (mode == "plan") "manual" else "bypassPermissions"
+            "opencode" -> "auto"
             else -> "bypassPermissions"
         }
     }
@@ -125,6 +127,7 @@ object Picks {
     private val live = mapOf(
         "claude_code" to setOf("model", "stance", "fast"), "grok" to setOf("model", "effort", "fast"),
         "pi" to setOf("model", "effort"), "fx" to setOf("model", "effort", "stance", "fast"), "codex" to emptySet(),
+        "opencode" to setOf("model", "effort"),
     )
 
     fun lockedMidTurn(harness: String, control: String, busy: Boolean) = busy && live[harness]?.contains(control) != true

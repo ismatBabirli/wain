@@ -3,6 +3,7 @@ package com.wainhq.wain
 import com.wainhq.wain.model.Entry
 import com.wainhq.wain.model.Item
 import com.wainhq.wain.model.MdBlock
+import com.wainhq.wain.model.Model
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.Stage
@@ -23,6 +24,7 @@ import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.SessionItem
 import com.wainhq.wain.wire.wireJson
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -198,6 +200,19 @@ class LogicTest {
         assertEquals("bypassPermissions", Picks.taskStance("pi", "auto"))
         assertEquals("manual", Picks.taskStance("codex", "plan"))
         assertEquals("plan", Picks.taskStance("claude_code", "plan"))
+    }
+
+    @Test
+    fun openCodeKeepsItsStancesAndAllowsModelAndEffortChangesMidTurn() {
+        for (mode in listOf("manual", "auto", "plan", "bypassPermissions")) {
+            assertEquals(mode, Picks.taskStance("opencode", mode))
+        }
+        assertEquals("auto", Picks.taskStance("opencode", "dontAsk"))
+        assertFalse(Picks.lockedMidTurn("opencode", "model", busy = true))
+        assertFalse(Picks.lockedMidTurn("opencode", "effort", busy = true))
+        assertTrue(Picks.lockedMidTurn("opencode", "stance", busy = true))
+        assertFalse(Picks.lockedMidTurn("opencode", "stance", busy = false))
+        assertFalse(Picks.offersFast("opencode", Model("test", supportsFast = true)))
     }
 
     @Test

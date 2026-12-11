@@ -4,6 +4,7 @@ import com.wainhq.wain.model.Item
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.model.ToolState
 import com.wainhq.wain.model.buildRuns
+import com.wainhq.wain.model.chatItems
 import com.wainhq.wain.model.outputPath
 import com.wainhq.wain.model.runItems
 import com.wainhq.wain.model.Releases
@@ -95,6 +96,20 @@ class RunsTest {
         // A finished run's unanswered call is done, not pending forever.
         val read = event("2", """{"type":"tool_call_started","callId":"r1","name":"Read","toolType":"file_read","input":{}}""")
         assertEquals(ToolState.Done, (runItems(listOf(read), done = true)[0] as Item.Tool).call.state)
+    }
+
+    @Test
+    fun openCodeShowsTheSpawningResultAsTheCompletedChildReply() {
+        val started = events.take(3).map { it.copy(harness = "opencode") }
+        val answer = event("4", """{"type":"tool_call_completed","callId":"t1","result":{"text":"Found the README"}}""")
+        val completed = event("5", """{"type":"subagent_completed","agentId":"a1"}""", agent)
+        val running = buildRuns(started + answer, key, live = setOf("a1"), busy = true).single()
+        assertTrue(running.chatItems(running.events).isEmpty())
+
+        val settled = buildRuns(started + listOf(answer, completed), key, live = emptySet(), busy = false).single()
+        assertEquals(listOf(Item.Text("t1:reply", "Found the README")), settled.chatItems(settled.events))
+        assertTrue(settled.copy(answer = " ").chatItems(settled.events).isEmpty())
+        assertTrue(settled.copy(harness = "claude_code").chatItems(settled.events).isEmpty())
     }
 
     @Test
