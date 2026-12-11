@@ -181,10 +181,15 @@ fun ReplyDock(key: SessionKey) {
         if (retry != null && original == null) return
         val keepsComposer = retry != null && retry.id != recovery?.id
         val text = original?.text ?: draft.trim()
+        // An edited send supersedes the ordinary failure it no longer matches.
+        if (retry == null && original == null && recovery != null) {
+            if (recovery.attempted != true) store.resolveCloudReplyFailure(key, recovery.id)
+            else store.recordCloudReplyFailure(key, recovery.copy(detached = true))
+        }
         // Spoken words still on their way would land after this send, as a reply of their own.
         if (text.isEmpty() || sending || (!connected && cloud == null) || Dictations.state(key) != Dictation.Idle) return
         failed = null
-        val cloudReply = original ?: if (machine != null || saved.isNotEmpty()) {
+        val cloudReply = original ?: if (store.bot(key) == null && (machine != null || saved.isNotEmpty())) {
             CloudReply(UUID.randomUUID().toString(), text, CloudReplyPhase.Sending, createdAt = System.currentTimeMillis(), attempted = false)
         } else null
         if (cloudReply != null) {

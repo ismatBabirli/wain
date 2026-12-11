@@ -824,6 +824,22 @@ describe("cloud plane", { skip }, () => {
     }
   });
 
+  test("a manual_failed machine that dies settles on the next sweep instead of holding its run", async () => {
+    const { id, p } = await running();
+    await cloudMod.manualPause(cloud, await row(id), { id: randomUUID() });
+    await db.query(`update cloud_machine set "updatedAt" = now() - interval '2 minutes' where id = $1`, [id]);
+    await db.query(`update machine_run set "startedAt" = now() - interval '18 minutes' where "machineId" = $1`, [id]);
+    await cloudMod.sweep(cloud, USER);
+    assert.equal((await row(id)).pausedFor, "manual_failed");
+    assert.equal((await runs(id))[0].endedAt, null);
+    fake.set(p, "error");
+    await cloudMod.sweep(cloud, USER);
+    const settled = await row(id);
+    assert.equal(settled.state, "paused");
+    assert.equal(settled.pausedFor, "manual_failed");
+    assert.ok((await runs(id))[0].endedAt);
+  });
+
   test("a manual request racing the idle pause can still wake its session", async () => {
     const { id, p } = await running();
     await beat(p, id, idleFor(600));

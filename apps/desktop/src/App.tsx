@@ -219,7 +219,7 @@ import SleepConfirmDialog from "@/components/SleepConfirmDialog";
 import BoatWarnings from "@/components/BoatWarnings";
 import { boatAsleep, restoreHeld } from "@/lib/boat";
 import { machineBanner, machineOf, onCloud, useCloud, useCloudPick } from "@/lib/cloud";
-import { bindCloudReplyAttachments, bindCloudReplyDelivery, checkCloudReply, cloudReplyConfirmation, confirmCloudReply, failedCloudReplies, finishCloudReplyAttachments, hasCloudReplyPayload, isCloudReplyInFlight, matchesCloudReply, ordinaryCloudFailure, readCloudReply, scheduleCloudAttachmentReclaim, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, watchCloudReplyQueues, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
+import { bindCloudReplyAttachments, bindCloudReplyDelivery, checkCloudReply, cloudReplyConfirmation, confirmCloudReply, failedCloudReplies, finishCloudReplyAttachments, hasCloudReplyPayload, isCloudReplyInFlight, matchesCloudReply, ordinaryCloudFailure, resolveReplacedCloudFailure, readCloudReply, scheduleCloudAttachmentReclaim, updateFailedCloudReply, updateQueuedCloudReply, writeCloudReply, useCloudPause, watchCloudReplyQueues, type CloudReplyPhase, type PendingCloudReply } from "@/lib/cloudPause";
 import {
   beginBotStart,
   botAsks,
@@ -582,6 +582,7 @@ function App() {
         : ordinary && matchesCloudReply(ordinary, message, attachments) ? ordinary : undefined;
       const original = candidate && hasCloudReplyPayload(candidate) ? candidate : undefined;
       if (retry && !original) return;
+      if (!retry && ordinary && !original) resolveReplacedCloudFailure(activeServer, session, ordinary);
       const composerSubmission = !retry || retry.id === ordinary?.id;
       let reply: PendingCloudReply = {
         ...(original ?? { id: crypto.randomUUID(), text: message, attachments, phase: "sending",

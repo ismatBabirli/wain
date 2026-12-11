@@ -2379,7 +2379,7 @@ extension Store {
     /// Refreshes the meter from Cloud while suspension is being confirmed.
     func watchCloudPause(_ key: SessionKey, machine: String, parent: UUID?) async {
         while !Task.isCancelled {
-            if cloud.pauses[key.server] == "pausing" || serverState[key.server] != .connected {
+            if cloud.pauses[key.server] == "pausing" {
                 await cloud.loadMachines(self, from: parent)
             }
             if cloud.machines[machine]?.phase == "awake", serverState[key.server] == .connected,

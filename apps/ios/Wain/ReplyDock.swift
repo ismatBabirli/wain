@@ -441,6 +441,11 @@ struct ReplyDock: View {
         if retry != nil, original == nil { return }
         let keepsComposer = retry != nil && retry?.id != recovery?.id
         let words = original?.text ?? text
+        // An edited send supersedes the ordinary failure it no longer matches.
+        if retry == nil, original == nil, let recovery {
+            if recovery.attempted != true { store.cloud.resolveFailure(key, id: recovery.id) }
+            else { var replaced = recovery; replaced.detached = true; store.cloud.recordFailure(key, replaced) }
+        }
         // Spoken words still on their way would land after this send, as a reply of their own.
         guard !words.isEmpty, !sendingReply, dictation == .idle else { return }
         sending = true

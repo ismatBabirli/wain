@@ -200,6 +200,14 @@ export function ordinaryCloudFailure(replies: PendingCloudReply[]) {
   return replies.length === 1 && !reply.detached && reply.phase !== "unconfirmed" ? reply : undefined;
 }
 
+/// A composer send that no longer matches the ordinary failure supersedes it:
+/// drop it if it never reached the server, else keep it off the auto-restore
+/// path while its Retry stays available in the saved-messages card.
+export function resolveReplacedCloudFailure(server: ServerId, session: string, reply: PendingCloudReply) {
+  if (!reply.attempted) updateFailedCloudReply(server, session, reply.id);
+  else updateFailedCloudReply(server, session, reply.id, { ...reply, detached: true });
+}
+
 export function hasCloudReplyPayload(reply: PendingCloudReply) {
   if (!reply.attachments.length) return true;
   const paths = reply.deliveryAttachments ?? reply.attachmentPayload;
@@ -251,7 +259,15 @@ async function snapshotAttachment(path: string, owner: ServerId, scope: CloudRep
   const snapshotId = crypto.randomUUID();
   // Register before the request so a lost response cannot leave an untracked snapshot.
   localStorage.setItem(snapshotPrefix + snapshotId, JSON.stringify({ ...scope, owner, snapshotId }));
-  return qualify(await invoke<string>("snapshot_cloud_attachment", { path, snapshotId }, owner), owner);
+  try {
+    return qualify(await invoke<string>("snapshot_cloud_attachment", { path, snapshotId }, owner), owner);
+  } catch (error) {
+    // An older task server has no snapshot command; the uploaded path is the
+    // payload it knows, as before snapshots existed.
+    if (!String(error).includes("unknown command")) throw error;
+    localStorage.removeItem(snapshotPrefix + snapshotId);
+    return qualify(path, owner);
+  }
 }
 
 /// Bind local bytes before waking. A server-owned source can only be copied once it is awake.
@@ -322,7 +338,7 @@ export function watchCloudReplyQueues(connected: ReadonlySet<ServerId>, changed:
       if (signal.aborted) return;
       const status = await invoke<CloudMessageStatus | null>("cloud_task_message_status", {
         sessionId: session, messageId: reply.id,
-      }, server, signal).catch(() => undefined);
+      }, server, signal).catch((e) => String(e).includes("unknown command") ? null : undefined);
       const recovery = status === null || status?.uncertain
         ? await readCloudRecoveryStatus(server, session, reply.id, signal).catch(() => "unconfirmed") : undefined;
       if (signal.aborted || status === undefined || recovery === "queued") continue;

@@ -325,3 +325,33 @@ test("reconnect remembers a follow-up pass when a release is still in flight", a
   expect(rpc).toHaveBeenLastCalledWith("release_cloud_attachments", { snapshotIds: [snapshotId] }, scope.server);
   expect(localStorage.length).toBe(0);
 });
+
+test("an older task server without snapshots falls back to the uploaded path", async () => {
+  const cloud = await import("./cloudPause");
+  const transport = await import("./transport");
+  vi.spyOn(transport, "invoke").mockImplementation(async (cmd) => {
+    if (cmd === "snapshot_cloud_attachment") throw new Error("unknown command snapshot_cloud_attachment");
+    return undefined as never;
+  });
+  const scope = { server: "machine", session: "task", replyId: "pending" };
+  const paths = await cloud.bindCloudReplyDelivery(scope, scope.server, ["/uploaded/evidence.txt"], ["/local/evidence.txt"]);
+  expect(paths).toEqual(["wain://machine/uploaded/evidence.txt"]);
+  expect(localStorage.length).toBe(0);
+});
+
+test("an edited composer send resolves the ordinary failure it replaces", async () => {
+  const cloud = await import("./cloudPause");
+  const base = {
+    id: "failed-1", text: "Fix the typo", attachments: [], phase: "send_failed" as const, createdAt: 1,
+  };
+  cloud.updateFailedCloudReply("machine", "task", base.id, { ...base, attempted: false });
+  expect(cloud.ordinaryCloudFailure(cloud.failedCloudReplies("machine", "task"))?.id).toBe(base.id);
+  cloud.resolveReplacedCloudFailure("machine", "task", { ...base, attempted: false });
+  expect(cloud.failedCloudReplies("machine", "task")).toEqual([]);
+
+  cloud.updateFailedCloudReply("machine", "task", base.id, { ...base, attempted: true });
+  cloud.resolveReplacedCloudFailure("machine", "task", { ...base, attempted: true });
+  const kept = cloud.failedCloudReplies("machine", "task");
+  expect(kept).toEqual([{ ...base, attempted: true, detached: true }]);
+  expect(cloud.ordinaryCloudFailure(kept)).toBeUndefined();
+});

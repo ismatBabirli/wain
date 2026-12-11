@@ -305,7 +305,7 @@ suspend fun Store.pauseCloudTask(key: SessionKey, action: String) {
 suspend fun Store.watchCloudPause(key: SessionKey, machine: String, parent: String?) {
     while (true) {
         val connected = serverState[key.server] == ConnState.Connected
-        if (cloud.pauses[key.server] == "pausing" || !connected) loadCloudMachines(parent)
+        if (cloud.pauses[key.server] == "pausing") loadCloudMachines(parent)
         if (cloud.machines[machine]?.phase == "awake" && connected) {
             try {
                 val phase = call(key.server, "cloud_task_pause_status", timeoutMs = 3000)["phase"].str

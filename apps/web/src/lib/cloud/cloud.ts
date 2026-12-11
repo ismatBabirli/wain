@@ -846,8 +846,10 @@ async function settleSweptAwake(provider: Provider, row: SweptRow, now: number) 
     if (!current?.providerId) return;
     const machine = await provider.get(current.providerId);
     if (current.pausedFor === "manual_pending" || current.pausedFor === "manual_failed") {
-      if (!await progressManualPause(provider, current, machine, client)) await expireManualPause(current, client);
-      return;
+      if (await progressManualPause(provider, current, machine, client)) return;
+      if (current.pausedFor === "manual_pending") { await expireManualPause(current, client); return; }
+      // A failed pause that cannot confirm falls through: a machine now
+      // stopped/error or silent settles like any other awake row below.
     }
     if (!machine) return;
     if (current.providerStart) {
@@ -892,7 +894,7 @@ async function pauseSweptRow(row: Row, client: PoolClient, providerStart: Row["p
            "idleSince" = coalesce("idleSince", now())
          where id = $1 and state = 'awake' and "providerId" = $2 and retirement is null
            and "pausedFor" is not distinct from $3 and "providerStart" is not distinct from $4::jsonb
-           and ($4::jsonb is not null or "pausedFor" is null or "pausedFor" not in ('manual_pending', 'manual_failed'))
+           and ($4::jsonb is not null or "pausedFor" is null or "pausedFor" <> 'manual_pending')
            and ($5::text is null or exists (select 1 from machine_run r where r.id = $5 and r."machineId" = $1 and r."endedAt" is null))
          returning id
      ), closed as (

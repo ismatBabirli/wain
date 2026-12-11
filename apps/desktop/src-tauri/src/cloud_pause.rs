@@ -428,8 +428,9 @@ pub(crate) async fn recovery_status(session: &str, id: Uuid) -> Result<&'static 
     match lookup(&recent, session, id, &path).await {
         Ok(Some(outcome)) if outcome.queued.is_some() => Ok("queued"),
         Ok(Some(_)) => Ok("sent"),
-        Ok(None) if read_delivery_file(&path.with_extension("intent")).await?.as_deref() == Some(PREPARED) => Ok("retryable"),
-        Ok(None) => Ok("unconfirmed"),
+        // No receipt and no accepted intent: `deliver` never started, so the
+        // same ID can safely retry under its lock instead of stranding here.
+        Ok(None) => Ok("retryable"),
         Err(error) if error.is::<Unconfirmed>() => Ok("unconfirmed"),
         Err(error) => Err(error),
     }
@@ -614,6 +615,12 @@ async fn receipt_path(session: &str, id: Uuid) -> Result<std::path::PathBuf> {
 mod tests {
     use super::*;
     use crate::harness::{codex::rpc::RpcClient, opencode::{self, OpenCodeSession}, rpc::Outbound};
+
+    #[tokio::test]
+    async fn a_reply_that_never_reached_the_server_is_retryable() {
+        let session = Uuid::new_v4().to_string();
+        assert_eq!(recovery_status(&session, Uuid::new_v4()).await.unwrap(), "retryable");
+    }
 
     #[tokio::test]
     async fn stop_and_pause_cancels_the_blocked_write_before_waiting_for_its_read_guard() {
