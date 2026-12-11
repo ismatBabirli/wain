@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown } from "lucide-react";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
@@ -103,10 +103,10 @@ type ChatProps = {
   /// deliberately unpersisted until it is delivered.
   queuedMessages?: QueuedPrompt[];
   onSendNow?: () => void;
-  /// Whether the chat tab is the one on screen. The transcript is hidden rather
-  /// than unmounted when another view tab is picked, so ⌘↓ has to be told to
-  /// stop listening — otherwise it scrolls a pane nobody can see.
+  /// Whether this chat owns the keyboard shortcuts and composer actions.
   active?: boolean;
+  /// Whether the transcript's tab is shown, including unfocused split panes.
+  visible?: boolean;
   /// A bot's chat: messages and the tasks it started, tool calls only as the
   /// live line while it works. See [BotTranscript].
   bot?: boolean;
@@ -189,7 +189,7 @@ const spots = new Map<string, Spot>();
 const anchorRows = (content: Element) => [...content.children].filter((n) => !n.hasAttribute("data-bot-passing"));
 
 /// The first row still on screen below the scroller's top edge.
-function topRow(scroller: HTMLElement, content: HTMLElement): { row: number; offset: number } | null {
+function topRow(scroller: HTMLElement, content: HTMLElement): { row: number; node: Element; offset: number } | null {
   const rows = anchorRows(content);
   const top = scroller.getBoundingClientRect().top;
   let lo = 0;
@@ -199,7 +199,8 @@ function topRow(scroller: HTMLElement, content: HTMLElement): { row: number; off
     if (rows[mid].getBoundingClientRect().bottom <= top) lo = mid + 1;
     else hi = mid;
   }
-  return lo < rows.length ? { row: lo, offset: rows[lo].getBoundingClientRect().top - top } : null;
+  const node = rows[lo];
+  return node ? { row: lo, node, offset: node.getBoundingClientRect().top - top } : null;
 }
 
 /// The cards to draw: the live set, but one beat behind when it empties.
@@ -268,6 +269,7 @@ export default function Chat({
   queuedMessages = [],
   onSendNow,
   active = true,
+  visible = true,
   bot = false,
   botId,
   earlier = NO_EARLIER,
@@ -550,11 +552,11 @@ export default function Chat({
     el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - at.offset;
     return true;
   };
-  const placeAtRef = useRef(placeAt);
-  placeAtRef.current = placeAt;
-  // A spot met while the chat tab is hidden waits for it to have a size,
-  // which the ResizeObserver below sees.
+  // A session switched during a tab reveal waits out the browser's scroll reset.
   const pendingSpot = useRef<Spot | null>(null);
+  // The mounted row still identifies the reader's place if history prepends while hidden.
+  const visibleRow = useRef<{ node: Element; offset: number } | null>(null);
+  const wasHidden = useRef(false);
 
   // A new session follows its bottom unless the reader left it scrolled up,
   // or the previous session's scroll position would decide whether this one
@@ -563,13 +565,14 @@ export default function Chat({
     // Another session's sends are not this one's.
     sentRef.current = sent;
     pendingSpot.current = null;
+    visibleRow.current = null;
     const at = sessionId ? spots.get(sessionId) : undefined;
     followRef.current = !at;
     if (!at || !sessionId) return;
     setDrawn({ sessionId, from: at.from, turns: at.turns });
     const el = scrollRef.current;
     const content = contentRef.current;
-    if (el && content && el.clientHeight === 0) pendingSpot.current = at;
+    if (el && content && (wasHidden.current || el.clientHeight === 0)) pendingSpot.current = at;
     else if (!el || !content || !placeAt(el, content, at)) {
       spots.delete(sessionId);
       followRef.current = true;
@@ -712,6 +715,7 @@ export default function Chat({
     const anchor = botAnchor.current.find((a) => a.node.isConnected);
     if (!el) return;
     snapToPixel();
+    if (visible && wasHidden.current) return;
     if (followRef.current) {
       pin(el);
     } else if (anchor) {
@@ -769,31 +773,60 @@ export default function Chat({
     return () => cancelAnimationFrame(frame);
   }, [botFocus, oldestKey, more]);
 
+  const settleScroll = useEffectEvent(() => {
+    const scroller = scrollRef.current;
+    const content = contentRef.current;
+    if (!scroller || !content) return;
+    if (!visible || scroller.clientHeight === 0) {
+      wasHidden.current = true;
+      return;
+    }
+    const revealed = wasHidden.current;
+    wasHidden.current = false;
+    const at = pendingSpot.current;
+    pendingSpot.current = null;
+    if (at && !followRef.current) {
+      if (!placeAt(scroller, content, at)) {
+        if (sessionId) spots.delete(sessionId);
+        followRef.current = true;
+      }
+    } else if (revealed && !followRef.current) {
+      const row = visibleRow.current;
+      if (row && content.contains(row.node)) {
+        glide.current = null;
+        scroller.scrollTop += row.node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - row.offset;
+      }
+    }
+    if (followRef.current) pin(scroller);
+    syncAtBottom();
+  });
+
   // Heights change with no React commit involved — Shiki highlighting lands
   // async and grows the content, and the composer growing shrinks this pane from
   // outside. Observing both boxes is the only signal that covers all of it; the
   // callback runs after layout but before paint, so re-pinning here never
   // flickers. Re-armed per session because the empty state unmounts these nodes.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const scroller = scrollRef.current;
     const content = contentRef.current;
     if (!scroller || !content) return;
-    const ro = new ResizeObserver(() => {
-      const at = pendingSpot.current;
-      if (at && scroller.clientHeight > 0) {
-        pendingSpot.current = null;
-        if (!placeAtRef.current(scroller, content, at)) {
-          if (session) spots.delete(session.sessionId);
-          followRef.current = true;
-        }
-      }
-      if (followRef.current) pin(scroller);
-      syncAtBottom();
-    });
+    if (scroller.clientHeight === 0) wasHidden.current = true;
+    const ro = new ResizeObserver(() => settleScroll());
     ro.observe(scroller);
     ro.observe(content);
     return () => ro.disconnect();
-  }, [session?.sessionId]);
+  }, [sessionId]);
+
+  useLayoutEffect(() => {
+    if (!visible) {
+      wasHidden.current = true;
+      return;
+    }
+    if (!wasHidden.current) return;
+    // Both commits can fit between resize deliveries, so settle after scroll events before paint.
+    const frame = requestAnimationFrame(() => settleScroll());
+    return () => cancelAnimationFrame(frame);
+  }, [visible, sessionId]);
 
   // Unfollow only on an upward gesture, not in onScroll: resize-induced clamp
   // scrolls land at the bottom and pinning writes land at the bottom, so
@@ -818,6 +851,12 @@ export default function Chat({
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    // WebKit can reset scrollTop on reveal and deliver its scroll event before resize.
+    if (!visible || el.clientHeight === 0) {
+      wasHidden.current = true;
+      return;
+    }
+    if (wasHidden.current) return;
     const g = glide.current;
     if (g && (Math.abs(el.scrollTop - g.to) <= 1 || performance.now() > g.until)) glide.current = null;
     // A card pick still reading back to its row is not the reader either: the
@@ -861,12 +900,12 @@ export default function Chat({
     noteAnchor();
     askOlder();
     // Taken on every scroll rather than on leaving: by the time anything here
-    // hears of a switch, the next session's rows are already in the DOM. A
-    // hidden chat has no rows on screen to take one from.
+    // hears of a switch, the old rows are already hidden or replaced.
     const content = contentRef.current;
-    if (!session || !content || el.clientHeight === 0) return;
+    if (!session || !content) return;
     const at = followRef.current ? null : topRow(el, content);
-    if (at) spots.set(session.sessionId, { ...at, from: held, turns: slideTurns, oldest: oldestKey });
+    visibleRow.current = at;
+    if (at) spots.set(session.sessionId, { row: at.row, offset: at.offset, from: held, turns: slideTurns, oldest: oldestKey });
     else spots.delete(session.sessionId);
   };
 

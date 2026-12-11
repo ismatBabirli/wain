@@ -7,14 +7,13 @@ import { TabBody } from "@/components/RightPanel";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import DemoThemeBar from "@/demo/ThemeBar";
+import { setOlderLoader } from "@/lib/olderPages";
 import type { AgentEvent, SessionSnapshot } from "@/types/events";
 import "../App.css";
 
 /// The real `Chat` inside the real `TabBody`, the way App hides the chat tab.
-/// The question: a chat left at the bottom, hidden while replies land, must
-/// still be at the bottom when its tab comes back. **Run check** plays that
-/// trip for a normal session and a bot chat, each several ways, and puts the
-/// verdict in the window title so a script can read it out of Safari too.
+/// Run check verifies the bottom pin and the scrolled-up position on reveal,
+/// including a scroll reset, for both task and bot transcripts.
 
 const SESSION = "demo-hidden-chat-scroll";
 
@@ -73,10 +72,10 @@ const ask = (n: number): AgentEvent =>
     ],
   });
 
-const snapshot = (events: AgentEvent[]): SessionSnapshot =>
+const snapshot = (events: AgentEvent[], hasHistory: boolean): SessionSnapshot =>
   ({
     events,
-    olderBefore: null,
+    olderBefore: hasHistory ? 1 : null,
     sessionId: SESSION,
     harness: "claude_code",
     cwd: "/tmp",
@@ -98,13 +97,14 @@ const noop = () => {};
 
 /// What happens before the reader leaves: nothing, a layout read on the way
 /// back, a question asked while away, or a picture opened and wheeled over.
-type Leg = "plain" | "layout" | "card" | "lightbox";
-const LEGS: Leg[] = ["plain", "layout", "card", "lightbox"];
+type Leg = "plain" | "layout" | "card" | "lightbox" | "reset";
+const LEGS: Leg[] = ["plain", "layout", "card", "lightbox", "reset"];
 
 function Demo() {
   const [events, setEvents] = useState(() => Array.from({ length: 6 }, (_, i) => exchange(i + 1)).flat());
   const [shown, setShown] = useState(true);
   const [bot, setBot] = useState(false);
+  const [hasHistory, setHasHistory] = useState(false);
   const [verdict, setVerdict] = useState("");
 
   const scroller = () => document.querySelector<HTMLElement>("[data-chat-box] .overflow-y-auto");
@@ -115,6 +115,12 @@ function Demo() {
   };
   const addExchange = (picture = false) =>
     setEvents((all) => [...all, ...exchange(all.length / 3 + 1, picture)]);
+
+  const resetOnReveal = (el: HTMLElement) => {
+    // Reproduce WebKit's reset and scroll event before resize observers run.
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event("scroll"));
+  };
 
   // The lightbox is a portal, outside the scroller in the DOM but inside
   // `Chat` in React's tree, so its wheel events reach the chat's `onWheel`.
@@ -151,10 +157,57 @@ function Demo() {
     }
     if (leg === "card") flushSync(() => setEvents((all) => [...all, ask(all.length)]));
     flushSync(() => setShown(true));
+    if (leg === "reset" && el) resetOnReveal(el);
     // Any sibling's layout effect measuring something on that commit.
     if (leg === "layout") void document.body.offsetHeight;
     await frames(4);
     return gap();
+  };
+
+  const scrolledTrip = async (rapid: boolean) => {
+    let historyRequests = 0;
+    if (rapid) {
+      // Keep every seeded turn drawn so a reset to the top reaches the history loader.
+      flushSync(() => {
+        setEvents(Array.from({ length: 16 }, (_, i) => exchange(i + 1)).flat());
+        setHasHistory(true);
+      });
+      await frames(4);
+    }
+    const el = scroller();
+    if (!el?.firstElementChild) throw new Error("no chat on screen");
+    el.scrollTop = Math.round((el.scrollHeight - el.clientHeight) / 2);
+    await frames(4);
+    const top = el.getBoundingClientRect().top;
+    const row = Array.from(el.firstElementChild.children).find((node) =>
+      !node.hasAttribute("data-bot-passing") && node.getBoundingClientRect().bottom > top,
+    );
+    if (!row) throw new Error("no visible row");
+    const offset = row.getBoundingClientRect().top - top;
+    setOlderLoader(() => {
+      historyRequests += 1;
+    });
+    try {
+      for (let i = 0; i < 3; i++) {
+        flushSync(() => setShown(false));
+        if (el.clientHeight !== 0) throw new Error("Chat was not hidden");
+        if (!rapid) {
+          await frames(2);
+          flushSync(() => addExchange());
+        }
+        flushSync(() => setShown(true));
+        resetOnReveal(el);
+        await frames(4);
+        const drift = row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
+        if (!row.isConnected || Math.abs(drift) > (rapid ? 0 : 1) || historyRequests > 0) {
+          throw new Error(`row moved ${drift}px, ${historyRequests} history requests`);
+        }
+      }
+    } finally {
+      setOlderLoader(noop);
+      if (rapid) flushSync(() => setHasHistory(false));
+    }
+    return rapid ? "0 history requests, held" : "held";
   };
 
   const runCheck = async () => {
@@ -171,8 +224,16 @@ function Demo() {
           results.push(`${name}: ${(e as Error).message}`);
         }
       }
+      for (const rapid of [false, true]) {
+        const name = `${isBot ? "bot" : "session"} ${rapid ? "rapid return" : "scrolled + replies"}`;
+        try {
+          results.push(`${name}: ${await scrolledTrip(rapid)}`);
+        } catch (e) {
+          results.push(`${name}: ${(e as Error).message}`);
+        }
+      }
     }
-    const pass = results.every((r) => r.endsWith("pinned"));
+    const pass = results.every((r) => r.endsWith("pinned") || r.endsWith("held"));
     const text = `${pass ? "PASS" : "FAIL"} — ${results.join(", ")}`;
     setVerdict(text);
     document.title = text;
@@ -218,9 +279,10 @@ function Demo() {
           <TabBody active={shown}>
             <div className="min-h-0 flex-1">
               <Chat
-                session={snapshot(events)}
+                session={snapshot(events, hasHistory)}
                 bot={bot}
                 active={shown}
+                visible={shown}
                 onOpenSubagent={noop}
                 onOpenSession={noop}
                 onOpenSubagentPanel={noop}

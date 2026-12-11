@@ -4658,7 +4658,7 @@ function App() {
       // Read here; the composer sends to the main view's session.
       return (
         <StreamingVisibilityContext value={shown && !pageOpen && !(settingsOpen && settingsReady)}>
-          <Chat {...paneState(key.slice("task:".length))} {...paneChat} active={false} />
+          <Chat {...paneState(key.slice("task:".length))} {...paneChat} active={false} visible={shown && !pageOpen} />
         </StreamingVisibilityContext>
       );
     }
@@ -5772,6 +5772,7 @@ function App() {
             }
             // Its own chords only while the chat tab is on screen.
             active={!pageOpen && viewTab === "chat"}
+            visible={!pageOpen && viewTab === "chat"}
           />
         )}
       </div>
