@@ -336,9 +336,12 @@ export function watchCloudReplyQueues(connected: ReadonlySet<ServerId>, changed:
   const pollQueue = async (server: ServerId, session: string) => {
     for (const reply of queuedCloudReplies(server, session)) {
       if (signal.aborted) return;
+      // An older server answered `queued` itself and will flush it; trust
+      // that queue instead of filing a permanent unconfirmed failure here.
+      const legacy: CloudMessageStatus = { snapshot: null, queued: null, issues: [] };
       const status = await invoke<CloudMessageStatus | null>("cloud_task_message_status", {
         sessionId: session, messageId: reply.id,
-      }, server, signal).catch((e) => String(e).includes("unknown command") ? null : undefined);
+      }, server, signal).catch((e) => String(e).includes("unknown command") ? legacy : undefined);
       const recovery = status === null || status?.uncertain
         ? await readCloudRecoveryStatus(server, session, reply.id, signal).catch(() => "unconfirmed") : undefined;
       if (signal.aborted || status === undefined || recovery === "queued") continue;

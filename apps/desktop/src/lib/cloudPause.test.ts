@@ -355,3 +355,40 @@ test("an edited composer send resolves the ordinary failure it replaces", async 
   expect(kept).toEqual([{ ...base, attempted: true, detached: true }]);
   expect(cloud.ordinaryCloudFailure(kept)).toBeUndefined();
 });
+
+test("an older server's queue poll drops the entry as delivered, not unconfirmed", async () => {
+  vi.useFakeTimers();
+  const cloud = await import("./cloudPause");
+  const transport = await import("./transport");
+  vi.spyOn(transport, "invoke").mockImplementation(async () => {
+    throw new Error("unknown command cloud_task_message_status");
+  });
+  const reply = { id: "reply", text: "Held on an older server", attachments: [], phase: "sending" as const };
+  cloud.updateQueuedCloudReply("machine", "task", reply.id, reply);
+  const stop = cloud.watchCloudReplyQueues(new Set(["machine"]), vi.fn());
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cloud.queuedCloudReplies("machine", "task")).toEqual([]);
+    expect(cloud.failedCloudReplies("machine", "task")).toEqual([]);
+  } finally {
+    stop();
+    vi.useRealTimers();
+  }
+});
+
+test("an older server without receipt commands clears its queued reply as delivered", async () => {
+  const cloud = await import("./cloudPause");
+  const transport = await import("./transport");
+  vi.spyOn(transport, "invoke").mockImplementation(async (cmd) => {
+    throw new Error(`unknown command ${cmd}`);
+  });
+  const reply = { id: "reply", text: "Held by the older queue", attachments: [], phase: "sending" as const };
+  cloud.updateQueuedCloudReply("machine", "task", reply.id, reply);
+  const stop = cloud.watchCloudReplyQueues(new Set(["machine"]), vi.fn());
+  try {
+    await vi.waitFor(() => expect(cloud.queuedCloudReplies("machine", "task")).toEqual([]));
+    expect(cloud.failedCloudReplies("machine", "task")).toEqual([]);
+  } finally {
+    stop();
+  }
+});

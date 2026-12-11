@@ -617,7 +617,10 @@ function App() {
         // Keep a draft from an interrupted launch when a new message replaces it in the composer.
         const resubmittingUncapturedDraft = pending?.phase === "send_failed" && pending.attempted === false &&
           !hasCloudReplyPayload(pending) && matchesCloudReply(pending, message, attachments);
-        if (pending && pending.phase !== "sent" && !isCloudReplyInFlight(pending.phase) && !resubmittingUncapturedDraft) {
+        // The edited send already resolved that never-attempted draft as the
+        // ordinary failure; filing the active slot again would resurrect it.
+        const superseded = !retry && ordinary?.id === pending?.id && !original && pending?.attempted === false;
+        if (pending && pending.phase !== "sent" && !isCloudReplyInFlight(pending.phase) && !resubmittingUncapturedDraft && !superseded) {
           updateFailedCloudReply(activeServer, session, pending.id, pending);
         }
         stage("sending");
