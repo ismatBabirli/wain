@@ -1563,17 +1563,13 @@ wrap_life_span_handler! {
             0
         }
 
-        /// Handled here. Left to CEF, a close on a child view is delivered
-        /// to the window holding it — Wain's main window — which raised the
-        /// app's own quit prompt for every tab closed. Answering `1` alone is
-        /// not enough either: CEF then waits for the view hierarchy to be
-        /// torn down, so the tab's view is pulled out of the window here and
-        /// `on_before_close` follows from that.
+        /// On X11, CEF sends `WM_DELETE_WINDOW` to the tab and completes the close in its handler.
+        /// On Mac and Windows, removing the child view here avoids a close request to Wain's main window.
         fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
             let view = browser.and_then(|b| b.host()).map(|h| handle_of(&h)).unwrap_or(0);
             #[cfg(target_os = "linux")]
             if view != 0 {
-                x11::destroy(view);
+                x11::refocus_webview(view);
             }
             #[cfg(windows)]
             if view != 0 {
@@ -1587,7 +1583,7 @@ wrap_life_span_handler! {
                 refocus_webview(view);
                 view.removeFromSuperview();
             }
-            1
+            if cfg!(target_os = "linux") { 0 } else { 1 }
         }
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
