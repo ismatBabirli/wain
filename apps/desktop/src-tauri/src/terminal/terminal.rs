@@ -482,8 +482,11 @@ struct Inner {
     pending_missed_ready_at: u64,
     /// Prompt-ready moments seen (PromptEnd, or PromptStart where an
     /// integration never emits PromptEnd): the clock the missed-start
-    /// protection above runs on, fish included.
+    /// protection above runs on, fish included. One per prompt cycle —
+    /// `ready_counted` latches within a cycle (reset at PromptStart) so
+    /// a redraw carrying duplex markers counts once, not twice.
     prompt_ready_count: u64,
+    ready_counted: bool,
     /// When the shell last became ready to consume a line — its next prompt
     /// drawn, not merely the previous command's exit (precmd hooks run
     /// between the two): a delivered line's freshness window runs from
@@ -771,12 +774,20 @@ impl Inner {
     /// edited at the next prompt. Lines typed at the prompt itself keep
     /// counting. Called at command exit and at PromptEnd.
     fn retire_foreground_lines(&mut self) {
+        let mut retired = false;
         for sub in self.subs.values_mut() {
             if sub.line_in_foreground {
                 sub.line.clear();
                 sub.line_unknown = false;
                 sub.line_in_foreground = false;
+                retired = true;
             }
+        }
+        // The screen-independent `user_typed` fallback (fish and
+        // unintegrated shells have no PromptEnd to clear it) retires with
+        // the foreground keys it came from: at exit, those keys are done.
+        if retired {
+            self.user_typed = false;
         }
     }
 
@@ -850,16 +861,25 @@ impl Inner {
                 ordered.sort_by_key(|&i| self.submitted[i].write_order.unwrap_or(u64::MAX));
                 // Scan in write order and stop at the first unknown stamp:
                 // past it, a textual match belongs to a later line than the
-                // start this unknown line is about to produce.
+                // start this unknown line is about to produce. But the
+                // unknown boundary itself is not assigned over an earlier
+                // unresolved known line (a history-expanded agent line
+                // whose stamp needs no textual match): the earliest entry
+                // takes that start instead.
+                let first = ordered.first().copied();
                 let mut boundary = None;
                 for &i in &ordered {
                     let entry = &self.submitted[i];
-                    if entry.unknown || textual(entry) {
+                    if textual(entry) {
                         boundary = Some(i);
                         break;
                     }
+                    if entry.unknown {
+                        boundary = Some(first.unwrap_or(i));
+                        break;
+                    }
                 }
-                boundary.or_else(|| ordered.first().copied())
+                boundary.or(first)
             })
         } else {
             // Write order, skipping known-empty lines: a blank Enter starts
@@ -1110,6 +1130,7 @@ impl Inner {
             match mark {
                 ShellMark::PromptStart => {
                     self.at_prompt = false;
+                    self.ready_counted = false;
                     // PromptStart marks readiness only for integrations that
                     // never emit PromptEnd (fish): a second start with no end
                     // since is the tell. On bash/zsh this mark precedes the
@@ -1122,7 +1143,10 @@ impl Inner {
                     self.prompt_cycle_open = true;
                     if self.no_prompt_end {
                         self.ready_at = Some(Instant::now());
-                        self.prompt_ready_count += 1;
+                        if !self.ready_counted {
+                            self.prompt_ready_count += 1;
+                            self.ready_counted = true;
+                        }
                     }
                 }
                 ShellMark::PromptEnd => {
@@ -1143,7 +1167,10 @@ impl Inner {
                     // starts right after it — clearing now would let the
                     // poll discard it in between. The count bars the
                     // settle until the next prompt-ready moment.
-                    self.prompt_ready_count += 1;
+                    if !self.ready_counted {
+                        self.prompt_ready_count += 1;
+                        self.ready_counted = true;
+                    }
                     self.retire_foreground_lines();
                 }
                 ShellMark::CommandLine(line) => self.next_line = Some(line),
@@ -1656,6 +1683,7 @@ impl Term {
                 pending_missed_start: None,
                 pending_missed_ready_at: 0,
                 prompt_ready_count: 0,
+                ready_counted: false,
                 ready_at: None,
                 no_prompt_end: false,
                 prompt_cycle_open: false,
@@ -3020,11 +3048,19 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool, pending_id: Option<&
             not_a_password(term)?;
             // Stamped queued, delivered by the writer at the Enter write:
             // the grace clock starts when the PTY actually receives it.
+            let busy = {
+                let inner = lock(&term.inner);
+                inner.reader_line_busy().then(|| inner.name())
+            };
+            if let Some(name) = busy {
+                // Clear our typed-but-unsubmitted line before yielding:
+                // reader keys queued behind this typing would otherwise
+                // append to it and submit it as theirs.
+                let _ = term.write(b"\x15", &[], 0);
+                bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", name);
+            }
             let seq = {
                 let mut inner = lock(&term.inner);
-                if inner.reader_line_busy() {
-                    bail!("The user is typing in {}. Try again later, or ask them; never type over their line.", inner.name());
-                }
                 let agent_id = pending_id.map(|pid| pid.to_string());
                 inner.stamp_submitted(false, 0, 0, line, false, agent_id)
             };
