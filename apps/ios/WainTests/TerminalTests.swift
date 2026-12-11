@@ -33,6 +33,8 @@ final class TerminalTests: XCTestCase {
         XCTAssertTrue(bare.isEnded)
         XCTAssertFalse(bare.isPrivate)
         XCTAssertTrue(try info(#"{"id":"t3","sessionId":"s","private":true}"#).isPrivate, "a Cloud sign-in's terminal")
+        XCTAssertFalse(bare.background, "absent on an older server reads as shown")
+        XCTAssertTrue(try info(#"{"id":"t4","sessionId":"s","openedBy":"agent","background":true}"#).background, "routine agent work (#425)")
     }
 
     func testTheBarSaysWhatMattersMost() throws {

@@ -28,6 +28,7 @@ const base: Term = {
   end: 0,
   integrated: true,
   private: false,
+  background: false,
   server: "local",
 };
 

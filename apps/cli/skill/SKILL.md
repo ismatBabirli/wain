@@ -689,6 +689,7 @@ stay in your own shell tool.
 wain terminal ls                                   # number, name, what runs, ports, who opened it
 wain terminal run "npm test"                       # in the one you used last, or a fresh one
 wain terminal run --new --name "dev server" --wait-for "ready on" "npm run dev"
+wain terminal run --visible --new "npm run dev"            # the user asked to try it themselves
 wain terminal run --wait-exit "cargo build"        # waits for it to end; --timeout 600 at most
 wain terminal read --new                           # what came since you last read
 wain terminal read 2 --lines 40                    # the last 40 lines of Terminal 2
@@ -711,6 +712,13 @@ but types into, stops or ends none.
 and the user is asked to type it there; wait for it rather than working around
 it. **Leave the user's own commands and terminals alone**: stopping or ending
 one they started takes `--user-asked`, which means they asked you to.
+
+`--visible` on `new` and `run` marks work the user explicitly asked to watch or
+use — running the app for them to try — as theirs to see. Without it, a terminal
+you opened is routine background: it stays readable with `read`, and once you
+have read its output and it has sat idle half a minute, Wain closes it so short
+commands do not pile up. A terminal the user opens, takes over or renames is
+never closed that way, and nothing running under one is stopped by the close.
 
 ## Sharing a dev server
 

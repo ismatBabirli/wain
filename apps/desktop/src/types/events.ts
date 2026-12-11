@@ -3572,7 +3572,13 @@ integrated: boolean,
  * An agent's own sign-in on a Wain Cloud machine (#257): the reader's
  * alone, kept on no disk and out of the agent's reach.
  */
-private: boolean, };
+private: boolean,
+/**
+ * Routine agent work (#425): opened by the agent without `--visible`
+ * and never taken over by the reader. Clients still show it today; this
+ * is the classification a later visibility change hides behind.
+ */
+background: boolean, };
 
 /**
  * The four switches, on unless turned off. `at` is when they were last set,
