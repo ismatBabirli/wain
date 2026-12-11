@@ -149,6 +149,11 @@ data class SessionItem(
     val pinned: Boolean? = null,
     /** Set aside by the reader: started, not wanted now. */
     val aside: Boolean? = null,
+    /**
+     * Put to sleep by the reader (#396): agent, terminals and the processes it started are stopped,
+     * the conversation kept. Absent from an older server, which reads as awake.
+     */
+    val sleeping: Boolean? = null,
     val parentSessionId: String? = null,
     val created: String? = null,
     val need: Need? = null,
@@ -178,6 +183,26 @@ data class IssueLink(val tracker: String = "", val id: String = "", val identifi
 /** A pull request put away from a session's view, the server's `DismissedPr`: matched by URL. */
 @Serializable
 data class DismissedPr(val url: String = "", val number: Int = 0, val title: String = "")
+
+/**
+ * What a sleep or a wake answered (#396). Every field defaulted: the item is the row's next
+ * reading either way, and a server answering less still replaced nothing rather than failing the row.
+ */
+@Serializable
+data class SleepOutcome(
+    val sessionId: String = "",
+    val sleeping: Boolean? = null,
+    /** One line per thing sleep stopped, for the reader to see. */
+    val stopped: List<String> = emptyList(),
+    /**
+     * What stands in sleep's way on an unconfirmed ask (#396): the client explains these and
+     * repeats the ask with `blockedToken`, or stops nothing.
+     */
+    val blocked: List<String> = emptyList(),
+    /** The shown blockers' fingerprint: work changed since the ask mismatches. */
+    val blockedToken: String = "",
+    val item: SessionItem? = null,
+)
 
 /** A bot, as `list_bots` answers it. Its chat is any session whose `cwd` is `path`. */
 @Serializable
@@ -497,7 +522,7 @@ sealed interface Payload {
     data class AgentSwitched(val from: String?, val to: String) : Payload
     /** The agent ran a command in a shared terminal (#270): a row that opens it. */
     data class TerminalCommand(val commandId: String, val terminalId: String, val terminal: String, val command: String) : Payload
-    data class TerminalCommandEnded(val commandId: String, val exitCode: Int?, val stopped: Boolean) : Payload
+    data class TerminalCommandEnded(val commandId: String, val exitCode: Int?, val stopped: Boolean, val failed: String? = null) : Payload
     data class Other(val type: String) : Payload
 
     /** Superseded or running counters the server never logs either. */
@@ -569,7 +594,7 @@ sealed interface Payload {
             "terminal_command" -> TerminalCommand(
                 o["commandId"].str ?: return null, o["terminalId"].str ?: return null, o["terminal"].str ?: "Terminal", o["command"].str ?: return null,
             )
-            "terminal_command_ended" -> TerminalCommandEnded(o["commandId"].str ?: return null, o["exitCode"].int, o["stopped"].bool ?: false)
+            "terminal_command_ended" -> TerminalCommandEnded(o["commandId"].str ?: return null, o["exitCode"].int, o["stopped"].bool ?: false, o["failed"].str)
             "background_tasks_changed" -> BackgroundTasks(decodeList(o["tasks"]))
             "subagent_started" -> SubagentStarted(o["agentId"].str ?: "", o["label"].str, o["description"].str)
             "subagent_progress" -> SubagentProgress(o["agentId"].str ?: "", o["description"].str)

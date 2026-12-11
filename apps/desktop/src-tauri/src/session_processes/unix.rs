@@ -69,6 +69,7 @@ impl Launch {
             terminal: self.terminal,
             nested: false,
             pending: false,
+            owed: false,
             observed: Vec::new(),
         }
         .save(&self.dir)
@@ -89,6 +90,12 @@ struct Scope {
     #[serde(default)]
     nested: bool,
     pending: bool,
+    /// Cleanup still owed regardless of the row's state — marked by a settle
+    /// or delete (whose verification can fail and leave the row active).
+    /// A sleep's tentative mark leaves this false: its rollback, or the
+    /// retry loop's awake-session skip, must never turn it into owed work.
+    #[serde(default)]
+    owed: bool,
     observed: Vec<Identity>,
 }
 
@@ -296,7 +303,19 @@ fn scopes(dir: &Path) -> Inventory {
 }
 
 fn read_scope(path: &Path) -> Result<Scope> {
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    let bytes = std::fs::read(path)?;
+    let mut scope: Scope = serde_json::from_slice(&bytes)?;
+    // Records from before `owed` existed: pending then meant a settle or
+    // delete owed the cleanup, the only marks there were. An explicit
+    // false — a sleep's tentative mark — stays false.
+    if scope.pending
+        && !scope.owed
+        && serde_json::from_slice::<serde_json::Value>(&bytes)
+            .is_ok_and(|value| value.get("owed").is_none())
+    {
+        scope.owed = true;
+    }
+    Ok(scope)
 }
 
 // Check twice because a scope's last visible parent can fork during a scan.
@@ -338,9 +357,56 @@ fn prune(dir: &Path, scopes: &mut Vec<Scope>) -> Result<()> {
     Ok(())
 }
 
-/// Marks this generation for cleanup before any process can be reparented.
+/// Marks this generation for cleanup before any process can be reparented,
+/// owed: a settle or delete whose later verification fails still owes it.
 pub(crate) async fn mark_pending(id: &str) -> Result<()> {
-    mark(id, false).await
+    mark(id, false, true).await
+}
+
+/// Marks for a sleep (#396): tentative, until the sleep's own cleanup runs.
+/// Rolled back un-marked if the sleep fails here, and never owed to the
+/// retry loop on an awake row.
+pub(crate) async fn mark_tentative(id: &str) -> Result<()> {
+    mark(id, false, false).await
+}
+
+/// The scope tokens already pending for `id`, for a caller about to mark
+/// more and roll back on failure (sleep, #396): marking saves scope by
+/// scope, so a failure midway leaves the earlier ones pending — and the
+/// retry loop cleans pending scopes even of a session still awake.
+pub(crate) async fn pending_tokens(id: &str) -> Result<std::collections::HashSet<String>> {
+    let dir = journal().await?;
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        Ok(scopes(&dir)
+            .scopes
+            .into_iter()
+            .filter(|scope| scope.id == id && scope.pending)
+            .map(|scope| scope.token)
+            .collect())
+    })
+    .await?
+}
+
+/// Un-marks the scopes `id` gained pending marks since `before` was taken —
+/// sleep's failed-mark rollback. Scopes pending before it are untouched:
+/// they belong to an earlier cleanup still owed.
+pub(crate) async fn unmark_new(id: &str, before: &std::collections::HashSet<String>) -> Result<()> {
+    let dir = journal().await?;
+    let (id, before) = (id.to_string(), before.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut failure = None;
+        for mut scope in scopes(&dir).scopes {
+            if scope.id == id && scope.pending && !before.contains(&scope.token) {
+                scope.pending = false;
+                if let Err(e) = scope.save(&dir) {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    })
+    .await?
 }
 
 fn old_enough(path: &Path) -> bool {
@@ -356,6 +422,7 @@ fn record_nested(
     records: &[Scope],
     scope: &Scope,
     table: &HashMap<u32, process::Process>,
+    owed: bool,
 ) -> Result<()> {
     let Some(owned) = scope.owned()? else {
         return Ok(());
@@ -382,6 +449,7 @@ fn record_nested(
             terminal: true,
             nested: true,
             pending: true,
+            owed: owed || scope.owed,
             observed,
         };
         if let Err(e) = nested.save(dir) {
@@ -391,30 +459,41 @@ fn record_nested(
     failure.map_or(Ok(()), Err)
 }
 
-async fn mark(id: &str, unindexed: bool) -> Result<()> {
+async fn mark(id: &str, unindexed: bool, owed: bool) -> Result<()> {
     let dir = journal().await?;
     let id = id.to_string();
     tokio::task::spawn_blocking(move || {
         let Inventory { scopes: records, incomplete } = scopes(&dir);
+        // Owed marks upgrade scopes an earlier tentative mark left pending:
+        // a settle after a failed sleep owes their cleanup in full.
+        let mut failure = incomplete;
+        if owed {
+            for mut scope in records.iter().filter(|s| s.id == id && s.pending && !s.owed).cloned() {
+                scope.owed = true;
+                if let Err(e) = scope.save(&dir) {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
         let candidates = records
             .iter()
             .filter(|s| s.id == id && !s.pending && (!unindexed || old_enough(&s.path(&dir))));
         let mut candidates = candidates.peekable();
         if candidates.peek().is_none() {
-            return incomplete.map_or(Ok(()), Err);
+            return failure.map_or(Ok(()), Err);
         }
         let table = process::snapshot();
         let boot = boot();
-        let mut failure = incomplete;
         for mut scope in candidates.cloned() {
             if let (Ok(table), Ok(boot)) = (&table, &boot) {
                 if scope.boot == *boot {
-                    if let Err(e) = record_nested(&dir, &records, &scope, table) {
+                    if let Err(e) = record_nested(&dir, &records, &scope, table, owed) {
                         failure.get_or_insert(e);
                     }
                 }
             }
             scope.pending = true;
+            scope.owed |= owed;
             if let Err(e) = scope.save(&dir) {
                 failure.get_or_insert(e);
             }
@@ -432,7 +511,10 @@ async fn mark(id: &str, unindexed: bool) -> Result<()> {
 
 /// Reaps only recorded scopes, leaving an incomplete one on disk for retry.
 /// The harness retains responsibility for shutting down its own live root.
-pub(crate) async fn clean_pending(id: &str, live_agent: Option<u32>) -> Result<bool> {
+/// `owed_only` restricts the reap to scopes a settle or delete still owes —
+/// the retry loop's awake-row arm, where a sleep's tentative marks must not
+/// be cleaned under a session nobody stopped.
+pub(crate) async fn clean_pending(id: &str, live_agent: Option<u32>, owed_only: bool) -> Result<bool> {
     let dir = journal().await?;
     let id = id.to_string();
     let (scopes, agent, incomplete) = tokio::task::spawn_blocking({
@@ -443,7 +525,7 @@ pub(crate) async fn clean_pending(id: &str, live_agent: Option<u32>) -> Result<b
             (
                 inventory.scopes
                     .into_iter()
-                    .filter(|s| s.id == id && s.pending)
+                    .filter(|s| s.id == id && s.pending && (!owed_only || s.owed))
                     .collect::<Vec<_>>(),
                 agent,
                 inventory.incomplete,
@@ -495,29 +577,49 @@ async fn retry() -> Result<()> {
         .into_iter()
         .map(|item| (item.session_id, item.archived))
         .collect();
+    // Tentative pending alone never cleans a session the index still holds
+    // awake: a mark whose sleep then failed (its rollback included) would
+    // otherwise stop that session's processes minutes later, unannounced.
+    // What an awake row still owes is cleanup a settle or delete verified
+    // against and failed — those scopes are marked owed, and only they
+    // redrive here. The filter is a scan-time hint; the under-lock reading
+    // below decides, so a session unsettled between the two is never
+    // cleaned on the stale scan's say-so beyond what it owes.
     let ids: HashSet<_> = scopes
         .into_iter()
         .filter(|s| {
-            s.pending
+            s.owed
                 || match index.get(&s.id) {
                     Some(&archived) => archived,
-                    None => old_enough(&s.path(&dir)),
+                    None => s.pending || old_enough(&s.path(&dir)),
                 }
         })
         .map(|s| s.id)
         .collect();
     for id in ids {
         let _guard = super::lock(&id).await;
-        let marked = match crate::store::get_session_index_item(&id).await? {
-            Some(item) if item.archived => mark_pending(&id).await,
-            None => mark(&id, true).await,
-            _ => Ok(()),
-        };
-        if let Err(e) = marked {
-            eprintln!("[session processes] could not persist pending cleanup: {e:#}");
-        }
-        if let Err(e) = clean_pending(&id, None).await {
-            eprintln!("[session processes] cleanup retry failed: {e:#}");
+        match crate::store::get_session_index_item(&id).await? {
+            Some(item) if item.archived => {
+                if let Err(e) = mark_pending(&id).await {
+                    eprintln!("[session processes] could not persist pending cleanup: {e:#}");
+                }
+                if let Err(e) = clean_pending(&id, None, false).await {
+                    eprintln!("[session processes] cleanup retry failed: {e:#}");
+                }
+            }
+            None => {
+                if let Err(e) = mark(&id, true, true).await {
+                    eprintln!("[session processes] could not persist pending cleanup: {e:#}");
+                }
+                if let Err(e) = clean_pending(&id, None, false).await {
+                    eprintln!("[session processes] cleanup retry failed: {e:#}");
+                }
+            }
+            Some(_) => {
+                if let Err(e) = clean_pending(&id, None, true).await {
+                    eprintln!("[session processes] cleanup retry failed: {e:#}");
+                }
+            }
         }
     }
     Ok(())
@@ -670,7 +772,7 @@ mod tests {
                 std::fs::create_dir_all(&dir).unwrap();
                 Scope {
                     id: "parent".into(), root: None, sid: process.id(), token: uuid::Uuid::new_v4().to_string(),
-                    boot: boot().unwrap(), terminal: false, nested: false, pending: true, observed: Vec::new(),
+                    boot: boot().unwrap(), terminal: false, nested: false, pending: true, owed: false, observed: Vec::new(),
                 }.save(&dir).unwrap();
                 let sink = Sink::new(|_, _| {});
                 let request = uuid::Uuid::new_v4().to_string();
@@ -722,6 +824,7 @@ mod tests {
             terminal: false,
             nested: false,
             pending: true,
+            owed: false,
             observed: Vec::new(),
         };
         scope.save(&dir).unwrap();
@@ -779,6 +882,7 @@ mod tests {
             terminal: false,
             nested: false,
             pending: true,
+            owed: false,
             observed: Vec::new(),
         };
         scope.save(&dir).unwrap();
@@ -829,6 +933,7 @@ mod tests {
             terminal: false,
             nested: false,
             pending: false,
+            owed: false,
             observed: Vec::new(),
         };
         scope.save(&dir).unwrap();
@@ -871,9 +976,10 @@ mod tests {
             terminal: false,
             nested: false,
             pending: false,
+            owed: false,
             observed: Vec::new(),
         };
-        record_nested(&dir, &[], &scope, &process::snapshot().unwrap()).unwrap();
+        record_nested(&dir, &[], &scope, &process::snapshot().unwrap(), false).unwrap();
         let mut recorded = scopes(&dir).scopes;
         assert_eq!(recorded.len(), 1);
         let nested = recorded.first_mut().unwrap();

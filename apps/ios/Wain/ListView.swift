@@ -273,6 +273,27 @@ struct SessionList: View {
         } message: { _ in
             Text("Its conversation goes for good.")
         }
+        // What a sleep stopped (#396), said once where the reader slept it.
+        .alert("Session asleep", isPresented: Binding(
+            get: { store.sleepNote != nil }, set: { if !$0 { store.sleepNote = nil } }
+        )) {
+            Button("OK") { store.sleepNote = nil }
+        } message: {
+            Text(store.sleepNote ?? "")
+        }
+        // What sleep would stop, asked before anything is interrupted (#396).
+        .alert("Sleep this session?", isPresented: Binding(
+            get: { store.sleepAsk != nil }, set: { if !$0 { store.sleepAsk = nil } }
+        )) {
+            Button("Keep awake", role: .cancel) { store.sleepAsk = nil }
+            Button("Sleep anyway", role: .destructive) {
+                let ask = store.sleepAsk
+                store.sleepAsk = nil
+                if let ask { Task { await store.sleep(ask.key, confirmedToken: ask.token) } }
+            }
+        } message: {
+            Text((store.sleepAsk?.blocked ?? []).joined(separator: "\n"))
+        }
         // Again once a server comes up: a view opened before it connected read nothing from it.
         // Drafts and settled are read whatever the view, and an empty live list counts what was settled today.
         .task(id: "\(mode) \(store.live.filter { store.serverState[$0.id] == .connected }.count) \(store.draftsRevision)") {
@@ -609,6 +630,15 @@ private struct RowMenu: View {
                 set(["archived": true])
             }
         }
+        // Sleep stops even a running turn — the reader asked for it, and the
+        // outcome says what it stopped. Never on a settled row, already stopped.
+        if !settled {
+            if item.sleeping == true {
+                Button("Wake session", systemImage: "sunrise.fill") { Task { await store.wake(key) } }
+            } else {
+                Button("Sleep session", systemImage: "moon.zzz.fill") { Task { await store.sleep(key) } }
+            }
+        }
         if nested {
             Button("Detach from parent", systemImage: "scissors") { Task { await store.detach(key) } }
         }
@@ -653,7 +683,8 @@ struct SessionRow: View {
                 finished: item.finished == true && !item.busy,
                 lines: lines, pr: pr, bell: store.chatSetting(key.server, key.id),
                 checks: pr?.state == "OPEN" && pr?.checksState == "RUNNING", working: item.busy,
-                offline: store.offline(key.server), cloud: store.cloudMachine(of: key.server) != nil, muted: muted)
+                offline: store.offline(key.server), cloud: store.cloudMachine(of: key.server) != nil, muted: muted,
+                sleeping: item.sleeping == true)
     }
 }
 
@@ -681,6 +712,8 @@ struct RowLine: View {
     /// It runs on a Wain Cloud machine of its own: a small cloud after the title.
     var cloud = false
     var muted = false
+    /// Asleep (#396): a small moon after the title, beside the cloud's place.
+    var sleeping = false
 
     private var contentOpacity: Double { muted ? 0.3 : 1 }
 
@@ -711,6 +744,10 @@ struct RowLine: View {
                         Image(systemName: "cloud").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.tertiary)
                             .accessibilityLabel("Cloud")
                     }
+                    if sleeping {
+                        Image(systemName: "moon.zzz.fill").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.tertiary)
+                            .accessibilityLabel("Asleep")
+                    }
                 }
                 .opacity(contentOpacity)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -737,6 +774,7 @@ struct RowLine: View {
             working && !asking && !offline ? "Running" : nil,
             finished ? "Finished" : nil,
             unread ? "unread replies" : nil,
+            sleeping ? "Asleep" : nil,
         ].compactMap { $0 }.joined(separator: ", "))
     }
 

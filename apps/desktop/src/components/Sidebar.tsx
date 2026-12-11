@@ -15,6 +15,8 @@ import {
   GitBranchPlus,
   GripVertical,
   Link2,
+  Moon,
+  Sunrise,
   Unlink,
   Pin,
   Plus,
@@ -200,6 +202,10 @@ type SidebarProps = {
   /// Puts the unread mark back on a session the reader has already read, so it
   /// rejoins the Completed run.
   onMarkUnread: (sessionId: string) => void;
+  /// Puts a session to sleep, or wakes it (#396): stops the agent, terminals
+  /// and what they started; the conversation stays readable either way.
+  onSleepSession?: (sessionId: string) => void;
+  onWakeSession?: (sessionId: string) => void;
   /// Which side the rows handed down are from — the side the index was read
   /// for, never the side the toggle was last pressed to. The two differ for the
   /// length of a fetch, and drawing this list by the other one's rules re-keys
@@ -1234,6 +1240,8 @@ export default function Sidebar({
   onFork,
   onDelete,
   onMarkUnread,
+  onSleepSession,
+  onWakeSession,
   archivedShown,
   archivedRequested,
   onToggleArchived,
@@ -1795,6 +1803,8 @@ export default function Sidebar({
                           attachBots={onAttach && attachTargets(bots, item)}
                           onAttach={onAttach}
                           onMarkUnread={onMarkUnread}
+                          onSleepSession={onSleepSession}
+                          onWakeSession={onWakeSession}
                           rail
                         >
                           {trigger}
@@ -2111,6 +2121,8 @@ export default function Sidebar({
                     attachBots={onAttach && attachTargets(bots, item)}
                     onAttach={onAttach}
                     onMarkUnread={onMarkUnread}
+                    onSleepSession={onSleepSession}
+                    onWakeSession={onWakeSession}
                   />
                 )) : []),
             ];
@@ -3492,6 +3504,7 @@ export function RowMenu({
   onSettle,
   onUnsettle,
   pin,
+  sleep,
   children,
 }: {
   onFork: (worktree: boolean) => void;
@@ -3520,6 +3533,9 @@ export function RowMenu({
   onSettle?: () => void;
   onUnsettle?: () => void;
   pin?: { pinned: boolean; toggle: () => void };
+  /// Sleep or wake (#396). Absent where there is nothing to offer: a settled
+  /// row, whose session is already stopped.
+  sleep?: { sleeping: boolean; toggle: () => void };
   /// Whether the row reads as set aside, and so which way the item turns.
   /// Absent where the item would move nothing.
   aside?: boolean;
@@ -3643,6 +3659,13 @@ export function RowMenu({
               <ContextMenuItem className="text-ui" onSelect={() => onSetAside(!aside)}>
                 {aside ? <ArchiveRestore /> : <Archive />}
                 {aside ? "Bring back" : "Set aside"}
+              </ContextMenuItem>
+            )}
+
+            {sleep && (
+              <ContextMenuItem className="text-ui" onSelect={sleep.toggle}>
+                {sleep.sleeping ? <Sunrise /> : <Moon />}
+                {sleep.sleeping ? "Wake session" : "Sleep session"}
               </ContextMenuItem>
             )}
 
@@ -3846,6 +3869,8 @@ function SessionMenu({
   attachBots,
   onAttach,
   onMarkUnread,
+  onSleepSession,
+  onWakeSession,
   rail = false,
   children,
 }: Pick<
@@ -3862,6 +3887,8 @@ function SessionMenu({
   | "attachBots"
   | "onAttach"
   | "onMarkUnread"
+  | "onSleepSession"
+  | "onWakeSession"
 > & { rail?: boolean; children: React.ReactNode }) {
   const setArchived = (archived: boolean) => void onSetFlags(item.sessionId, { archived });
   return (
@@ -3877,6 +3904,18 @@ function SessionMenu({
       onSetAside={(v) =>
         // Setting aside unpins, or the row would stay up in Pinned.
         void onSetFlags(item.sessionId, v ? { aside: true, pinned: false } : { aside: false })
+      }
+      // Never on a settled row, whose session is already stopped (#396).
+      sleep={
+        item.archived || (item.sleeping ? !onWakeSession : !onSleepSession)
+          ? undefined
+          : {
+              sleeping: !!item.sleeping,
+              toggle: () => {
+                if (item.sleeping) onWakeSession?.(item.sessionId);
+                else onSleepSession?.(item.sessionId);
+              },
+            }
       }
       // Only a read, finished session can take the mark back: a settled one
       // has left the live list the Completed run lives in, and anything but
@@ -3943,6 +3982,8 @@ function SessionRow({
   attachBots,
   onAttach,
   onMarkUnread,
+  onSleepSession,
+  onWakeSession,
 }: {
   item: SessionIndexItem;
   /// Levels below the top; 0 draws no connector at all. See [`sessionRows`] —
@@ -3993,6 +4034,8 @@ function SessionRow({
   attachBots?: AttachTarget[];
   onAttach?: (sessionId: string, bot: Bot) => Promise<void>;
   onMarkUnread: (sessionId: string) => void;
+  onSleepSession?: (sessionId: string) => void;
+  onWakeSession?: (sessionId: string) => void;
 }) {
   // The keyboard shortcut can walk the selection past the fold, and `nearest`
   // means a row selected by click — already in view — doesn't scroll at all.
@@ -4027,9 +4070,9 @@ function SessionRow({
   const live =
     !!offline || (marksLive && shownPr?.checksState === "RUNNING") || working || resuming;
   // Fade the row's ordinary content and keep its status marks readable.
-  const rowFade = !active && (aside || faded) && cn(
+  const rowFade = !active && (aside || faded || item.sleeping) && cn(
     "transition-opacity row-reached:opacity-100 group-focus-visible:opacity-100",
-    aside ? "opacity-30" : "opacity-50",
+    aside || item.sleeping ? "opacity-30" : "opacity-50",
   );
   // While the jump modifier is held, this row's digit takes the slot.
   const digit = useJumpDigit(item.sessionId);
@@ -4048,6 +4091,8 @@ function SessionRow({
       attachBots={attachBots}
       onAttach={onAttach}
       onMarkUnread={onMarkUnread}
+      onSleepSession={onSleepSession}
+      onWakeSession={onWakeSession}
     >
       {/* A button can't nest a button, so the row is a div with a click handler
           and the pin/settle controls are the only real buttons inside it. */}
@@ -4061,6 +4106,7 @@ function SessionRow({
           working && !offline && "Running",
           finished && "Finished",
           unread && "unread replies",
+          item.sleeping && "Asleep",
           offline,
           resuming && !offline && "Resumes after a restart",
         ].filter(Boolean).join(", ")}
@@ -4232,6 +4278,11 @@ function SessionRow({
             ) : (
               <CloudIcon role="img" aria-hidden={false} aria-label="Runs on Cloud" className="size-3 shrink-0 text-muted-foreground" />
             ))}
+          {/* Asleep (#396): its agent, terminals and processes are stopped,
+              its conversation kept. Muted and small like the marks beside it. */}
+          {item.sleeping && (
+            <Moon role="img" aria-hidden={false} aria-label="Asleep" className="size-3 shrink-0 text-muted-foreground" />
+          )}
           <ChatNotifyMark server={serverOfSession(item.sessionId)} sessionId={item.sessionId} />
         </span>
 
