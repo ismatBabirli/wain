@@ -1,9 +1,12 @@
 # A beta of the app and the CLI from every push to `main`, so a change can be
 # tried as soon as it lands. Stable releases stay tag-driven (release.yml).
 #
-# A beta is the next patch plus this workflow's run number: `v0.37.1-beta.12`
-# and `cli-v0.21.1-beta.12` after 0.37.0 and 0.21.0 (beta-version.sh), written
-# into the build and never committed. Semver sorts it below 0.37.1, so beta
+# A beta is the next patch plus one past the highest beta that patch
+# already has: `v0.37.1-beta.12` and `cli-v0.21.1-beta.12` after 0.37.0 and
+# 0.21.0 (beta-version.sh), written into the build and never committed. Each
+# version counts from beta.1 (#477); the seeds are its existing tags and
+# beta.json, which prune never deletes, so a pruned number is never
+# reissued while its cycle runs. Semver sorts it below 0.37.1, so beta
 # users move onto the next stable release when it ships.
 #
 # The tags are made here with the Actions token, which the "release tags:
@@ -58,11 +61,23 @@ jobs:
     outputs:
       app: ${{ steps.next.outputs.app }}
       cli: ${{ steps.next.outputs.cli }}
+      n: ${{ steps.next.outputs.n }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # The seeds beta-version.sh counts from: every tag with the commit
+      # it names (a re-run finds its own there), and beta.json on the
+      # `updates` branch, the newest published beta, which prune cannot
+      # delete — a missing one seeds nothing rather than failing the run.
       - id: next
-        run: .github/scripts/beta-version.sh next "$GITHUB_RUN_NUMBER" | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/" --paginate \
+            --jq '.[] | "\(.ref | ltrimstr("refs/tags/"))\t\(.object.sha)"' > "$RUNNER_TEMP/tags.tsv"
+          manifest="$(gh api "repos/${GITHUB_REPOSITORY}/contents/beta.json?ref=updates" -H "Accept: application/vnd.github.raw" --jq .version 2>/dev/null || true)"
+          .github/scripts/beta-version.sh next "$RUNNER_TEMP/tags.tsv" "$manifest" "$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT"
 
       # A re-run finds its own tags and goes on. A tag on another commit means
       # the beta number was used before, which stops the run.
