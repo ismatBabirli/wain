@@ -489,12 +489,16 @@ fn record_pending(home: &Path, records: &[OwnedRecord]) {
             // pid+port under a different birth is a different record, and
             // deduping it away would leave it untracked when the stale one
             // is eventually dropped.
-            if !kept
-                .iter()
-                .any(|r| r.pid == record.pid && r.port == record.port && r.born == record.born)
+            if let Some(existing) = kept
+                .iter_mut()
+                .find(|r| r.pid == record.pid && r.port == record.port && r.born == record.born)
             {
-                kept.push(record);
+                // Same identity re-journaled: a Delete obligation arriving
+                // later upgrades the entry instead of being deduped away.
+                existing.delete_owed |= record.delete_owed;
+                continue;
             }
+            kept.push(record);
         }
         if let Err(e) = save_pending(home, session_id, &kept) {
             eprintln!("[leftover servers] could not persist pending cleanup for {session_id}: {e:#}");
@@ -592,40 +596,54 @@ fn identity_alive(pid: u32, born: Option<u64>) -> bool {
 }
 
 /// The owned tree under `root`, admitted only while the root still is the
-/// recorded incarnation and each member's parent chain reaches it in this
-/// one process snapshot. A root that exited and whose pid was reused
-/// admits no children: the replacement's processes are not ours to signal.
-/// Births are read in the same pass; the signal itself re-checks them.
+/// recorded incarnation and each member's parent chain reaches it — in two
+/// consecutive process snapshots, with the same parent and the same birth
+/// stamp in both. One snapshot is not enough: a pid reused between the
+/// parent-link read and the birth read would enter with a valid stamp
+/// belonging to an unrelated process, ancestry sampled for its predecessor.
+/// A root that exited and whose pid was reused admits no children at all.
 fn bound_tree(root: u32, root_born: Option<u64>) -> HashMap<u32, Option<u64>> {
-    let procs = processes();
+    let invert = |children: &HashMap<u32, Vec<u32>>| {
+        let mut parent: HashMap<u32, u32> = HashMap::new();
+        for (ppid, kids) in children {
+            for kid in kids {
+                parent.insert(*kid, *ppid);
+            }
+        }
+        parent
+    };
+    let reaches = |parent: &HashMap<u32, u32>, mut cur: u32| {
+        for _ in 0..128 {
+            if cur == root {
+                return true;
+            }
+            match parent.get(&cur) {
+                Some(&p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    };
+    let first = processes();
+    let parent1 = invert(&first.children);
+    let candidates: Vec<u32> = subtree(&first.children, root).into_iter().filter(|&p| p != root).collect();
+    let births1: HashMap<u32, Option<u64>> =
+        candidates.iter().map(|&p| (p, birth_of(p))).collect();
+    let second = processes();
+    let parent2 = invert(&second.children);
     let mut tree: HashMap<u32, Option<u64>> = HashMap::from([(root, root_born.or_else(|| birth_of(root)))]);
     if root_born.is_some() && birth_of(root) != root_born {
         return tree;
     }
-    let mut parent: HashMap<u32, u32> = HashMap::new();
-    for (ppid, kids) in &procs.children {
-        for kid in kids {
-            parent.insert(*kid, *ppid);
-        }
-    }
-    for pid in subtree(&procs.children, root) {
-        if pid == root {
+    for pid in candidates {
+        if parent1.get(&pid) != parent2.get(&pid) {
             continue;
         }
-        let mut cur = pid;
-        let mut reaches = false;
-        for _ in 0..128 {
-            if cur == root {
-                reaches = true;
-                break;
-            }
-            match parent.get(&cur) {
-                Some(&p) => cur = p,
-                None => break,
-            }
+        if !reaches(&parent1, pid) || !reaches(&parent2, pid) {
+            continue;
         }
-        if reaches {
-            tree.insert(pid, birth_of(pid));
+        if birth_of(pid) == births1[&pid] {
+            tree.insert(pid, births1[&pid]);
         }
     }
     tree
@@ -759,7 +777,7 @@ fn terminate_record(record: &OwnedRecord) -> TerminateOutcome {
             process: procs.args.get(&pid).cloned().unwrap_or_default(),
             cwd: None,
             born,
-            delete_owed: false,
+            delete_owed: record.delete_owed,
         })
         .collect();
     if !all_dead || !survivors.is_empty() {
@@ -1086,18 +1104,36 @@ pub(crate) async fn snapshot_session_end(session_id: &str) -> SessionEndSnapshot
     })
 }
 
-/// Stops the snapshot's cwd-owned listeners and verifies each exit. Failures
-/// join the pending journal for the retry loop; `verify` turns any survivor
-/// into an error so a delete can keep its data until cleanup completes.
+/// Stops the snapshot's cwd-owned listeners and verifies each exit, then
+/// the session's journaled records: a reparented descendant from an earlier
+/// attempt has no listener in a fresh snapshot, so the journal may be its
+/// only remaining evidence, and a verified Delete must not pass over it.
+/// Failures join the pending journal; `verify` turns any survivor into an
+/// error so a delete can keep its data until cleanup completes.
 pub(crate) async fn stop_cwd_owned(
     snapshot: &SessionEndSnapshot,
     verify: bool,
+    delete_owed: bool,
 ) -> anyhow::Result<()> {
-    if snapshot.cwd_owned.is_empty() {
+    let home = crate::store::get_home_app_dir().await?;
+    let mut records = snapshot.cwd_owned.clone();
+    if verify {
+        let journaled: Vec<OwnedRecord> = load_pending(&home)
+            .into_iter()
+            .filter(|r| r.session_id == snapshot.session_id)
+            .collect();
+        for record in journaled {
+            if !records
+                .iter()
+                .any(|r| r.pid == record.pid && r.port == record.port && r.born == record.born)
+            {
+                records.push(record);
+            }
+        }
+    }
+    if records.is_empty() {
         return Ok(());
     }
-    let records = snapshot.cwd_owned.clone();
-    let home = crate::store::get_home_app_dir().await?;
     let (survivors, pending) = tokio::task::spawn_blocking(move || {
         let mut survivors = Vec::new();
         let mut pending = Vec::new();
@@ -1115,13 +1151,16 @@ pub(crate) async fn stop_cwd_owned(
     if !pending.is_empty() || !survivors.is_empty() {
         let mut journal = pending.clone();
         journal.extend(survivors);
-        if verify {
+        if delete_owed {
             for record in &mut journal {
                 record.delete_owed = true;
             }
         }
         record_pending(&home, &journal);
-        let ports: Vec<String> = pending.iter().map(|r| r.port.to_string()).collect();
+        let ports: Vec<String> = pending
+            .iter()
+            .map(|r| if r.port != 0 { r.port.to_string() } else { r.pid.to_string() })
+            .collect();
         if verify {
             anyhow::bail!(
                 "Could not stop every dev server of session {}. Still listening: {}. Its data was kept.",
@@ -1161,7 +1200,11 @@ pub(crate) fn descendant_records(session_id: &str, root: u32) -> Vec<OwnedRecord
 /// listener records by their full evidence, through [`terminate_record`]'s
 /// re-checks without another signal round.
 #[cfg(not(unix))]
-pub(crate) async fn verify_gone(records: &[OwnedRecord], verify: bool) -> anyhow::Result<()> {
+pub(crate) async fn verify_gone(
+    records: &[OwnedRecord],
+    verify: bool,
+    delete_owed: bool,
+) -> anyhow::Result<()> {
     if records.is_empty() {
         return Ok(());
     }
@@ -1208,7 +1251,7 @@ pub(crate) async fn verify_gone(records: &[OwnedRecord], verify: bool) -> anyhow
     }
     let home = crate::store::get_home_app_dir().await?;
     let mut still = still;
-    if verify {
+    if delete_owed {
         for record in &mut still {
             record.delete_owed = true;
         }
@@ -1275,9 +1318,13 @@ pub(crate) async fn run_leftover_retry() {
             let live_owned = tokio::task::spawn_blocking(move || owned_under(&roots))
                 .await
                 .unwrap_or_default();
+            // The owed session's own row is unarchived (its Delete was
+            // refused), so its tree counts as live here — exclude its own
+            // item, or its owed listener is skipped as shared on every pass.
+            // Another live session in the same tree still protects it.
             let live_trees: Vec<PathBuf> = items
                 .iter()
-                .filter(|i| !i.archived)
+                .filter(|i| !i.archived && i.session_id != session_id)
                 .map(|i| resolved(Path::new(&i.cwd)))
                 .collect();
             let home2 = home.clone();
@@ -1356,6 +1403,14 @@ fn listening_checked() -> Option<Vec<(u32, String, u16)>> {
         .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"])
         .output()
         .ok()?;
+    // lsof exits 1 when it ran and found nothing, which is a real empty
+    // answer; any other failure (errors on stderr, exit >= 2, a signal) is
+    // inconclusive and must not read as "no listeners".
+    match out.status.code() {
+        Some(0) => {}
+        Some(1) if out.stderr.is_empty() => {}
+        _ => return None,
+    }
     Some(parse_lsof(&String::from_utf8_lossy(&out.stdout)))
 }
 

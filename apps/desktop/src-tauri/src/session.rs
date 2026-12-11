@@ -3135,22 +3135,34 @@ impl SessionManager {
     /// page nobody could see.
     pub async fn settle(&self, session_id: &str) -> Result<()> {
         let _lifecycle = crate::session_processes::lock(session_id).await;
-        self.settle_locked(session_id, false).await
+        self.settle_locked(session_id, false, false).await
     }
 
     /// An Archive acknowledgement can authorize checkout cleanup, so it requires verification.
-    pub(crate) async fn settle_locked(&self, session_id: &str, verify_cleanup: bool) -> Result<()> {
-        let stopped = self.stop_processes_locked(session_id, verify_cleanup).await;
+    pub(crate) async fn settle_locked(
+        &self,
+        session_id: &str,
+        verify_cleanup: bool,
+        delete_owed: bool,
+    ) -> Result<()> {
+        let stopped = self.stop_processes_locked(session_id, verify_cleanup, delete_owed).await;
         self.finish_end_locked(session_id).await;
         stopped
     }
 
     /// Verify shutdown before a lifecycle action can remove session data.
+    /// `delete_owed` marks survivors as Delete obligations: an Archive that
+    /// verifies for checkout safety does not, since a reopen moots those.
     pub(crate) async fn verify_shutdown_locked(&self, session_id: &str) -> Result<()> {
-        self.stop_processes_locked(session_id, true).await
+        self.stop_processes_locked(session_id, true, true).await
     }
 
-    async fn stop_processes_locked(&self, session_id: &str, verify_cleanup: bool) -> Result<()> {
+    async fn stop_processes_locked(
+        &self,
+        session_id: &str,
+        verify_cleanup: bool,
+        delete_owed: bool,
+    ) -> Result<()> {
         #[cfg(unix)]
         if let Err(e) = crate::session_processes::mark_pending(session_id).await {
             eprintln!("[session processes] could not persist cleanup for {session_id}: {e:#}");
@@ -3202,9 +3214,11 @@ impl SessionManager {
             #[cfg(any(feature = "serve", feature = "desktop"))]
             crate::terminal::end_session(session_id).await;
             match killed {
-                Ok(()) => crate::local_servers::verify_gone(&leftovers.descendants, verify_cleanup).await,
+                Ok(()) => {
+                    crate::local_servers::verify_gone(&leftovers.descendants, verify_cleanup, delete_owed).await
+                }
                 Err(e) => {
-                    let _ = crate::local_servers::verify_gone(&leftovers.descendants, false).await;
+                    let _ = crate::local_servers::verify_gone(&leftovers.descendants, false, false).await;
                     Err(e)
                 }
             }
@@ -3215,7 +3229,7 @@ impl SessionManager {
         // loop stop a live session's processes. A survivor here is pending
         // on this host and, when verifying, refuses the end.
         match killed {
-            Ok(()) => crate::local_servers::stop_cwd_owned(&leftovers, verify_cleanup).await,
+            Ok(()) => crate::local_servers::stop_cwd_owned(&leftovers, verify_cleanup, delete_owed).await,
             Err(e) => Err(e),
         }
     }

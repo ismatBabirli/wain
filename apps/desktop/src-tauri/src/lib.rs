@@ -1154,7 +1154,7 @@ async fn settle_archived(targets: &[store::ArchiveTarget], sink: &Sink) -> Resul
             return Ok(());
         }
         notify::forget_chat(&target.id, sink).await;
-        manager().settle_locked(&target.id, true).await
+        manager().settle_locked(&target.id, true, false).await
             .map_err(|error| anyhow::Error::from(ArchiveCleanupPending(error)))
     })).await;
     for result in results {
