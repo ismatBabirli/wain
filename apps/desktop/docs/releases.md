@@ -42,7 +42,7 @@
 
 **The channel is chosen per check, in Rust** ([updater.rs](../src-tauri/src/updater.rs)), so switching channels need no rebuild. It is owned by [useUpdater](../src/hooks/useUpdater.ts) and handed down as a prop — `useLocalStorage` is per-component, so a second copy in the dialog write a value the hook never sees, and `channel` is what re-arm the checking effect.
 
-**Install is blocked while any session is mid-turn**, and the button waits rather than warning, since swapping the bundle relaunch the app. The check is `statusBySession` and is complete on its own, as no child survive a restart. It lives at the button, not in `install_update`. The background server restarts onto the new binary once idle, by the stamp rule under _The Mac's background server_.
+**Install waits for local turns.** The desktop restores running local turns from `live_state` on reconnect and falls back to the session index for older servers. The updater checks the local server again before invoking `install_update`. The background server restarts onto the new binary once idle, by the stamp rule under _The Mac's background server_.
 
 **The last step is a launch this app make itself, never `AppHandle::restart`.** `install_update` run off the main thread, where `restart` only ask the event loop to exit and relaunch from inside Tauri's own `RunEvent::Exit` arm — *after* the callback in [lib.rs](../src-tauri/src/lib.rs), which end in `libc::_exit(0)` to dodge ggml-metal's atexit abort. So the relaunch was never reached and Install read as a quit that never come back (DRA-160). Nothing here may call `restart` again while that `_exit` stand.
 
