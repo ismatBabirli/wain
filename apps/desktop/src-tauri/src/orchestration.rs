@@ -702,7 +702,7 @@ async fn on_machine(machine: &str, cloud: Option<wain_proto::CloudPick>, request
         Request::SendMessage(send) => Some(send.session_id.clone()),
         _ => None,
     };
-    let mut forward = elsewhere::prepare(request).await?;
+    let mut forward = elsewhere::prepare_for_machine(request, placing).await?;
     // Named, so the answer the bot's server keeps for it is collected here
     // (#1463). With no sender the far side refuses it, as a local ask is.
     if asks_bot.is_some() && forward.sender.is_some() {
@@ -1367,7 +1367,12 @@ pub(crate) mod elsewhere {
     /// Fills in what only this machine's index knows before a request leaves:
     /// the caller and sender carried whole, a session `--base` turned into the
     /// branch it names, and the project's `origin`.
-    pub async fn prepare(mut request: Request) -> Result<Forward> {
+    pub async fn prepare(request: Request) -> Result<Forward> {
+        prepare_for_machine(request, false).await
+    }
+
+    /// Hosted tasks use the same project key as the machine picker.
+    pub(super) async fn prepare_for_machine(mut request: Request, hosted: bool) -> Result<Forward> {
         let mut forward = Forward::default();
         let mut project = None;
         match &mut request {
@@ -1429,7 +1434,11 @@ pub(crate) mod elsewhere {
             _ => {}
         }
         if let Some(path) = project {
-            forward.origin = crate::git::origin(&path).await;
+            forward.origin = if hosted {
+                crate::git::shared_remote(&path).await
+            } else {
+                crate::git::origin(&path).await
+            };
         }
         forward.line = encode_line(&Envelope::new(request))?.trim_end().to_string();
         Ok(forward)
@@ -2926,16 +2935,23 @@ pub async fn auto_merge_card(
     // A card its own task put away is hidden and counts for neither.
     let mut otherVisible = false;
     for session in &sessions {
-        let events = store::list_session_events(&session.session_id).await?;
-        for e in &events {
-            let crate::events::AgentEventPayload::MergeCard { url: u, task_id: t, .. } = &e.payload else { continue };
-            if *u != url { continue; }
-            let hidden = match CardTask::find(t).await? {
+        let mut owners = Vec::new();
+        store::visit_log_events(&session.session_id, br#""merge_card""#, |event| {
+            if let crate::events::AgentEventPayload::MergeCard { url: posted, task_id: owner, .. } = event.payload {
+                if posted == url {
+                    owners.push(owner);
+                }
+            }
+            true
+        })
+        .await?;
+        for owner in owners {
+            let hidden = match CardTask::find(&owner).await? {
                 Some(owner) => owner.row.dismissed_prs.iter().any(|d| d.url == url),
                 None => false,
             };
             if hidden { continue; }
-            if *t == task_id {
+            if owner == task_id {
                 return Ok(Some(chat.session_id.clone()));
             }
             otherVisible = true;
@@ -4074,6 +4090,9 @@ pub async fn nudge_bot(
     if task.status == store::SessionStatus::InProgress || judged.is_some_and(|m| m != task.modified) {
         return Ok(false);
     }
+    if crate::stalls::waits_on_child(&task).await {
+        return Ok(false);
+    }
     let chat = bots::bot_chat_of(&task).await;
     let owed = chat.is_none() && crate::remote_reports::owed(&session_id).await;
     let bot = chat.as_ref().map(|c| (c.session_id.clone(), c.harness));
@@ -4083,6 +4102,12 @@ pub async fn nudge_bot(
         Some(chat) if chat.session_id != task.session_id => store::live_ancestor(&task).await?.or(Some(chat.clone())),
         _ => chat,
     };
+    // The parent task already receives its child's reports.
+    if problem.is_none() && ready.is_none()
+        && to.as_ref().zip(bot.as_ref()).is_some_and(|(to, (chat, _))| &to.session_id != chat)
+    {
+        return Ok(false);
+    }
     let Some(route) = nudge_route(&task, to.as_ref(), owed) else { return Ok(false) };
     // The server judges stalls itself now (#1259), and an older app still
     // nudges beside it: whichever asks second is told it went.

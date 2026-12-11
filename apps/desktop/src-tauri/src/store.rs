@@ -3873,6 +3873,30 @@ pub async fn scan_forward(
     }
 }
 
+/// Visit candidate events for a quoted payload type until the visitor returns false.
+pub async fn visit_log_events(session_id: &str, kind: &[u8], visit: impl FnMut(AgentEvent) -> bool) -> Result<()> {
+    let Some((mut file, _)) = open_log(session_id).await? else { return Ok(()) };
+    visit_events(&mut file, 256 * 1024, kind, visit).await
+}
+
+async fn visit_events(
+    file: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin),
+    chunk: usize,
+    kind: &[u8],
+    mut visit: impl FnMut(AgentEvent) -> bool,
+) -> Result<()> {
+    let kind = memchr::memmem::Finder::new(kind);
+    let escape = memchr::memmem::Finder::new(br"\u");
+    scan_forward(file, 0, chunk, |line| {
+        // A JSON Unicode escape can hide a byte of the type name.
+        if kind.find(line).is_none() && escape.find(line).is_none() {
+            return true;
+        }
+        parse_line(line).is_none_or(&mut visit)
+    })
+    .await
+}
+
 /// One subagent a session ran, read off its log rather than off a transcript,
 /// so a bot's Tasks tab can list runs older than the chat has loaded.
 #[derive(Debug, Serialize, Deserialize, Clone, TS)]
@@ -6369,6 +6393,34 @@ mod page_tests {
 
     fn text(seq: u64, subagent: bool) -> String {
         line(seq, subagent, serde_json::json!({ "type": "assistant_text", "text": "x".repeat(40) }))
+    }
+
+    #[tokio::test]
+    async fn finds_main_reply_across_chunks_after_torn_line() {
+        let matches = |e: AgentEvent| {
+            e.subagent.is_none() && matches!(e.payload, crate::events::AgentEventPayload::AssistantText { .. })
+        };
+        let mut log = std::io::Cursor::new(format!("{}{}", prompt(0, false), text(1, true)).into_bytes());
+        let mut found = false;
+        visit_events(&mut log, 7, br#""assistant_text""#, |e| {
+            found = matches(e);
+            !found
+        })
+        .await
+        .unwrap();
+        assert!(!found);
+
+        let reply: AgentEvent = serde_json::from_str(&text(2, false)).unwrap();
+        let reply = serde_json::to_string(&reply).unwrap().replace("assistant_text", r"assistant_\u0074ext");
+        log.get_mut().extend_from_slice(br#"{"id":"interrupted"#);
+        log.get_mut().extend_from_slice(reply.as_bytes());
+        visit_events(&mut log, 7, br#""assistant_text""#, |e| {
+            found = matches(e);
+            !found
+        })
+        .await
+        .unwrap();
+        assert!(found);
     }
 
     /// A queued prompt and a subagent's prompt cut no turn, matching

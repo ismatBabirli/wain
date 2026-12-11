@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{bail, Context, Result};
@@ -55,10 +55,14 @@ pub async fn origin(cwd: &str) -> Option<String> {
     git_line(cwd, &["remote", "get-url", "origin"]).await.map(|url| repo_key(&url))
 }
 
-/// [`origin`], where it names a repository another machine could also have. A
-/// remote that is a path here says nothing about a path there, and two machines
-/// merged on `/srv/x.git` would hide a checkout.
+/// The network origin used by project lists and hosted tasks. A GitHub SSH
+/// alias uses the same repository key as the equivalent HTTPS origin.
 pub async fn shared_remote(cwd: &str) -> Option<String> {
+    shared_remote_with_config(cwd, None).await
+}
+
+/// A separate config lets fixtures exercise the same lookup with OpenSSH.
+async fn shared_remote_with_config(cwd: &str, ssh_config: Option<&Path>) -> Option<String> {
     // Killed when a caller's timeout drops it, or a stalled checkout gathers one
     // git per list. Only here: other reads and writes must not die half way.
     let out = Command::new("git")
@@ -71,7 +75,70 @@ pub async fn shared_remote(cwd: &str) -> Option<String> {
         .ok()?;
     let url = String::from_utf8_lossy(&out.stdout);
     let url = url.trim();
-    (out.status.success() && is_network_url(url)).then(|| repo_key(url))
+    if !out.status.success() || !is_network_url(url) {
+        return None;
+    }
+    Some(github_ssh_key(url, ssh_config).await.unwrap_or_else(|| repo_key(url)))
+}
+
+/// Resolve only SSH destinations that can name a GitHub repository.
+async fn github_ssh_key(url: &str, config: Option<&Path>) -> Option<String> {
+    let (destination, port) = match url.split_once("://") {
+        Some((scheme, rest)) if ["ssh", "git+ssh", "ssh+git"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) => {
+            let (authority, _) = rest.split_once('/')?;
+            match authority.split_once(':') {
+                Some((destination, port)) => (destination, Some(port.parse::<u16>().ok().filter(|p| *p != 0)?)),
+                None => (authority, None),
+            }
+        }
+        Some(_) => return None,
+        None => (url.split_once(':')?.0, None),
+    };
+    let (user, host) = destination.split_once('@').map_or((None, destination), |(user, host)| (Some(user), host));
+    // OpenSSH config can interpolate these values in local Match commands.
+    let ssh_name = |name: &str| {
+        !name.is_empty() && !name.starts_with('-')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if !ssh_name(host) || user.is_some_and(|user| !ssh_name(user)) {
+        return None;
+    }
+    let path = remote_path(url.trim_end_matches('/'))?;
+    let (owner, repo) = path.split_once('/')?;
+    if path.len() > 140 || !owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || matches!(repo, "." | "..")
+    {
+        return None;
+    }
+    if !github_ssh_host(host) && !github_ssh_host(&ssh_config_hostname(destination, port, config).await?) {
+        return None;
+    }
+    Some(format!("github.com/{}", path.to_ascii_lowercase()))
+}
+
+fn github_ssh_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("ssh.github.com")
+}
+
+/// Ask OpenSSH for the effective HostName without making a connection.
+async fn ssh_config_hostname(destination: &str, port: Option<u16>, config: Option<&Path>) -> Option<String> {
+    let mut ssh = Command::new("ssh");
+    ssh.args(["-G", "-o", "CanonicalizeHostname=no"]);
+    if let Some(config) = config {
+        ssh.arg("-F").arg(config);
+    }
+    if let Some(port) = port {
+        ssh.arg("-p").arg(port.to_string());
+    }
+    ssh.arg("--").arg(destination).stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(1), ssh.output()).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname ").map(|host| host.trim().to_owned()))
 }
 
 /// Git's own rule: a scheme, or scp form's colon ahead of any slash. A lone
@@ -2256,6 +2323,48 @@ mod tests {
         ] {
             assert!(!is_network_url(url), "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn project_origin_recognizes_github_ssh_aliases() {
+        let dir = std::env::temp_dir().join(format!("wain-ssh-origin-{}", Uuid::now_v7()));
+        fs::create_dir(&dir).await.unwrap();
+        let cwd = dir.to_str().unwrap();
+        let config = dir.join("ssh-config");
+        fs::write(&config, "\
+Host fixture-work
+    HostName github.com
+    IdentityFile /nonexistent/fixture-key
+Host fixture-alt
+    HostName ssh.github.com
+    Port 443
+Host fixture-other
+    HostName github.com.example
+    HostKeyAlias github.com
+Match originalhost fixture-user user git
+    HostName github.com
+").await.unwrap();
+        run(cwd, &["init", "-q"]).await.unwrap();
+        run(cwd, &["remote", "add", "other", "https://github.com/other/project.git"]).await.unwrap();
+        assert_eq!(shared_remote_with_config(cwd, Some(&config)).await, None);
+
+        for (url, expected) in [
+            ("git@fixture-work:Example/Project.git", Some("github.com/example/project")),
+            ("ssh://git@fixture-alt:443/Example/Project.git/", Some("github.com/example/project")),
+            ("git@fixture-user:Example/Project.git", Some("github.com/example/project")),
+            ("ssh://git@ssh.github.com:443/Example/Project.git", Some("github.com/example/project")),
+            ("https://github.com/Example/Project.git", Some("github.com/example/project")),
+            ("https://fixture-work/Example/Project.git", Some("fixture-work/example/project")),
+            ("git@fixture-other:Example/Project.git", Some("fixture-other/example/project")),
+            ("git@fixture-unknown:Example/Project.git", Some("fixture-unknown/example/project")),
+            ("git@fixture-work:Example/Project/extra", Some("fixture-work/example/project/extra")),
+            ("git@fixture-work:Example/..", Some("fixture-work/example/..")),
+            ("../Example/Project.git", None),
+        ] {
+            run(cwd, &["config", "remote.origin.url", url]).await.unwrap();
+            assert_eq!(shared_remote_with_config(cwd, Some(&config)).await.as_deref(), expected, "{url}");
+        }
+        fs::remove_dir_all(dir).await.unwrap();
     }
 
     /// Local and remote-tracking `worktree-*` branches both claim their name;

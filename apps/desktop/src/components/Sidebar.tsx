@@ -1805,6 +1805,7 @@ export default function Sidebar({
                           onMarkUnread={onMarkUnread}
                           onSleepSession={onSleepSession}
                           onWakeSession={onWakeSession}
+                          rail
                         >
                           {trigger}
                         </SessionMenu>
@@ -2638,7 +2639,8 @@ function BotRow({
           style={transform ? { transform } : undefined}
           aria-label={iconOnly ? [bot.name, asking ? "Waiting for you" : unread ? `${preview?.replies || 1} unread` : null, working ? "Working" : null].filter(Boolean).join(", ") : undefined}
           className={cn(
-            "group relative flex w-full cursor-pointer touch-none items-center gap-2 rounded-md text-left",
+            // WebKit can select a word before dispatching the context menu event.
+            "group relative flex w-full cursor-pointer touch-none items-center gap-2 rounded-md text-left select-none",
             // One height both ways, so a snap never moves the rows under it.
             "h-11", iconOnly ? "justify-center px-1" : "pr-[5px] pl-1",
             "transition-[color,background-color] focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none",
@@ -3500,6 +3502,7 @@ export function RowMenu({
   onAttach,
   onMarkUnread,
   onSettle,
+  onUnsettle,
   pin,
   sleep,
   children,
@@ -3526,8 +3529,9 @@ export function RowMenu({
   /// row with no Completed run to rejoin, and one already unread or mid-turn
   /// has nothing to take back.
   onMarkUnread?: () => void;
-  /// Absent where the row draws Settle itself, as every sidebar row does.
+  /// Absent where the row already draws a Settle button.
   onSettle?: () => void;
+  onUnsettle?: () => void;
   pin?: { pinned: boolean; toggle: () => void };
   /// Sleep or wake (#396). Absent where there is nothing to offer: a settled
   /// row, whose session is already stopped.
@@ -3676,6 +3680,13 @@ export function RowMenu({
               <ContextMenuItem className="text-ui" onSelect={onSettle}>
                 <Check />
                 Settle
+              </ContextMenuItem>
+            )}
+
+            {onUnsettle && (
+              <ContextMenuItem className="text-ui" onSelect={onUnsettle}>
+                <Undo2 />
+                Unsettle
               </ContextMenuItem>
             )}
 
@@ -3860,6 +3871,7 @@ function SessionMenu({
   onMarkUnread,
   onSleepSession,
   onWakeSession,
+  rail = false,
   children,
 }: Pick<
   React.ComponentProps<typeof SessionRow>,
@@ -3877,7 +3889,8 @@ function SessionMenu({
   | "onMarkUnread"
   | "onSleepSession"
   | "onWakeSession"
-> & { children: React.ReactNode }) {
+> & { rail?: boolean; children: React.ReactNode }) {
+  const setArchived = (archived: boolean) => void onSetFlags(item.sessionId, { archived });
   return (
     <RowMenu
       onFork={(worktree) => void onFork(item.sessionId, worktree)}
@@ -3921,6 +3934,8 @@ function SessionMenu({
           ? () => onMarkUnread(item.sessionId)
           : undefined
       }
+      onSettle={rail && !item.archived && status !== "in_progress" ? () => setArchived(true) : undefined}
+      onUnsettle={rail && item.archived ? () => setArchived(false) : undefined}
       // Absent on a row that follows a pinned ancestor: it sits in Pinned
       // whichever way its own flag reads, so the verb would move nothing and
       // leave a flag behind. Absent on a settled row too, where the list draws

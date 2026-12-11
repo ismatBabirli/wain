@@ -1,5 +1,5 @@
 import { botChat } from "@/lib/bots";
-import { crewRows, type CrewRow } from "@/lib/crew";
+import { crewRows, treeParent, type CrewRow } from "@/lib/crew";
 import { prStatus, type PrStatusKey } from "@/lib/pr";
 import type { BackgroundTask, Bot, PrMark, SessionIndexItem, SessionStatus } from "@/types/events";
 
@@ -74,6 +74,30 @@ function stallStatus(pr: PrMark): PrStatusKey {
   return pr.isDraft && key === "checksFailing" ? "draft" : key;
 }
 
+function working({ busy, background, asking, item }: CrewRow): boolean {
+  // A cut left for the reader to resume is not a pending continuation.
+  return busy || background || asking || (!!item.continueAt && !(item.continueOff && item.cut));
+}
+
+/// Hold ancestors while a child works or while its recent report may still arrive.
+export function waitingOnChildren(rows: readonly CrewRow[], now: number): Set<string> {
+  const items = new Map(rows.map(({ item }) => [item.sessionId, item]));
+  const parentOf = (item: SessionIndexItem) => items.get(treeParent(item, items) ?? "");
+  const waiting = new Set<string>();
+  for (const row of rows) {
+    const parent = parentOf(row.item);
+    if (!parent) continue;
+    const touched = Date.parse(row.item.modified);
+    const reporting = touched > Date.parse(parent.modified) && now - touched < STALL_MS;
+    if (!working(row) && !reporting) continue;
+    for (let ancestor: SessionIndexItem | undefined = parent; ancestor && !waiting.has(ancestor.sessionId); ) {
+      waiting.add(ancestor.sessionId);
+      ancestor = parentOf(ancestor);
+    }
+  }
+  return waiting;
+}
+
 /// The bot's tasks that have stalled, oldest stall first.
 ///
 /// `readySince` is kept by the caller across calls and updated here: when each
@@ -91,7 +115,7 @@ function stallStatus(pr: PrMark): PrStatusKey {
 /// Left out: a task mid-turn or with a background shell or subagent still
 /// running — bar one left only serving, which waits on the reader like any
 /// idle task (`CrewRow.serving`) — one behind a card (the card is in the chat already), one set aside
-/// or waiting on its usage limit, one whose PR is running checks or still being
+/// or waiting on a child or its usage limit, one whose PR is running checks or still being
 /// worked out by GitHub — those wait on CI, not on anyone — and one whose PR
 /// has merged, which is done. A PR last seen ready stays a `ready` stall while
 /// GitHub works it out again, marked `checking`.
@@ -101,11 +125,16 @@ export function stalledTasks(
   readySince: Map<string, number>,
   now: number,
   markFresh: (row: CrewRow) => boolean,
+  judgedIds?: ReadonlySet<string>,
 ): Stall[] {
   const stalls: Stall[] = [];
+  const waiting = waitingOnChildren(rows, now);
+  const ids = new Set(rows.map(({ item }) => item.sessionId));
   for (const row of rows) {
     const { item } = row;
     const id = item.sessionId;
+    // Keep server-judged rows in the tree when only some rows need fallback.
+    if (judgedIds?.has(id)) continue;
     const pr = prOf(row);
     const status = pr && stallStatus(pr);
     const prKey = `${id}:${pr?.number}`;
@@ -118,10 +147,7 @@ export function stalledTasks(
       if (was === undefined) readySince.set(prKey, 0);
       else if (was === -1) readySince.set(prKey, now);
     }
-    // A restart cut left for the reader to resume waits on them, as the
-    // server's `continue_pending` reads it.
-    const continuing = item.continueAt && !(item.continueOff && item.cut);
-    if (row.busy || row.background || row.asking || item.aside || continuing) continue;
+    if (working(row) || item.aside || waiting.has(id)) continue;
     // A merge elsewhere drops every open PR there to unknown for a poll. One
     // last seen ready keeps its row, under the same key, so the card neither
     // empties nor raises a notice again; anything else waits it out, since a
@@ -150,14 +176,17 @@ export function stalledTasks(
           since: touched,
           key: `${id}:${status}:${item.modified}`,
         });
-    } else if (idle) stalls.push({ row, pr, kind: "waiting", since: touched, key: `${id}:waiting:${item.modified}` });
+    } else if (idle && (itemNeed(item) || !ids.has(treeParent(item, ids) ?? ""))) {
+      stalls.push({ row, pr, kind: "waiting", since: touched, key: `${id}:waiting:${item.modified}` });
+    }
   }
   return stalls.sort((a, b) => a.since - b.since);
 }
 
 /// Whether a stall belongs in the bot's card: a PR ready to merge, or a task
-/// idle on the reader. The rest are the bot's alone.
-export const onCard = (stall: Stall): boolean => stall.kind !== "fix";
+/// idle on the reader with an action they can take.
+export const onCard = (stall: Stall): boolean =>
+  stall.kind === "ready" || (stall.kind === "waiting" && !!needLine(stall));
 
 /// Dismissed stalls, by key. A key names one stall, so the list only grows by
 /// what the reader dismisses.
@@ -173,9 +202,13 @@ export const cardRows = (stalls: readonly Stall[], dismissed: readonly string[])
 /// PR is merged. Nothing while the bot is still on it, and for most ready PRs
 /// nothing at all.
 export function needLine(stall: Stall): string | undefined {
-  if (stall.judged) return (onCard(stall) && stall.judged.need) || undefined;
-  const { need, modified } = stall.row.item;
-  return onCard(stall) && need && Date.parse(need.at) >= Date.parse(modified) ? need.text : undefined;
+  if (stall.kind === "fix") return undefined;
+  const need = stall.judged ? stall.judged.need : itemNeed(stall.row.item);
+  return need?.trim() ? need : undefined;
+}
+
+function itemNeed({ need, modified }: SessionIndexItem): string | undefined {
+  return need?.text.trim() && Date.parse(need.at) >= Date.parse(modified) ? need.text : undefined;
 }
 
 /// Each bot that has a chat: the chat's session id and the bot's tasks.
