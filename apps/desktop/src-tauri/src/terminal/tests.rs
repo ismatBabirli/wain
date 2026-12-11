@@ -673,6 +673,19 @@ fn a_never_used_agent_shell_sweeps_but_a_users_command_does_not() {
     }
     let _keys = live(&term);
     assert!(lock(&term.inner).idle_to_close(), "opened long ago, nothing ever ran");
+    // The agent's own recent touch holds it open between steps, and a name
+    // chosen for work not started yet holds it however long ago that was.
+    {
+        let mut inner = lock(&term.inner);
+        inner.agent_seen = Some(Instant::now());
+    }
+    assert!(!lock(&term.inner).idle_to_close(), "the agent just looked at it");
+    {
+        let mut inner = lock(&term.inner);
+        inner.agent_seen = None;
+        inner.meta.name = Some("dev server".into());
+    }
+    assert!(!lock(&term.inner).idle_to_close(), "named for work not started yet");
 
     let other = term_in(&session, 2);
     {

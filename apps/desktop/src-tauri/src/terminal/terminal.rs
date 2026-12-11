@@ -658,12 +658,19 @@ impl Inner {
         {
             return false;
         }
+        // The agent's own recent use counts too: a terminal it just opened,
+        // read or typed into is still in hand between its steps.
+        if self.agent_seen.is_some_and(|at| at.elapsed() < IDLE_CLOSE) {
+            return false;
+        }
         if self.finished_by_agent {
             self.agent_read >= self.finished_end && self.finished_at.is_some_and(|at| at.elapsed() >= IDLE_CLOSE)
         } else {
             // Nothing ever ran here: an opened-and-left shell, no output of
-            // anyone's to preserve beyond its own banner.
-            self.last_done.is_none() && meta.last_command.is_none() && self.opened.elapsed() >= IDLE_CLOSE
+            // anyone's to preserve beyond its own banner. A named one stays:
+            // the name was chosen for work not started yet, and closing it
+            // would strand the next command addressed to that name.
+            self.last_done.is_none() && meta.last_command.is_none() && meta.name.is_none() && self.opened.elapsed() >= IDLE_CLOSE
         }
     }
 
