@@ -1648,6 +1648,13 @@ body.session-drag * {
   cursor: grabbing !important;
 }
 
+/* WebKit uses the cursor under the pointer even during pointer capture. */
+body:has([data-pane-resizing]),
+body:has([data-pane-resizing]) * {
+  cursor: col-resize !important;
+  user-select: none;
+}
+
 /* A tab in the titlebar strip, drawn the way a browser draws its own. At rest
    it is flat on the frame, and hover lays the sidebar row's hover fill behind
    it as a pill, inset off the strip's floor so it never reads as lit.

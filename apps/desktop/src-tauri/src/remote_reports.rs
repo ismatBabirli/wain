@@ -125,6 +125,15 @@ pub async fn owed(child: &str) -> bool {
     owed_tasks().await.iter().any(|c| c == child)
 }
 
+/// Checks the outbox for a nudge without treating unreadable state as no route.
+pub(crate) async fn owes_report(child: &store::SessionIndexItem) -> anyhow::Result<bool> {
+    if !store::has_report_parent(child) {
+        return Ok(false);
+    }
+    let outbox: Outbox = store::read_json(&outbox_path().await?).await?;
+    Ok(outbox.owed.contains(&child.session_id))
+}
+
 /// Whether `child`'s bot's server collects its secret asks.
 pub async fn collects_secrets(child: &str) -> bool {
     if !report_parent_exists(child).await {
@@ -175,15 +184,18 @@ pub async fn disown(child: &str) -> anyhow::Result<()> {
 /// machine, or never came back, says nothing, so nothing else clears its share.
 const KEEP_FOR: u64 = 7 * 24 * 60 * 60;
 
-/// Holds a report until the bot's server collects it.
-pub async fn keep(child: &str, parent: &str, title: &str, text: String) -> anyhow::Result<()> {
+/// Holds a report while the task still owes it, and says whether it was saved.
+pub async fn keep(child: &str, parent: &str, title: &str, text: String) -> anyhow::Result<bool> {
     let _guard = OUTBOX.lock().await;
     if store::get_session_index_item(child).await?.is_none_or(|row| {
         row.archived || !store::has_report_parent(&row) || row.parent_session_id.as_deref() != Some(parent)
     }) {
-        return Ok(());
+        return Ok(false);
     }
     let mut outbox: Outbox = store::read_json(&outbox_path().await?).await?;
+    if !outbox.owed.iter().any(|id| id == child) {
+        return Ok(false);
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
     outbox.expire(now);
     outbox.pending.push(Report {
@@ -193,7 +205,8 @@ pub async fn keep(child: &str, parent: &str, title: &str, text: String) -> anyho
         title: title.to_string(),
         text,
     });
-    save_outbox(&outbox).await
+    save_outbox(&outbox).await?;
+    Ok(true)
 }
 
 /// Keeps an act on `task` for the bot's server, collected with `child`.
@@ -232,7 +245,7 @@ pub async fn drop_act(id: &str) -> anyhow::Result<()> {
 }
 
 /// The serve command `parent_reports`: drops the reports `ack` names and the
-/// tasks `forget` names, whose bot chat was settled, then answers the reports
+/// tasks `forget` names, whose reporting route was deleted, then answers the reports
 /// waiting for `children`. `secrets` is the asking server saying it collects
 /// secret asks, which a server from before them never says, and `logins` the
 /// same for login asks.
@@ -273,7 +286,7 @@ pub async fn take(
     taken.sign_ins = crate::cloud_held::asks_for(&available).await;
     #[cfg(any(feature = "serve", feature = "desktop"))]
     if !children.is_empty() {
-        let facts = crate::stalls::facts_for(&available).await;
+        let facts = crate::stalls::facts_for(&available, &index).await;
         taken.facts = Some(facts.iter().filter_map(|f| serde_json::to_value(f).ok()).collect());
     }
     Ok(taken)
@@ -437,15 +450,14 @@ mod collect {
         Ok(store::get_home_app_dir().await?.join("remote-tasks.json"))
     }
 
-    async fn load() -> Vec<Remote> {
-        let Ok(path) = tracked_path().await else { return Vec::new() };
-        store::read_json(&path).await.unwrap_or_default()
+    async fn load() -> anyhow::Result<Vec<Remote>> {
+        store::read_json(&tracked_path().await?).await
     }
 
     /// Starts collecting `child`'s reports from `machine` for `parent`.
     pub(crate) async fn track(machine: &str, child: &str, parent: &store::SessionIndexItem) -> anyhow::Result<()> {
         let _guard = TRACKED.lock().await;
-        let mut list = load().await;
+        let mut list = load().await?;
         let first = !list.iter().any(|r| r.machine == machine);
         list.push(Remote { machine: machine.into(), child: child.into(), parent: parent.session_id.clone(), parent_created: Some(parent.created.clone()) });
         store::write_atomic(&tracked_path().await?, serde_json::to_string_pretty(&list)?).await?;
@@ -483,35 +495,42 @@ mod collect {
 
     /// Every machine a task here is tracked on, by id.
     pub async fn tracked_machines() -> std::collections::HashSet<String> {
-        load().await.into_iter().map(|r| r.machine).collect()
+        try_tracked_machines().await.unwrap_or_default()
+    }
+
+    /// Reads tracking for callers that discard state only after a successful read.
+    pub(crate) async fn try_tracked_machines() -> anyhow::Result<std::collections::HashSet<String>> {
+        Ok(load().await?.into_iter().map(|r| r.machine).collect())
     }
 
     /// The machine a bot's task here was started on, for a verb that must
     /// reach it while that machine does not answer.
     pub async fn machine_of(child: &str) -> Option<String> {
-        load().await.into_iter().find(|r| r.child == child).map(|r| r.machine)
+        load().await.ok()?.into_iter().find(|r| r.child == child).map(|r| r.machine)
     }
 
     /// The session here a bot's task on another machine is tracked under.
     pub async fn parent_of(child: &str) -> Option<String> {
-        load().await.into_iter().find(|r| r.child == child).map(|r| r.parent)
+        load().await.ok()?.into_iter().find(|r| r.child == child).map(|r| r.parent)
     }
 
-    async fn untrack(children: &[String]) {
-        if children.is_empty() {
-            return;
+    async fn untrack(links: &[&Remote]) -> anyhow::Result<()> {
+        if links.is_empty() {
+            return Ok(());
         }
         let _guard = TRACKED.lock().await;
-        let mut list = load().await;
+        let mut list = load().await?;
+        let count = list.len();
         let before: std::collections::HashSet<String> = list.iter().map(|r| r.machine.clone()).collect();
-        list.retain(|r| !children.contains(&r.child));
-        let Ok(path) = tracked_path().await else { return };
-        if let Err(e) = store::write_atomic(&path, serde_json::to_string_pretty(&list).unwrap_or_default()).await {
-            eprintln!("[remote reports err] {e:#}");
+        list.retain(|r| !links.contains(&r));
+        if list.len() == count {
+            return Ok(());
         }
+        store::write_atomic(&tracked_path().await?, serde_json::to_string_pretty(&list)?).await?;
         if list.iter().map(|r| &r.machine).collect::<std::collections::HashSet<_>>().len() != before.len() {
             tokio::spawn(machines::announce_sharing());
         }
+        Ok(())
     }
 
     /// Runs for the life of the server. Each tick costs a file read while no
@@ -527,11 +546,23 @@ mod collect {
     }
 
     async fn collect(app: &Sink, backoff: &mut HashMap<String, (Instant, Duration)>) {
-        let list = load().await;
+        let list = match load().await {
+            Ok(list) => list,
+            Err(e) => {
+                eprintln!("[remote reports err] {e:#}");
+                return;
+            }
+        };
         if list.is_empty() {
             return;
         }
-        let machines = machines::load().await;
+        let machines = match machines::try_load().await {
+            Ok(machines) => machines,
+            Err(e) => {
+                eprintln!("[remote reports err] {e:#}");
+                return;
+            }
+        };
         let mut by_machine: HashMap<&str, Vec<&Remote>> = HashMap::new();
         for remote in &list {
             by_machine.entry(&remote.machine).or_default().push(remote);
@@ -541,8 +572,10 @@ mod collect {
         for (id, mine) in by_machine {
             let Some(saved) = machines.iter().find(|m| m.id == id) else {
                 // Removed, token and all: nothing will ever reach it again.
-                untrack(&mine.iter().map(|r| r.child.clone()).collect::<Vec<_>>()).await;
-                crate::cloud_held::close_machine(id, app).await;
+                match untrack(&mine).await {
+                    Ok(()) => crate::cloud_held::close_machine(id, app).await,
+                    Err(e) => eprintln!("[remote reports err] {e:#}"),
+                }
                 continue;
             };
             if saved.off {
@@ -573,9 +606,6 @@ mod collect {
 
     /// One machine's round. Err where it failed to answer, so it backs off.
     async fn collect_from(saved: &machines::Saved, mine: Vec<&Remote>, app: &Sink) -> Result<(), String> {
-        // The rule a local task's report follows: a settled parent hands its
-        // reports to the nearest live session above it, and with none left,
-        // the task's server is told, or it keeps them for nobody.
         let (mut open, mut closed, mut deferred) = (Vec::new(), Vec::new(), Vec::new());
         for remote in mine {
             let _lifecycle = crate::session_processes::lock(&remote.parent).await;
@@ -598,29 +628,31 @@ mod collect {
                 }
             }
             // This round may have read the old link before a delete retargeted it.
-            if parent.is_none() && !load().await.iter().any(|current| current == remote) {
-                continue;
-            }
-            let to = match parent {
-                Some(p) => store::live_from(&p).await.map_err(|e| format!("{e:#}"))?,
-                None => None,
-            };
-            match to {
-                Some(to) => open.push((remote, to.session_id)),
-                None => closed.push(remote.child.clone()),
+            if let Some(parent) = parent {
+                match store::live_from(&parent).await.map_err(|e| format!("{e:#}"))? {
+                    Some(to) => open.push((remote, to.session_id)),
+                    // A settled chat can reopen, so leave its reports on the task's server.
+                    None => deferred.push(remote.child.as_str()),
+                }
+            } else if load().await.map_err(|e| format!("{e:#}"))?.contains(remote) {
+                closed.push(remote);
             }
         }
+        if open.is_empty() && closed.is_empty() {
+            return Ok(());
+        }
         let children: Vec<String> = open.iter().map(|(r, _)| r.child.clone()).collect();
-        let taken = match ask(saved, &children, &[], &closed).await {
+        let forget: Vec<String> = closed.iter().map(|r| r.child.clone()).collect();
+        let taken = match ask(saved, &children, &[], &forget).await {
             Ok(taken) => taken,
             // A server from before #958 keeps no reports to collect.
-            Err(e) if e.contains("unknown command") => {
+            Err(machines::CallError::Unsupported(_)) => {
                 crate::stalls::remote_answered(&saved.id, &saved.name, None).await;
-                untrack(&closed).await;
-                untrack(&children).await;
+                closed.extend(open.iter().map(|(r, _)| *r));
+                untrack(&closed).await.map_err(|e| format!("{e:#}"))?;
                 return Ok(());
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.message()),
         };
         // Ahead of the facts: a merge noted here is one the stalls judge,
         // reading those facts, must not tell the bot of again.
@@ -654,11 +686,12 @@ mod collect {
             }
         }
         crate::cloud_held::close_vanished(saved, &taken.sign_ins, &children, &taken.gone, app).await;
-        untrack(&closed).await;
         // Only this machine's own tasks: an answer naming another
         // machine's is not its to close.
-        let gone: Vec<String> = taken.gone.into_iter().filter(|c| children.contains(c)).collect();
-        untrack(&gone).await;
+        closed.extend(open.iter().filter_map(|(r, _)| taken.gone.contains(&r.child).then_some(*r)));
+        if let Err(e) = untrack(&closed).await {
+            eprintln!("[remote reports err] {}: {e:#}", saved.name);
+        }
         let mut by_child: HashMap<String, Vec<Report>> = HashMap::new();
         for report in taken.reports {
             by_child.entry(report.child.clone()).or_default().push(report);
@@ -675,15 +708,26 @@ mod collect {
                         Some((chat, from)) => logged(chat, &report.id, *from).await,
                         // Delivered before a restart, or before an ack lost on
                         // the way: the log says so, whichever chat took it.
-                        None => logged(to, &report.id, 0).await || logged(&chat_of(to).await, &report.id, 0).await,
+                        None => match logged(to, &report.id, 0).await {
+                            Ok(false) => {
+                                let chat = chat_of(to).await;
+                                if chat == *to { Ok(false) } else { logged(&chat, &report.id, 0).await }
+                            }
+                            checked => checked,
+                        },
                     };
-                    if found {
-                        handed().remove(&report.id);
-                        acked.push(report.id);
-                        continue;
-                    }
-                    if held.is_some() {
-                        continue;
+                    match found {
+                        Ok(true) => {
+                            handed().remove(&report.id);
+                            acked.push(report.id);
+                            continue;
+                        }
+                        Ok(false) if held.is_none() => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            eprintln!("[remote reports log err] {}: {e:#}", report.id);
+                            break;
+                        }
                     }
                     // Into the chat this server tracked the task under, never
                     // one the answer names: that machine holds no token here,
@@ -692,7 +736,7 @@ mod collect {
                     let chat = chat_of(to).await;
                     let from = log_len(&chat).await;
                     if deliver(&report, text, to, &saved.name, app).await {
-                        if logged(&chat, &report.id, from).await {
+                        if matches!(logged(&chat, &report.id, from).await, Ok(true)) {
                             acked.push(report.id);
                         } else {
                             handed().insert(report.id, (chat, from));
@@ -707,20 +751,20 @@ mod collect {
         if !acked.is_empty() {
             // Lost, the reports come again next poll, and are found logged.
             if let Err(e) = ask(saved, &[], &acked, &[]).await {
-                eprintln!("[remote reports ack err] {}: {e}", saved.name);
+                eprintln!("[remote reports ack err] {}: {}", saved.name, e.message());
             }
         }
         Ok(())
     }
 
-    async fn ask(saved: &machines::Saved, children: &[String], ack: &[String], forget: &[String]) -> Result<Taken, String> {
+    async fn ask(saved: &machines::Saved, children: &[String], ack: &[String], forget: &[String]) -> Result<Taken, machines::CallError> {
         // `secrets` and `logins`: this server reads `Taken::secrets` and
         // `Taken::logins`, so asks may come here.
         let args = json!({ "children": children, "ack": ack, "forget": forget, "secrets": true, "logins": true });
-        let answer = tokio::time::timeout(machines::SWEEP, machines::call(saved, "parent_reports", args))
+        let answer = tokio::time::timeout(machines::SWEEP, machines::call_checked(saved, "parent_reports", args))
             .await
-            .unwrap_or_else(|_| Err(format!("{} did not answer in time", saved.name)))?;
-        serde_json::from_value(answer).map_err(|e| e.to_string())
+            .map_err(|_| machines::CallError::Connection(format!("{} did not answer in time", saved.name)))??;
+        serde_json::from_value(answer).map_err(|e| machines::CallError::Connection(e.to_string()))
     }
 
     /// The chat a send to `parent` lands in, which a bot's agent switch moves on.
@@ -731,19 +775,19 @@ mod collect {
         }
     }
 
-    async fn log_path(session: &str) -> Option<PathBuf> {
-        Some(store::get_sessions_dir().await.ok()?.join(format!("{session}.jsonl")))
+    async fn log_path(session: &str) -> anyhow::Result<PathBuf> {
+        Ok(store::get_sessions_dir().await?.join(format!("{session}.jsonl")))
     }
 
     async fn log_len(session: &str) -> u64 {
-        let Some(path) = log_path(session).await else { return 0 };
+        let Ok(path) = log_path(session).await else { return 0 };
         tokio::fs::metadata(path).await.map_or(0, |m| m.len())
     }
 
     /// Whether `session`'s log, from byte `from` on, holds the message that
     /// delivered report `id` (`MessageSender::report`).
-    async fn logged(session: &str, id: &str, from: u64) -> bool {
-        let Some(path) = log_path(session).await else { return false };
+    async fn logged(session: &str, id: &str, from: u64) -> anyhow::Result<bool> {
+        let path = log_path(session).await?;
         let needle = report_mark(id);
         let read = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
             use std::io::{Read, Seek, SeekFrom};
@@ -756,14 +800,7 @@ mod collect {
             file.read_to_end(&mut bytes)?;
             Ok(memchr::memmem::find(&bytes, needle.as_bytes()).is_some())
         });
-        match read.await {
-            Ok(Ok(found)) => found,
-            Ok(Err(e)) => {
-                eprintln!("[remote reports log err] {session}: {e}");
-                false
-            }
-            Err(_) => false,
-        }
+        Ok(read.await??)
     }
 
     /// Into the bot's chat `parent`, the way a local task's report goes, named
@@ -782,7 +819,7 @@ mod collect {
         };
         let sent = crate::orchestration::deliver_report(parent.to_string(), text, from, app.clone());
         match sent.await {
-            Ok(()) => true,
+            Ok(sent) => sent,
             Err(e) => {
                 eprintln!("[remote reports deliver err] {e:#}");
                 false
@@ -886,10 +923,104 @@ mod collect {
             }
         }
     }
+
+    #[cfg(test)]
+    #[test]
+    fn legacy_settled_parent_keeps_tracking_and_reopen_acks_the_logged_report() {
+        use crate::tests::{in_disposable_home, session_row};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        const TEST: &str = "remote_reports::collect::legacy_settled_parent_keeps_tracking_and_reopen_acks_the_logged_report";
+        in_disposable_home(TEST, async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let dir = home.to_str().unwrap();
+            let mut chat = session_row("chat", dir, None);
+            chat.archived = true;
+            store::append_session_index_item(chat.clone()).await.unwrap();
+            let index = store::get_sessions_dir().await.unwrap().join("index.json");
+            let tracking = tracked_path().await.unwrap();
+            let link = json!({"machine": "worker", "child": "task", "parent": "chat"});
+            let tracked = json!([link]).to_string();
+            store::write_atomic(&tracking, tracked.clone()).await.unwrap();
+            let sink = Sink::new(|_, _| {});
+            let facts = json!({"item": session_row("task", dir, Some("chat")), "busy": false,
+                "asking": false, "background": false, "prFresh": false, "prKnown": false});
+            crate::stalls::remote_answered("worker", "Worker", Some(vec![facts.clone()])).await;
+
+            let machines = home.join("servers.json");
+            store::write_atomic(&machines, "[").await.unwrap();
+            let mut backoff = HashMap::new();
+            collect(&sink, &mut backoff).await;
+            assert_eq!(tokio::fs::read_to_string(&tracking).await.unwrap(), tracked);
+            assert!(crate::stalls::last_known("task").await.is_some());
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let saved = json!([{"id":"worker", "name":"Worker", "url":format!("ws://{}", listener.local_addr().unwrap())}]);
+            store::write_atomic(&machines, saved.to_string()).await.unwrap();
+            let report = Report { id: "logged-report".into(), child: "task".into(), parent: "chat".into(),
+                title: "Task".into(), text: "A report still owed".into() };
+            let wire = tokio::spawn(async move {
+                for (children, ack, forget, reply) in [
+                    (json!(["task"]), json!([]), json!([]), json!({"id":1, "err":"could not read unknown command fixture"})),
+                    (json!(["task"]), json!([]), json!([]), json!({"id":1, "ok":{"reports":[report], "gone":[], "facts":[facts]}})),
+                    (json!([]), json!(["logged-report"]), json!([]), json!({"id":1, "ok":{"reports":[], "gone":[]}})),
+                    (json!([]), json!([]), json!(["task"]), json!({"id":1, "ok":{"reports":[], "gone":[]}})),
+                ] {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    ws.next().await.unwrap().unwrap();
+                    ws.send(Message::text(json!({"v":crate::serve::PROTOCOL}).to_string())).await.unwrap();
+                    let call = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                    let call: serde_json::Value = serde_json::from_str(&call).unwrap();
+                    assert_eq!(call["cmd"], "parent_reports");
+                    assert_eq!(call["args"]["children"], children);
+                    assert_eq!(call["args"]["ack"], ack);
+                    assert_eq!(call["args"]["forget"], forget);
+                    ws.send(Message::text(reply.to_string())).await.unwrap();
+                }
+            });
+            collect(&sink, &mut backoff).await;
+            assert!(backoff.is_empty());
+            assert_eq!(parent_of("task").await.as_deref(), Some("chat"));
+            assert!(crate::stalls::last_known("task").await.is_some());
+
+            store::write_atomic(&index, "[").await.unwrap();
+            collect(&sink, &mut backoff).await;
+            assert!(backoff.contains_key("worker"));
+            assert_eq!(parent_of("task").await.as_deref(), Some("chat"));
+            assert!(crate::stalls::last_known("task").await.is_some());
+
+            chat.archived = false;
+            store::write_atomic(&index, json!([chat]).to_string()).await.unwrap();
+            backoff.clear();
+            collect(&sink, &mut backoff).await;
+            assert!(backoff.contains_key("worker"));
+            assert_eq!(parent_of("task").await.as_deref(), Some("chat"));
+            assert!(crate::stalls::last_known("task").await.is_some());
+
+            let log = log_path("chat").await.unwrap();
+            let line = format!("{{\"from\":{{{}}}}}\n", report_mark("logged-report"));
+            tokio::fs::write(&log, &line).await.unwrap();
+            backoff.clear();
+            collect(&sink, &mut backoff).await;
+            assert!(backoff.is_empty());
+            assert_eq!(tokio::fs::read_to_string(&log).await.unwrap(), line);
+            assert!(crate::stalls::last_known("task").await.is_some());
+
+            store::write_atomic(&index, "[]").await.unwrap();
+            collect(&sink, &mut backoff).await;
+            assert!(parent_of("task").await.is_none());
+            assert!(crate::stalls::last_known("task").await.is_none());
+            tokio::time::timeout(Duration::from_secs(2), wire).await.unwrap().unwrap();
+        });
+    }
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub use collect::{machine_of, parent_of, run, tracked_machines};
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub(crate) use collect::try_tracked_machines;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub(crate) use collect::track;
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -905,6 +1036,69 @@ mod tests {
 
     fn ids(taken: &Taken) -> Vec<&str> {
         taken.reports.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    #[test]
+    fn owed_reports_and_nudge_marks_survive_failed_reads_and_restart() {
+        use crate::{orchestration, sink::Sink, tests::{in_disposable_home, session_row}};
+
+        const TEST: &str = "remote_reports::tests::owed_reports_and_nudge_marks_survive_failed_reads_and_restart";
+        const RESTART: &str = "WAIN_TEST_REPORT_RESTART";
+        in_disposable_home(TEST, async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let restarted = std::env::var_os(RESTART).is_some();
+            let item = if restarted {
+                store::get_session_index_item("task").await.unwrap().unwrap()
+            } else {
+                session_row("task", home.to_str().unwrap(), Some("far-chat"))
+            };
+            let path = home.join("parent-reports.json");
+            let marks = home.join("stalls.json");
+            let children = vec![item.session_id.clone()];
+            let sink = Sink::new(|_, _| {});
+            let nudge = || orchestration::nudge_bot("task".into(), Some("Fix the checks".into()), None,
+                Some(item.modified.clone()), sink.clone());
+
+            if restarted {
+                let saved = tokio::fs::read_to_string(&marks).await.unwrap();
+                let pending = tokio::fs::read_to_string(&path).await.unwrap();
+                store::write_atomic(&marks, "[").await.unwrap();
+                assert!(nudge().await.is_err());
+                assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), pending);
+                store::write_atomic(&marks, saved.clone()).await.unwrap();
+                assert!(nudge().await.unwrap());
+                assert_eq!(tokio::fs::read_to_string(&marks).await.unwrap(), saved);
+                assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), pending);
+                let answer = take(children, vec![], vec![], false, false).await.unwrap();
+                assert!(answer.gone.is_empty());
+                assert_eq!(answer.reports.len(), 2);
+                assert_eq!(answer.reports[0].text, "Queued before the failure");
+                assert!(answer.reports[1].text.starts_with("Stall nudge:"));
+                assert_eq!(answer.facts.unwrap()[0]["item"]["sessionId"], "task");
+                return;
+            }
+
+            store::append_session_index_item(item.clone()).await.unwrap();
+            owe("task").await.unwrap();
+            orchestration::report_to_parent("task".into(), "Queued before the failure".into(), sink.clone()).await.unwrap();
+            let saved = tokio::fs::read_to_string(&path).await.unwrap();
+            store::write_atomic(&path, "[").await.unwrap();
+            assert!(nudge().await.is_err());
+            assert!(!marks.exists());
+            store::write_atomic(&path, saved.clone()).await.unwrap();
+
+            let index = store::get_sessions_dir().await.unwrap().join("index.json");
+            store::write_atomic(&index, "[").await.unwrap();
+            assert!(take(children.clone(), vec![], children.clone(), false, false).await.is_err());
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), saved);
+            store::write_atomic(&index, serde_json::to_string(&[item.clone()]).unwrap()).await.unwrap();
+            assert!(nudge().await.unwrap());
+
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST]).env(RESTART, "1").status().unwrap();
+            assert!(status.success());
+        });
     }
 
     /// An older bot's server never says it collects secret asks, so its

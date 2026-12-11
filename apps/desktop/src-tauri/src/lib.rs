@@ -110,6 +110,8 @@ pub mod launchd;
 // The desktop binary is the Mac's server too, run with `--serve`.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod serve;
+#[cfg(all(any(feature = "serve", feature = "desktop"), target_os = "linux", target_env = "gnu"))]
+pub mod heap;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 pub mod remote_access;
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -1432,6 +1434,30 @@ async fn interrupt_session(
     sink: Sink,
 ) -> Result<(), Fail> {
     Ok(manager().interrupt(session_id, &sink).await?)
+}
+
+/// Puts a session to sleep (#396): stops its turn, tasks, agent, terminals
+/// and what they started, keeping conversation and worktree. Unconfirmed
+/// with work live it answers the blockers and stops nothing; the reader's
+/// go-ahead repeats with the blockers' `blocked_token`. Answers what was
+/// stopped either way.
+#[cfg_attr(feature = "desktop", tauri::command)]
+async fn sleep_session(
+    session_id: &str,
+    blocked_token: Option<String>,
+    sink: Sink,
+) -> Result<session::SleepOutcome, Fail> {
+    Ok(manager().sleep(session_id, blocked_token.as_deref(), &sink).await?)
+}
+
+/// Wakes a sleeping session (#396). Clears the mark; the next send resumes
+/// the same conversation through the ordinary path.
+#[cfg_attr(feature = "desktop", tauri::command)]
+async fn wake_session(
+    session_id: &str,
+    sink: Sink,
+) -> Result<session::SleepOutcome, Fail> {
+    Ok(manager().wake(session_id, &sink).await?)
 }
 
 /// Stops one background task without touching the rest of the session.

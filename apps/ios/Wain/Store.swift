@@ -102,6 +102,12 @@ final class Store {
     /// either because the Island, which shares this store, has no card for them.
     private(set) var secretAsks: [SessionKey: [AgentEvent]] = [:]
     var lastError: String? { didSet { dropOffline() } }
+    /// What a sleep stopped (#396), shown once and cleared: an interrupted
+    /// turn must not vanish without a word.
+    var sleepNote: String?
+    /// A sleep waiting on the reader's word (#396): what it would stop and
+    /// its fingerprint, shown before anything is interrupted.
+    var sleepAsk: (key: SessionKey, blocked: [String], token: String?)?
     /// False while the device reaches no network, which every server shares.
     private(set) var online = true { didSet { dropOffline() } }
     /// A server that connected and then failed to read its sessions, by server.
@@ -186,6 +192,12 @@ final class Store {
     @ObservationIgnored private var resharing = false
     @ObservationIgnored private var marksAt: [ProjectKey: Date] = [:]
     @ObservationIgnored private var marking: Set<ProjectKey> = []
+    /// Servers with a settled read in flight, so overlapping callers share one.
+    @ObservationIgnored private var settlingHosts: Set<UUID> = []
+    /// Dismissal writes bump these: a list reply sampled before one carries
+    /// the same `modified`, so only an epoch tells it from the live row (#451).
+    @ObservationIgnored private var dismissalEpoch = 0
+    @ObservationIgnored private var dismissalEpochs: [SessionKey: Int] = [:]
     /// `dropTranscripts` calls so far, and the session the last one kept, so a read out across a drop knows.
     @ObservationIgnored private var drops = 0
     @ObservationIgnored private var kept: SessionKey?
@@ -747,6 +759,11 @@ final class Store {
         // never moves `modified`, so a stale `completed` would win the tie.
         for key in statuses.keys where key.server == server { statuses[key] = nil }
         await loadIndex(server)
+        // Settled rows may have been dismissed or restored while away — a
+        // row this read just dropped may have settled under the same write.
+        // Detached: `loadSettled` reads every server serially, and missed
+        // transcripts below must not wait on an unrelated slow host (#451).
+        Task { await loadSettled(server) }
         Task { await loadPreviews(server) }
         // A failed first read holds no transcript, so its error is what remembers it.
         let opened = waiting.filter { $0.server == server }
@@ -1109,12 +1126,15 @@ final class Store {
 
     func prMark(_ key: SessionKey, _ item: SessionItem) -> PrMark? {
         // The sidebar's guess: no observed HEAD, which would cost a spawn per row.
-        sessionBranch(branch: item.branch, worktreeName: item.worktreeName, worktreeRemoved: item.worktreeRemoved ?? false, observed: nil)
+        let mark = sessionBranch(branch: item.branch, worktreeName: item.worktreeName, worktreeRemoved: item.worktreeRemoved ?? false, observed: nil)
             .flatMap { marks[ProjectKey(server: key.server, path: item.projectPath)]?[$0] }
+        // A PR this session put away marks none of its rows or cards (#451).
+        return mark.flatMap { m in (item.dismissedPrs ?? []).contains { $0.url == m.url } ? nil : m }
     }
 
     private func loadIndex(_ server: UUID) async {
         guard let c = connections[server] else { return }
+        let epoch = dismissalEpoch
         do {
             let list: [SessionItem] = try await c.call("list_session_index_items", ["archived": false])
             // Settled rows are the settled view's to replace; this read never holds them.
@@ -1122,7 +1142,7 @@ final class Store {
             var next = items.filter { $0.key.server != server || $0.value.archived == true }
             for item in list {
                 let key = SessionKey(server: server, id: item.sessionId)
-                if !deleted.contains(key) { next[key] = merged(key, item) }
+                if !deleted.contains(key) { next[key] = merged(key, item, epoch: epoch) }
             }
             items = next
             loadErrors[server] = nil
@@ -1136,28 +1156,43 @@ final class Store {
     /// Settled sessions, read only when the settled view asks: the live read
     /// leaves them out, and its next pass clears them again.
     func loadSettled() async {
-        for s in servers where serverState[s.id] == .connected {
-            // Rows held before the read; one the reply leaves out was deleted, unless an event
-            // moved it meanwhile. Unsettling leaves `modified` alone, so `archived` is read again too.
-            let held = items.filter { $0.key.server == s.id && $0.value.archived == true }.mapValues(\.modified)
-            guard let list: [SessionItem] = try? await call(s.id, "list_session_index_items", ["archived": true]) else { continue }
-            let listed = Set(list.map(\.sessionId))
-            for (key, modified) in held where !listed.contains(key.id) {
-                if let now = items[key], now.archived == true, now.modified == modified { items[key] = nil }
-            }
-            for item in list { store(SessionKey(server: s.id, id: item.sessionId), item) }
+        for s in servers where serverState[s.id] == .connected { await loadSettled(s.id) }
+    }
+
+    /// One server's settled sessions. A second read for a host already being
+    /// read returns at once: connect, cards and the settled view overlap here.
+    func loadSettled(_ server: UUID) async {
+        guard settlingHosts.insert(server).inserted else { return }
+        defer { settlingHosts.remove(server) }
+        guard serverState[server] == .connected else { return }
+        let epoch = dismissalEpoch
+        // Rows held before the read; one the reply leaves out was deleted, unless an event
+        // moved it meanwhile. Unsettling leaves `modified` alone, so `archived` is read again too.
+        let held = items.filter { $0.key.server == server && $0.value.archived == true }.mapValues(\.modified)
+        guard let list: [SessionItem] = try? await call(server, "list_session_index_items", ["archived": true]) else { return }
+        let listed = Set(list.map(\.sessionId))
+        for (key, modified) in held where !listed.contains(key.id) {
+            if let now = items[key], now.archived == true, now.modified == modified { items[key] = nil }
         }
+        for item in list { store(SessionKey(server: server, id: item.sessionId), item, epoch: epoch) }
     }
 
     /// Writes an entry read off the index. A status event that arrived while
     /// the read was out is newer than it, so it wins.
-    private func store(_ key: SessionKey, _ read: SessionItem) {
-        if !deleted.contains(key) { items[key] = merged(key, read) }
+    private func store(_ key: SessionKey, _ read: SessionItem, epoch: Int? = nil) {
+        if !deleted.contains(key) { items[key] = merged(key, read, epoch: epoch) }
     }
 
-    private func merged(_ key: SessionKey, _ read: SessionItem) -> SessionItem {
+    private func merged(_ key: SessionKey, _ read: SessionItem, epoch: Int? = nil) -> SessionItem {
         dropStalePick(key, read)
         var item = read
+        // A read sampled before a live dismissal holds older dismissals than
+        // the row an event installed since. Dismissal writes leave `modified`
+        // unchanged, so the epoch is what tells them apart.
+        if let held = items[key],
+           read.modified < held.modified || (dismissalEpochs[key] ?? 0) > (epoch ?? dismissalEpoch) {
+            item.dismissedPrs = held.dismissedPrs
+        }
         if let s = statuses[key], let m = s.modified, m >= item.modified {
             item.status = s.status
             item.modified = m
@@ -1168,10 +1203,11 @@ final class Store {
 
     // MARK: Sessions
 
-    /// What the list draws, in the desktop sidebar's runs: the live sessions,
-    /// or the settled ones, narrowed to one project by name when one is picked —
-    /// by name, so a repo checked out on two machines is one project.
-    func runs(project: String?, settled: Bool = false, servers: Set<UUID>? = nil) -> [(stage: Stage, rows: [ListRow])] {
+    /// What the list draws, in the desktop sidebar's project groups (#453):
+    /// the live sessions, or the settled ones, narrowed to one project by name
+    /// when one is picked — by name, so a repo checked out on two machines is
+    /// one project.
+    func runs(project: String?, settled: Bool = false, servers: Set<UUID>? = nil) -> [SessionGroupRun] {
         // A bot's chat is its row in the Bots section, never a task row.
         let chats = Dictionary(uniqueKeysWithValues: bots.map { ($0.key, $0.value.map(\.path)) })
         let list = items.filter { key, item in
@@ -1183,7 +1219,157 @@ final class Store {
                 && !covered.contains(key.server)
                 && (servers?.contains(key.server) ?? true)
         }.map { (key: $0.key, item: $0.value) }
-        return stageRuns(list, pins: !settled) { stage($0.key, $0.item) }
+        return projectRuns(list, pins: !settled, stage: { stage($0.key, $0.item) },
+                           group: { groupOf($0, servers: servers) }, order: projectGroupOrder(servers))
+    }
+
+    /// A project's identity here, the desktop's `projectKey`: its remote where
+    /// the server reports one, else this machine's path for it.
+    private func keyOf(_ p: Project, _ server: UUID) -> String {
+        p.remote ?? "\(server.uuidString)|\(p.path)"
+    }
+
+    /// Every checkout of the group `key`, across the shown machines.
+    private func checkouts(of key: String, servers: Set<UUID>? = nil) -> [(server: UUID, project: Project)] {
+        let shown = servers ?? Set(projects.keys)
+        return self.servers.map(\.id).filter { shown.contains($0) }
+            .flatMap { s in (projects[s] ?? []).map { (s, $0) } }
+            .filter { keyOf($0.project, $0.server) == key }
+    }
+
+    /// The group a session belongs to: its project's label and collapsed state
+    /// inherited across its checkouts on the shown machines, the desktop's
+    /// `inheritGroupPrefs` — the first connected checkout is authoritative, so
+    /// an unreachable one's stale flag cannot veto an expansion.
+    private func groupOf(_ e: Entry, servers: Set<UUID>? = nil) -> (key: String, label: String, collapsed: Bool, attached: Bool, lead: ProjectKey?) {
+        let path = e.item.projectPath
+        if path.isEmpty { return ("", "No project", false, false, nil) }
+        guard let p = (projects[e.key.server] ?? []).first(where: { $0.path == path }) else {
+            return ("\(e.key.server.uuidString)|\(path)", (path as NSString).lastPathComponent, false, false, ProjectKey(server: e.key.server, path: path))
+        }
+        let key = keyOf(p, e.key.server)
+        var sibs = checkouts(of: key, servers: servers)
+        if sibs.isEmpty { sibs = checkouts(of: key) }
+        let pool = sibs.filter { serverState[$0.server] == .connected }
+        let authority = (pool.isEmpty ? sibs : pool)
+        // Each field's newest write wins, clear included (#453 review); the
+        // connected-first rule only breaks writes predating the stamps.
+        // Ranked by instant with bytewise payload ties (#453 review): a
+        // malformed or offset-formatted stamp must not outrank a valid UTC
+        // one, and equal stamps resolve as the server resolves them.
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        func labelLess(_ a: String?, _ b: String?) -> Bool {
+            let ea = [UInt8]((a ?? "").utf8), eb = [UInt8]((b ?? "").utf8)
+            for i in 0..<min(ea.count, eb.count) where ea[i] != eb[i] { return ea[i] < eb[i] }
+            return ea.count < eb.count
+        }
+        func stamped(_ at: (Project) -> String?) -> [(project: Project, date: Date)] {
+            sibs.map(\.project).compactMap { p in at(p).flatMap { fmt.date(from: $0) }.map { (p, $0) } }
+        }
+        let labelWinner = stamped(\.labelAt).max(by: { a, b in
+            a.date != b.date ? a.date < b.date : labelLess(a.project.displayName, b.project.displayName)
+        })?.project
+        let collapsedWinner = stamped(\.collapsedAt).max(by: { a, b in
+            a.date != b.date ? a.date < b.date : !(a.project.collapsed ?? false) && (b.project.collapsed ?? false)
+        })?.project
+        let connected = serverState[e.key.server] == .connected
+        let label = labelWinner.map { $0.displayName ?? $0.name }
+            ?? (connected ? p.displayName : nil)
+            ?? authority.lazy.compactMap(\.project.displayName).first
+            ?? sibs.lazy.compactMap(\.project.displayName).first
+            ?? p.name
+        let collapsed = collapsedWinner.map { $0.collapsed == true } ?? (authority.first?.project.collapsed == true)
+        return (key, label, collapsed, true, ProjectKey(server: e.key.server, path: path))
+    }
+
+    /// The merged group order as this device last arranged it (#453 review):
+    /// a per-host list cannot express A on one host ordered against B on
+    /// another, so the merged order persists here, as the desktop's does.
+    var storedGroupOrder: [String] = UserDefaults.standard.stringArray(forKey: "wain.projectGroupOrder") ?? [] {
+        didSet { UserDefaults.standard.set(storedGroupOrder, forKey: "wain.projectGroupOrder") }
+    }
+
+    /// Group keys: the stored merged order first, then any group the shown
+    /// machines' project lists first meet afterward.
+    func projectGroupOrder(_ servers: Set<UUID>? = nil) -> [String] {
+        let shown = servers ?? Set(projects.keys)
+        var order = storedGroupOrder.filter { !$0.isEmpty }
+        for s in self.servers.map(\.id) where shown.contains(s) {
+            for p in projects[s] ?? [] where !order.contains(keyOf(p, s)) { order.append(keyOf(p, s)) }
+        }
+        return order
+    }
+
+    /// One revision for a whole group action (#453 review): now, advanced
+    /// past every stamp the group already carries, so no host's clock can
+    /// let an older action win. The server advances past its own stamp again.
+    /// Revisions already handed out this session, per group (#453 review):
+    /// two edits in flight must not share one, or the tie-break would let
+    /// the earlier intent win over the later.
+    private var issuedGroupRevisions: [String: Int64] = [:]
+
+    private func nextGroupRevision(_ key: String) -> String {
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        // Integer epoch milliseconds, as the server stores them: holding
+        // raw Dates could land two revisions inside one truncated stamp.
+        var ms = Int64(Date().timeIntervalSince1970 * 1000)
+        let newestMs = checkouts(of: key)
+            .flatMap { [$0.project.labelAt, $0.project.collapsedAt] }
+            .compactMap { $0 }.compactMap { fmt.date(from: $0) }
+            .map { Int64($0.timeIntervalSince1970 * 1000) }.max()
+        if let newestMs, ms <= newestMs { ms = newestMs + 1 }
+        if let issued = issuedGroupRevisions[key], ms <= issued { ms = issued + 1 }
+        issuedGroupRevisions[key] = ms
+        return fmt.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
+    }
+
+    /// Renames a group on every checkout it spans (#453); a blank name clears
+    /// back to the folder name. Display only — no path or repo moves.
+    func renameProjectGroup(_ key: String, name: String?, servers: Set<UUID>? = nil) async {
+        let at = nextGroupRevision(key)
+        for c in checkouts(of: key, servers: servers) {
+            if let list: [Project] = try? await call(c.server, "rename_project",
+                                                     ["path": .string(c.project.path), "name": name.map(JSON.string) ?? .null, "at": .string(at)]) {
+                projects[c.server] = list
+            }
+        }
+    }
+
+    /// Collapses or expands a group on every checkout it spans. Sessions keep running.
+    func setProjectCollapsed(_ key: String, _ collapsed: Bool, servers: Set<UUID>? = nil) async {
+        let at = nextGroupRevision(key)
+        for c in checkouts(of: key, servers: servers) {
+            if let list: [Project] = try? await call(c.server, "set_project_collapsed",
+                                                     ["path": .string(c.project.path), "collapsed": .bool(collapsed), "at": .string(at)]) {
+                projects[c.server] = list
+            }
+        }
+    }
+
+    /// Moves a dragged group beside `target` (#453), then each shown machine's
+    /// own list takes the same places, one checkout at a time.
+    func moveProjectGroup(_ key: String, beside target: String, after: Bool, servers: Set<UUID>? = nil) async {
+        var order = projectGroupOrder(servers)
+        guard let from = order.firstIndex(of: key), let t = order.firstIndex(of: target) else { return }
+        order.remove(at: from)
+        let at = after ? (t > from ? t : t + 1) : (t > from ? t - 1 : t)
+        order.insert(key, at: max(0, min(at, order.count)))
+        storedGroupOrder = order
+        let shown = servers ?? Set(projects.keys)
+        for s in self.servers.map(\.id) where shown.contains(s) {
+            var share = (projects[s] ?? []).map { (keyOf($0, s), $0.path) }
+            let wanted = order.flatMap { k in share.filter { $0.0 == k }.map(\.1) }
+            for (i, path) in wanted.enumerated() {
+                guard let cur = share.firstIndex(where: { $0.1 == path }), cur != i else { continue }
+                if let list: [Project] = try? await call(s, "move_project",
+                                                         ["path": .string(path), "delta": .number(Double(i - cur))]) {
+                    projects[s] = list
+                }
+                share.insert(share.remove(at: cur), at: i)
+            }
+        }
     }
 
     /// The desktop's `sessionState`: a merged PR holds its session whatever
@@ -1235,7 +1421,20 @@ final class Store {
 
     /// A dismissal write's answer, kept on the row: a reopened sheet reads the
     /// same list without a re-list, and the next index read agrees with it.
-    func setDismissedPrs(_ key: SessionKey, _ prs: [DismissedPr]) {
+    /// The epoch a dismissal write to `key` starts from, to hand its reply.
+    func dismissalEpoch(_ key: SessionKey) -> Int { dismissalEpochs[key] ?? 0 }
+
+    func setDismissedPrs(_ key: SessionKey, _ prs: [DismissedPr], since epoch: Int) {
+        // A reply sampled before another client's write loses to the event
+        // that write already applied: applying it would put that dismissal
+        // back. Untouched, its own event still carries this write (#451).
+        guard (dismissalEpochs[key] ?? 0) == epoch else { return }
+        // A reply arriving before its session_changed is the live write here:
+        // bump the epoch now, or the event sees equal URLs and skips its bump.
+        if items[key]?.dismissedPrs != prs {
+            dismissalEpoch += 1
+            dismissalEpochs[key] = dismissalEpoch
+        }
         items[key]?.dismissedPrs = prs
     }
 
@@ -1246,6 +1445,51 @@ final class Store {
                                       as: SessionItem?.self)
             if let item { items[key] = merged(key, item) }
         } catch { lastError = error.localizedDescription }
+    }
+
+    /// Puts a session to sleep (#396): stop its turn, tasks, agent, terminals
+    /// and what they started, keeping the conversation. With work live the
+    /// server stops nothing and answers `blocked`; those lines are put to
+    /// the reader first, and only then is the ask repeated confirmed. The
+    /// answer's item replaces the row unless a newer write already landed,
+    /// and `stopped` is shown — nothing interrupted goes unannounced.
+    func sleep(_ key: SessionKey, confirmedToken: String? = nil) async {
+        do {
+            var args: [String: JSON] = ["sessionId": .string(key.id)]
+            if let confirmedToken { args["blockedToken"] = .string(confirmedToken) }
+            let outcome = try await call(key.server, "sleep_session", args, as: SleepOutcome.self)
+            if outcome.sleeping != true, let blocked = outcome.blocked, !blocked.isEmpty {
+                // Unconfirmed, or confirmed against a list that has since
+                // changed: either way the reader sees the current lines first.
+                sleepAsk = (key, blocked, outcome.blockedToken)
+                return
+            }
+            // A stale reply (a newer wake already landed) applies and
+            // announces nothing: the session it describes no longer exists.
+            if applySleepOutcome(key, outcome), outcome.sleeping == true,
+               let stopped = outcome.stopped, !stopped.isEmpty {
+                sleepNote = stopped.joined(separator: ". ") + "."
+            }
+        } catch { lastError = error.localizedDescription }
+    }
+
+    /// Wakes a sleeping session (#396). The next send resumes it.
+    func wake(_ key: SessionKey) async {
+        do {
+            let outcome = try await call(key.server, "wake_session", ["sessionId": .string(key.id)], as: SleepOutcome.self)
+            applySleepOutcome(key, outcome)
+        } catch { lastError = error.localizedDescription }
+    }
+
+    /// A sleep/wake answer's item, unless a newer write already landed:
+    /// sleep and wake both move `modified`, so a delayed reply loses on it.
+    /// Answers whether it applied, for the caller's notice.
+    @discardableResult
+    private func applySleepOutcome(_ key: SessionKey, _ outcome: SleepOutcome) -> Bool {
+        guard let item = outcome.item else { return false }
+        if let current = items[key], item.modified < current.modified { return false }
+        items[key] = merged(key, item)
+        return true
     }
 
     /// Takes a read, finished session's unread mark back. Set here at once, ahead of the server's
@@ -1840,7 +2084,12 @@ final class Store {
             guard let item = try? decoder.decode(EventFrame<SessionItem>.self, from: data).payload,
                   !deleted.contains(SessionKey(server: server, id: item.sessionId)) else { return }
             dropStalePick(SessionKey(server: server, id: item.sessionId), item)
-            items[SessionKey(server: server, id: item.sessionId)] = item
+            let liveKey = SessionKey(server: server, id: item.sessionId)
+            if items[liveKey]?.dismissedPrs != item.dismissedPrs {
+                dismissalEpoch += 1
+                dismissalEpochs[liveKey] = dismissalEpoch
+            }
+            items[liveKey] = item
             Task { await loadMarks(server, force: false, only: [item.projectPath]) }
             // `bots_changed` comes from the CLI alone, and a bot the app made is first seen as its chat.
             if name == "session_created", !(bots[server] ?? []).contains(where: { $0.path == item.cwd }) {

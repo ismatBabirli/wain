@@ -74,12 +74,18 @@ export function useAutoMergeCards({ items, bots, prFor, readAt, statusBySession 
 
       const branch = sessionBranch(task);
       const mark = prFor(task.projectPath, branch);
+      // A PR this task put away gets no merge card either (#451).
+      if (mark && task.dismissedPrs?.some((d) => d.url === mark.url)) continue;
       const asked = readAt(task.projectPath);
       if (!branch || !mark || mark.state !== "OPEN" || asked === undefined) continue;
-      const key = mark.url;
-      const watch = watchPr(watches.current.get(key), mark, asked);
-      watches.current.set(key, watch);
-      watched.add(key);
+      // The watch follows the PR; the card is this task's. Another task on
+      // the same branch has its own card to post and its own done entry:
+      // dismissal is per task, so a URL alone must not retire them together.
+      const watchKey = mark.url;
+      const key = `${task.sessionId}\n${watchKey}`;
+      const watch = watchPr(watches.current.get(watchKey), mark, asked);
+      watches.current.set(watchKey, watch);
+      watched.add(watchKey);
       if (!turnEnded(status, moved.at, asked) || !cardDue(mark, watch, asked) || done.current.has(key)) continue;
       ready.add(key);
       if (inFlight.current.has(key) || now - (tried.current.get(key) ?? 0) < RETRY_MS) continue;

@@ -103,15 +103,21 @@ final class PrModel {
         acting = true
         actionError = nil
         var landed = true
+        let epoch = store.dismissalEpoch(key)
         do {
             let list: [DismissedPr] = try await store.call(server, cmd,
                                                           args.merging(["sessionId": .string(key.id)]) { $1 })
-            dismissed = list
-            store.setDismissedPrs(key, list)
+            store.setDismissedPrs(key, list, since: epoch)
+            // Prune by the store's list, not the reply's: a reply rejected as
+            // stale must not remove a PR another client already restored.
+            // A loaded row with no dismissals is an empty list, not a missing
+            // row — the server omits the field, hence the row check (#451).
+            let current = store.items[key].map { $0.dismissedPrs ?? [] } ?? list
+            dismissed = current
             // The row goes at once, even if the read below fails: the write
             // landed, and keeping it would leave it on screen under a notice
             // saying it was dismissed.
-            let hidden = Set(list.map(\.url))
+            let hidden = Set(current.map(\.url))
             prs.removeAll { hidden.contains($0.url) }
         } catch {
             landed = false

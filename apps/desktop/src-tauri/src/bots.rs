@@ -439,11 +439,13 @@ pub async fn mark_handover_if_unanswered(session_id: &str, cwd: &str, harness: H
     if at == 0 {
         return;
     }
-    let events = crate::store::list_session_events(session_id).await.unwrap_or_default();
-    let answered = events
-        .iter()
-        .any(|e| e.subagent.is_none() && matches!(e.payload, crate::events::AgentEventPayload::AssistantText { .. }));
-    if !answered {
+    let mut answered = false;
+    let scanned = crate::store::visit_log_events(session_id, br#""assistant_text""#, |e| {
+        answered = e.subagent.is_none() && matches!(e.payload, crate::events::AgentEventPayload::AssistantText { .. });
+        !answered
+    })
+    .await;
+    if scanned.is_err() || !answered {
         let text = handover_prompt(&chats[..at], harness).await;
         restore_handover(session_id, text);
     }
@@ -2410,21 +2412,26 @@ pub async fn in_bot_tree(item: &SessionIndexItem) -> bool {
 
 /// The bot chat session `item` is, or the one it descends from.
 pub(crate) async fn bot_chat_of(item: &SessionIndexItem) -> Option<SessionIndexItem> {
-    let bots = read_list().await.ok()?;
+    try_bot_chat_of(item).await.ok().flatten()
+}
+
+/// Resolves a nudge's local route before falling back to the remote outbox.
+pub(crate) async fn try_bot_chat_of(item: &SessionIndexItem) -> Result<Option<SessionIndexItem>, Fail> {
+    let bots = read_list().await?;
     if bots.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut at = Some(item.clone());
     // Bounded: an index that points a session at its own ancestor must cost a
     // wrong answer, never a hung turn.
     for _ in 0..8 {
-        let item = at?;
+        let Some(item) = at else { break };
         if bots.iter().any(|b| same_dir(&b.path, &item.cwd)) {
-            return Some(item);
+            return Ok(Some(item));
         }
-        at = crate::store::tree_parent(&item).await.ok().flatten();
+        at = crate::store::tree_parent(&item).await?;
     }
-    None
+    Ok(None)
 }
 
 /// Whether `item` is a bot's task or routine run, whose tasks outlive it:

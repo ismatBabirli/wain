@@ -12,7 +12,17 @@ data class ProjectKey(val server: String, val path: String)
 
 data class Entry(val key: SessionKey, val item: SessionItem)
 
-data class ListRow(val key: SessionKey, val item: SessionItem, val depth: Int)
+data class ListRow(val key: SessionKey, val item: SessionItem, val depth: Int, val aside: Boolean = false)
+
+/** What a session's project group reads as (#453): identity, label, collapsed state. */
+data class GroupInfo(val key: String, val label: String, val collapsed: Boolean, val attached: Boolean)
+
+/**
+ * One project group in a list (#453). [key] is the project identity — its remote, or
+ * server|path — and "" for sessions with no project. A collapsed group keeps its rows;
+ * the view hides them by the flag.
+ */
+data class ProjectRun(val key: String, val label: String, val collapsed: Boolean, val attached: Boolean, val rows: List<ListRow>)
 
 /**
  * What a run of rows is waiting on, strongest first, which is also the order the runs are drawn
@@ -58,6 +68,77 @@ fun stageRuns(list: List<Entry>, now: Long = System.currentTimeMillis(), pins: B
     val rest = nests(aside).flatten()
     if (rest.isNotEmpty()) runs.getOrPut(Stage.Aside) { mutableListOf() } += rest
     return Stage.entries.mapNotNull { s -> runs[s]?.let { Run(s, it) } }
+}
+
+/**
+ * The desktop sidebar's project groups (`sessionGroups` in Sidebar.tsx): Pinned leads,
+ * then one run per project in [order], nests strongest-stage first inside it and
+ * set-aside nests last, flagged aside.
+ */
+fun projectRuns(
+    list: List<Entry>,
+    now: Long = System.currentTimeMillis(),
+    pins: Boolean = true,
+    stage: (Entry) -> Stage,
+    group: (Entry) -> GroupInfo,
+    order: List<String>,
+): List<ProjectRun> {
+    val (pinned, unpinned) = if (pins) splitPinned(list) else emptyList<Entry>() to list
+    val (aside, active) = splitAside(unpinned, now)
+    val out = mutableListOf<ProjectRun>()
+    val pinnedRows = nests(pinned).flatten()
+    if (pinnedRows.isNotEmpty()) out += ProjectRun("pinned", "Pinned", false, false, pinnedRows)
+    fun strongest(rows: List<ListRow>) = rows.minOf { stage(Entry(it.key, it.item)) }
+    // Each nest re-forested per project (#453 review): a row keeps its parent
+    // edge only when the parent is in the same project, otherwise it roots
+    // there at depth 0. Depths come from those edges, never from subtracting
+    // a segment's first depth — a later row returning to the root's project
+    // would go negative.
+    fun segments(list: List<List<ListRow>>): List<List<ListRow>> {
+        val out = mutableListOf<List<ListRow>>()
+        for (nest in list) {
+            val byKey = LinkedHashMap<String, MutableList<ListRow>>()
+            for (row in nest) {
+                val k = group(Entry(row.key, row.item)).key
+                byKey.getOrPut(k) { mutableListOf() } += row
+            }
+            for (rows in byKey.values) {
+                val ids = rows.map { it.key }.toSet()
+                val children = mutableMapOf<SessionKey, MutableList<ListRow>>()
+                val roots = mutableListOf<ListRow>()
+                for (row in rows) {
+                    val pid = row.item.parentSessionId?.let { SessionKey(row.key.server, it) }
+                    if (pid != null && pid in ids) children.getOrPut(pid) { mutableListOf() } += row else roots += row
+                }
+                val seg = mutableListOf<ListRow>()
+                val seenRows = mutableSetOf<SessionKey>()
+                fun walk(row: ListRow, depth: Int) {
+                    if (!seenRows.add(row.key)) return
+                    seg += if (depth == row.depth) row else row.copy(depth = depth)
+                    for (c in children[row.key].orEmpty()) walk(c, depth + 1)
+                }
+                roots.forEach { walk(it, 0) }
+                for (row in rows) walk(row, 0)
+                out += seg
+            }
+        }
+        return out
+    }
+    val held = segments(nests(active)).sortedBy { strongest(it).ordinal }
+    val rest = segments(nests(aside)).map { nest -> nest.map { it.copy(aside = true) } }
+    val byKey = mutableMapOf<String, ProjectRun>()
+    val seen = mutableListOf<String>()
+    for (nest in held + rest) {
+        val g = group(Entry(nest[0].key, nest[0].item))
+        val run = byKey[g.key] ?: ProjectRun(g.key, g.label, g.collapsed, g.attached, emptyList()).also {
+            byKey[g.key] = it; seen += g.key
+        }
+        byKey[g.key] = run.copy(rows = run.rows + nest)
+    }
+    fun rank(k: String): Int =
+        if (k.isEmpty()) Int.MAX_VALUE else order.indexOf(k).takeIf { it >= 0 } ?: (order.size + seen.indexOf(k))
+    out += seen.sortedBy { rank(it) }.map { byKey.getValue(it) }
+    return out
 }
 
 /**
