@@ -58,6 +58,7 @@ const item = (id: string, title: string, cwd: string, modified: string, status: 
   pinned: false,
   hidden: false,
   aside: false,
+  sleeping: false,
   continueOff: false,
 });
 

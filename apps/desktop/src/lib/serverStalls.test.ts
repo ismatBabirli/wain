@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { CrewRow } from "@/lib/crew";
 import { askStalls, cardsOf, listenForStalls, serverCard } from "@/lib/serverStalls";
-import { needLine } from "@/lib/stalled";
+import { cardRows, needLine, STALL_MS } from "@/lib/stalled";
 import { invoke, listen, serverOfPath, serverOfSession } from "@/lib/transport";
 
 vi.mock("@/lib/transport", async (actual) => ({
@@ -13,6 +13,7 @@ vi.mock("@/lib/transport", async (actual) => ({
 import type { BotStalls, SessionIndexItem, StallRow } from "@/types/events";
 
 const MODIFIED = "2026-11-12T10:00:00Z";
+const NOW = Date.parse(MODIFIED) + STALL_MS;
 
 function item(id: string, over: Partial<SessionIndexItem> = {}): SessionIndexItem {
   return { sessionId: id, title: id, cwd: "/r", projectPath: "/r", modified: MODIFIED, ...over } as SessionIndexItem;
@@ -38,7 +39,7 @@ const card = (rows: StallRow[]): BotStalls => ({
 describe("serverCard", () => {
   it("draws a held task from its own row, in the server's order and with its need", () => {
     const own = crew("a");
-    const [s, t] = serverCard(card([stall("a", { need: "Answer it" }), stall("b")]), [crew("b"), own], "local");
+    const [s, t] = serverCard(card([stall("a", { need: "Answer it" }), stall("b")]), [crew("b"), own], "local", NOW);
     expect(s.row).toBe(own);
     expect(s.key).toBe(`a:waiting:${MODIFIED}`);
     expect(needLine(s)).toBe("Answer it");
@@ -48,11 +49,17 @@ describe("serverCard", () => {
 
   it("drops a task that moved since the server judged it", () => {
     const rows = [crew("a", {}, { modified: "2026-11-12T10:05:00Z" }), crew("b", { busy: true })];
-    expect(serverCard(card([stall("a"), stall("b")]), rows, "local")).toEqual([]);
+    expect(serverCard(card([stall("a"), stall("b")]), rows, "local", NOW)).toEqual([]);
+  });
+
+  it("keeps a working tester's parent and empty waiting rows off a stale server card", () => {
+    const server = card([stall("task", { need: "Check it" }), stall("empty"), stall("ask", { need: "Choose a device" })]);
+    const rows = [crew("task"), crew("tester", { busy: true }, { parentSessionId: "task" })];
+    expect(cardRows(serverCard(server, rows, "local", NOW), []).map(needLine)).toEqual(["Choose a device"]);
   });
 
   it("keeps a ready row checking and never mergeable", () => {
-    const [s] = serverCard(card([stall("a", { kind: "ready", checking: true })]), [crew("a")], "local");
+    const [s] = serverCard(card([stall("a", { kind: "ready", checking: true })]), [crew("a")], "local", NOW);
     expect(s.kind).toBe("ready");
     expect(s.checking).toBe(true);
   });
@@ -60,13 +67,13 @@ describe("serverCard", () => {
   it("draws a dismissed PR as no PR, as a filtering server does (#451)", () => {
     const pr = { number: 7, url: "https://github.com/acme/widgets/pull/7" } as StallRow["pr"];
     const gone = { dismissedPrs: [{ url: pr!.url, number: 7, title: "" }] };
-    const [s] = serverCard(card([stall("a", { kind: "ready", pr })]), [crew("a", {}, gone)], "local");
+    const [s] = serverCard(card([stall("a", { kind: "ready", pr })]), [crew("a", {}, gone)], "local", NOW);
     expect(s.pr).toBeUndefined();
     expect(s.kind).toBe("waiting");
   });
 
   it("draws a task on a machine this app cannot reach as offline, keyed off any known server", () => {
-    const [s] = serverCard(card([stall("far", { machine: "boat", offline: true })]), [], "local");
+    const [s] = serverCard(card([stall("far", { machine: "boat", offline: true })]), [], "local", NOW);
     expect(s.offline).toBe("boat is offline");
     expect(serverOfPath(s.row.item.cwd)).toBe("machine:boat");
   });
@@ -74,20 +81,20 @@ describe("serverCard", () => {
   // A card is a pass behind: it still names a task just detached here, and a
   // note sent that task's pictures and sends to a server that does not exist.
   it("never moves a task it draws from afar off the server holding it", () => {
-    serverCard(card([stall("just-detached", { machine: "mac" })]), [], "vps");
+    serverCard(card([stall("just-detached", { machine: "mac" })]), [], "vps", NOW);
     expect(serverOfSession("just-detached")).toBe("local");
   });
 
   it("merges a task it cannot reach through the bot's server, by repo", () => {
     const pr = { number: 7, url: "https://github.com/acme/widgets/pull/7" } as StallRow["pr"];
-    const [far] = serverCard(card([stall("far", { kind: "ready", machine: "boat", pr })]), [], "srv");
+    const [far] = serverCard(card([stall("far", { kind: "ready", machine: "boat", pr })]), [], "srv", NOW);
     expect(far.via).toEqual({ server: "srv", repo: "acme/widgets" });
-    const [held] = serverCard(card([stall("a", { kind: "ready", pr })]), [crew("a")], "srv");
+    const [held] = serverCard(card([stall("a", { kind: "ready", pr })]), [crew("a")], "srv", NOW);
     expect(held.via).toBeUndefined();
   });
 
   it("draws nothing for a bot with no card", () => {
-    expect(serverCard(undefined, [crew("a")], "local")).toEqual([]);
+    expect(serverCard(undefined, [crew("a")], "local", NOW)).toEqual([]);
   });
 });
 

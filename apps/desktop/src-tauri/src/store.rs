@@ -191,6 +191,15 @@ pub struct SessionIndexItem {
     /// to the end of its project and fades it. Any send clears it.
     #[serde(default)]
     pub aside: bool,
+    /// Put to sleep by the reader (#396): agent, terminals and the processes
+    /// the session started are stopped, the conversation and worktree kept.
+    /// History reads as usual without waking it; any send clears it, resuming
+    /// the same conversation through the ordinary path. Independent of
+    /// `archived`: a settled session asleep stays asleep when unsettled.
+    ///
+    /// `#[serde(default)]`: an entry written before the field reads as awake.
+    #[serde(default)]
+    pub sleeping: bool,
     /// When the server sends this session `continue`, RFC3339 — set when a
     /// turn dies on the usage limit, cleared by any send or once it fires. On
     /// the index rather than in memory so a server restart re-arms it
@@ -324,6 +333,28 @@ impl SessionIndexItem {
 pub async fn set_session_need(session_id: &str, text: Option<String>) -> Result<Option<SessionIndexItem>> {
     update_item(session_id, |item| {
         item.need = text.map(|text| TaskNeed { text, at: now_rfc3339() });
+        item.clone()
+    })
+    .await
+}
+
+/// Marks one session sleeping or awake (#396). Sleeping also idles its
+/// status — the unread mark a turn cut by sleep would otherwise leave is not
+/// sleep's to show — and drops any scheduled continue: a sleeping session
+/// must not spawn its agent on a timer nobody sent. Both ways move
+/// `modified`: it is what lets a client tell a delayed sleep reply from a
+/// newer wake (or the reverse) and refuse the stale one. `None` where the
+/// session is unknown.
+pub async fn set_sleeping(session_id: &str, sleeping: bool) -> Result<Option<SessionIndexItem>> {
+    update_item(session_id, |item| {
+        item.sleeping = sleeping;
+        item.modified = now_rfc3339();
+        if sleeping {
+            item.status = SessionStatus::Idle;
+            item.continue_at = None;
+            item.continue_off = false;
+            item.cut = None;
+        }
         item.clone()
     })
     .await
@@ -849,6 +880,7 @@ impl SessionIndexItem {
             pinned: false,
             hidden: false,
             aside: false,
+            sleeping: false,
             continue_at: None,
             continue_off: false,
             cut: None,
@@ -960,6 +992,7 @@ impl SessionIndexItem {
             pinned: false,
             hidden: false,
             aside: false,
+            sleeping: false,
             continue_at: None,
             continue_off: false,
             cut: None,
@@ -1255,14 +1288,17 @@ pub async fn touch_session_index_item(
         // provider's default. Only a real pick overwrites.
         let model = if model.is_unset() { item.model.clone() } else { model };
         // A message brings a set-aside session back, whoever sent it, and
-        // stands in for the `continue` a usage limit scheduled.
+        // stands in for the `continue` a usage limit scheduled. It wakes a
+        // sleeping one the same way (#396): the send is about to resume it.
         let changed = item.model != model
             || item.effort != effort
             || item.permission_mode != permission_mode
             || item.fast != fast
             || item.aside
+            || item.sleeping
             || item.continue_at.is_some();
         item.aside = false;
+        item.sleeping = false;
         item.continue_at = None;
         item.continue_off = false;
         let cut = item.cut.take();
@@ -1282,8 +1318,9 @@ pub async fn touch_session_index_item(
 /// also stands in for a `continue` scheduled while it waited.
 pub async fn clear_on_delivery(session_id: &str) -> Result<()> {
     edit_item(session_id, |item| {
-        let changed = item.aside || item.continue_at.is_some();
+        let changed = item.aside || item.sleeping || item.continue_at.is_some();
         item.aside = false;
+        item.sleeping = false;
         item.continue_at = None;
         item.continue_off = false;
         item.cut = None;
@@ -4998,6 +5035,24 @@ mod tests {
         items.iter().find(|i| i.session_id == id)?.adopted_by.as_deref()
     }
 
+    /// Sleep (#396): an entry written before the field reads as awake, a
+    /// sleeping one writes `sleeping` on the wire, and a fork of a sleeping
+    /// session starts awake — it has never run, so there is nothing to wake.
+    #[test]
+    fn sleeping_defaults_awake_and_a_fork_starts_awake() {
+        let old = r#"{"sessionId":"a","harness":"claude_code","cwd":"/p","projectPath":"/p",
+            "branch":null,"worktreeName":null,"title":"t","created":"c","modified":"m",
+            "archived":false,"pinned":false}"#;
+        let item: SessionIndexItem = serde_json::from_str(old).unwrap();
+        assert!(!item.sleeping);
+
+        let mut asleep = tree_item("a", None);
+        asleep.sleeping = true;
+        let written = serde_json::to_string(&asleep).unwrap();
+        assert!(written.contains(r#""sleeping":true"#), "{written}");
+        assert!(!asleep.fork("b", None).sleeping);
+    }
+
     #[test]
     fn settle_ancestry_uses_an_adopter_and_reports_an_unbridged_parent() {
         let mut caller = tree_item("caller", Some("missing"));
@@ -5260,6 +5315,7 @@ mod tests {
             "pinned": true,
             "hidden": true,
             "aside": true,
+            "sleeping": true,
             "continueAt": "2026-08-30T14:01:00Z",
             "continueOff": true,
             "somethingWeHaveNotShippedYet": {"keep": [1, 2]},

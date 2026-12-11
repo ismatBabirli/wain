@@ -174,7 +174,12 @@ struct TranscriptView: View {
         .environment(\.callSession, key)
         // A card arriving is the agent stopping to ask: felt, once per card.
         .onChange(of: asks.count + taskAsks.count) { old, new in if new > old { Haptic.warning() } }
-        .safeAreaInset(edge: .bottom, spacing: 0) { if !readOnly { ReplyDock(key: key) } }
+        // Asleep (#396): no composer — reading must not wake it. The wake bar stands where the dock would.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !readOnly {
+                if store.items[key]?.sleeping == true { AsleepBar(key: key) } else { ReplyDock(key: key) }
+            }
+        }
         // Read with the dock inside, so the dock's pickers learn where the bar ends.
         .assistBand()
         .overlay(alignment: .top) {
@@ -657,15 +662,15 @@ struct TerminalRunRow: View {
             HStack(spacing: 6) {
                 if !run.ended {
                     RunningRing()
-                } else if run.stopped || (run.exitCode ?? 0) != 0 {
+                } else if run.stopped || run.failed != nil || (run.exitCode ?? 0) != 0 {
                     Image(systemName: run.stopped ? "stop.circle" : "exclamationmark.circle.fill")
                         .font(.system(size: 13)).foregroundStyle(run.stopped ? Theme.secondary : Theme.destructive)
                 } else {
                     Image(systemName: "checkmark.circle").font(.system(size: 13)).foregroundStyle(Theme.secondary)
                 }
-                Text(run.ended ? (run.stopped ? "Stopped" : "Ran") : "Running").foregroundStyle(Theme.secondary)
+                Text(run.ended ? (run.stopped ? "Stopped" : run.failed != nil ? "Never ran" : "Ran") : "Running").foregroundStyle(Theme.secondary)
                 Text(run.command).font(Theme.Font.code).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
-                Text("in \(run.terminal)\(run.exitCode.map { $0 == 0 ? "" : " · exit \($0)" } ?? "")\(openTerminal == nil ? "" : " ·")")
+                Text("in \(run.terminal)\(run.failed.map { " · \($0)" } ?? run.exitCode.map { $0 == 0 ? "" : " · exit \($0)" } ?? "")\(openTerminal == nil ? "" : " ·")")
                     .foregroundStyle(Theme.secondary).lineLimit(1)
                 if openTerminal != nil { Text("Open").fontWeight(.semibold).foregroundStyle(Theme.text) }
             }

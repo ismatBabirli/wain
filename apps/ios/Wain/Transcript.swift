@@ -70,6 +70,8 @@ struct TerminalRun: Equatable {
     var ended = false
     var exitCode: Int?
     var stopped = false
+    /// It never started: why, so the row does not read "Ran".
+    var failed: String?
 }
 
 /// A user prompt to the `turn_completed` that closes it.
@@ -240,10 +242,10 @@ func toTurnStart(_ snap: Snapshot, above: (Int) async throws -> Snapshot) async 
 func buildTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
     let main = events.filter { $0.subagent == nil }
     var results: [String: ToolResult] = [:]
-    var terminalEnds: [String: (code: Int?, stopped: Bool)] = [:]
+    var terminalEnds: [String: (code: Int?, stopped: Bool, failed: String?)] = [:]
     for e in main {
         if case .toolCompleted(let id, let r) = e.payload { results[id] = r }
-        if case .terminalCommandEnded(let id, let code, let stopped) = e.payload { terminalEnds[id] = (code, stopped) }
+        if case .terminalCommandEnded(let id, let code, let stopped, let failed) = e.payload { terminalEnds[id] = (code, stopped, failed) }
     }
     // A prompt abandons every call still open before it: no result is coming.
     var abandoned: Set<String> = []
@@ -348,7 +350,7 @@ func buildTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
             let end = terminalEnds[commandId]
             current?.work.append(.terminal(id: e.id, run: TerminalRun(
                 terminalId: terminalId, terminal: terminal, command: command,
-                ended: end != nil, exitCode: end?.code ?? nil, stopped: end?.stopped ?? false)))
+                ended: end != nil, exitCode: end?.code ?? nil, stopped: end?.stopped ?? false, failed: end?.failed ?? nil)))
         case .error(let message):
             if current == nil { begin(Turn(id: "head-\(e.id)")) }
             flushCalls()

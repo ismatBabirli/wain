@@ -426,7 +426,7 @@ mod collect {
                 ..Default::default()
             };
             match crate::orchestration::deliver_report(to, answer.text, from, app.clone()).await {
-                Ok(()) => told.push(id),
+                Ok(_) => told.push(id),
                 Err(e) => {
                     eprintln!("[remote asks deliver err] {e:#}");
                     if mark(&id, State::Delivered, State::Undelivered).await {

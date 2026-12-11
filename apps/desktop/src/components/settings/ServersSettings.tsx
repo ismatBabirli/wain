@@ -3,6 +3,7 @@ import { ArrowUpFromLine, Bot, Check, ChevronDown, Copy, ExternalLink, MoreHoriz
 import { useEffect, useRef, useState, type FormEvent, type ReactNode, type SVGProps } from "react";
 
 import PairPhoneDialog from "@/components/PairPhoneDialog";
+import LeftoverServers from "@/components/settings/LeftoverServers";
 import CommandChip from "@/components/settings/CommandChip";
 import { CancelOrConfirm } from "@/components/settings/InRowConfirm";
 import SettingsHeaderAction from "@/components/settings/headerAction";
@@ -359,6 +360,7 @@ export default function ServersSettings() {
       </SettingsHeaderAction>
 
       <div className="flex flex-col gap-6">
+        <LeftoverServers machines={[LOCAL, ...machines.map((s) => s.id)]} />
         {page.groups.map((group) =>
           page.headed ? (
             <SettingsSection

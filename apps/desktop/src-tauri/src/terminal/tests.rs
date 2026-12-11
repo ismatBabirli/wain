@@ -37,7 +37,7 @@ fn term() -> Arc<Term> {
 }
 
 /// Marks a test terminal live: a real pty's master stands in, nothing reads it.
-fn live(term: &Term) -> std::sync::mpsc::Receiver<Vec<u8>> {
+fn live(term: &Term) -> std::sync::mpsc::Receiver<(Vec<u64>, Vec<u8>, usize)> {
     let (input, keys) = std::sync::mpsc::channel();
     let pair = portable_pty::native_pty_system().openpty(portable_pty::PtySize::default()).unwrap();
     lock(&term.inner).running = Some(Running { master: pair.master, input, pid: None });
@@ -52,7 +52,7 @@ fn ingest(term: &Term, bytes: &[u8]) -> Effects {
 
 fn subscribe(term: &Term, conn: u64) -> Arc<Outbox> {
     let outbox = Arc::new(Outbox::default());
-    let sub = Sub { outbox: outbox.clone(), client: "c".into(), label: "Mac".into(), name: None, cols: 80, rows: 24 };
+    let sub = Sub { outbox: outbox.clone(), client: "c".into(), label: "Mac".into(), name: None, cols: 80, rows: 24, generation: 1, paste: false, line: Vec::new(), line_unknown: false, line_in_foreground: false };
     lock(&term.inner).subs.insert(conn, sub);
     outbox
 }
@@ -462,12 +462,12 @@ async fn typing_stops_at_a_password_prompt() {
     ingest(&term, PROMPT);
     let typing = tokio::spawn({
         let term = term.clone();
-        async move { type_in(&term, "sudo true\nhunter2", true).await }
+        async move { type_in(&term, "sudo true\nhunter2", true, None).await }
     });
     let mut typed = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !typed.ends_with(b"sudo true") && Instant::now() < deadline {
-        while let Ok(bytes) = keys.try_recv() {
+        while let Ok((_seqs, bytes, _reserved)) = keys.try_recv() {
             typed.extend(bytes);
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -475,7 +475,7 @@ async fn typing_stops_at_a_password_prompt() {
     lock(&term.inner).waiting = Some(Waiting::Password);
     let refused = typing.await.unwrap().unwrap_err().to_string();
     assert!(refused.contains("password"), "{refused}");
-    typed.extend(keys.try_iter().flatten());
+    typed.extend(keys.try_iter().map(|(_, bytes, _)| bytes).flatten());
     assert_eq!(String::from_utf8_lossy(&typed), "sudo true");
 }
 
