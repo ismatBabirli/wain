@@ -2412,21 +2412,26 @@ pub async fn in_bot_tree(item: &SessionIndexItem) -> bool {
 
 /// The bot chat session `item` is, or the one it descends from.
 pub(crate) async fn bot_chat_of(item: &SessionIndexItem) -> Option<SessionIndexItem> {
-    let bots = read_list().await.ok()?;
+    try_bot_chat_of(item).await.ok().flatten()
+}
+
+/// Resolves a nudge's local route before falling back to the remote outbox.
+pub(crate) async fn try_bot_chat_of(item: &SessionIndexItem) -> Result<Option<SessionIndexItem>, Fail> {
+    let bots = read_list().await?;
     if bots.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut at = Some(item.clone());
     // Bounded: an index that points a session at its own ancestor must cost a
     // wrong answer, never a hung turn.
     for _ in 0..8 {
-        let item = at?;
+        let Some(item) = at else { break };
         if bots.iter().any(|b| same_dir(&b.path, &item.cwd)) {
-            return Some(item);
+            return Ok(Some(item));
         }
-        at = crate::store::tree_parent(&item).await.ok().flatten();
+        at = crate::store::tree_parent(&item).await?;
     }
-    None
+    Ok(None)
 }
 
 /// Whether `item` is a bot's task or routine run, whose tasks outlive it:

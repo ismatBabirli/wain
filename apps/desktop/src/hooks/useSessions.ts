@@ -29,6 +29,7 @@ import {
 } from "@/lib/cloud";
 import { keepCloudTranscript, keptCloudTranscript } from "@/lib/cloudTranscripts";
 import { discardCloudReplies, readCloudRecoveryStatus, type CloudMessageStatus, type CloudReplyPhase } from "@/lib/cloudPause";
+import { askSleep } from "@/lib/sleepConfirm";
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { flushSync } from "react-dom";
 import { restoreAttachments } from "@/hooks/useAttachments";
@@ -73,7 +74,7 @@ import { activeSpace, allowedInSpace, moveSpace, orderProjects, PROJECT_ORDER_KE
 import { FIRST_MOUNT } from "@/lib/turnWindow";
 import { forget, stopWaiting, upload, uploadCloudReply, waitFor } from "@/lib/uploads";
 import type { Draft } from "./useDrafts";
-import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, DismissedPr, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, PullRequest, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent, WorkStatus } from "../types/events";
+import { Alert, AlertKind, AgentEvent, ApprovalPolicy, Attachment, BackgroundTask, Bot, BranchList, DismissedPr, Effort, Harness, ImageRef, IssueRef, IssuesChangedEvent, Model, ModelId, Project, PullRequest, QueueChangedEvent, QueuedMessage, SendOutcome, SessionIndexItem, SessionPage, SessionDeletedEvent, SessionSnapshot, SessionStatus, SessionServingEvent, SessionStatusEvent, SessionTitleEvent, SleepOutcome, WorkStatus } from "../types/events";
 
 const DEFAULT_EFFORT: Effort = "high";
 
@@ -1235,6 +1236,7 @@ const handleSendMsg = async (
     pinned: false,
     hidden: false,
     aside: false,
+    sleeping: false,
     continueOff: false,
   });
   if (pick) {
@@ -1548,6 +1550,7 @@ const handleSendMsg = async (
                 permissionMode: i.permissionMode === modeBeforeSend ? stance : i.permissionMode,
                 fast,
                 aside: false,
+                sleeping: false,
                 modified: new Date().toISOString(),
               }
             : i,
@@ -2096,6 +2099,11 @@ const applyIndexItem = (updated: SessionIndexItem) => {
   // the only place a settled task's dismissal from another client lands.
   noteDismissed(updated.sessionId, (updated.dismissedPrs ?? []).map((d) => d.url));
   const { sessionId } = updated;
+  // Recorded synchronously, before any render: the sleep/wake stale guard
+  // reads this, and a render lag must not let a delayed reply win.
+  if ((indexModifiedRef.current.get(sessionId) ?? "") < updated.modified) {
+    indexModifiedRef.current.set(sessionId, updated.modified);
+  }
   // The row's own server sent it, so it says where the session lives, over
   // any note a card drawing it from elsewhere left.
   noteSession(sessionId, serverOfPath(updated.cwd));
@@ -2139,6 +2147,7 @@ const applyIndexItem = (updated: SessionIndexItem) => {
             archived: updated.archived,
             pinned: updated.pinned,
             hidden: updated.hidden,
+            sleeping: updated.sleeping,
             cwd: updated.cwd,
             worktreeName: updated.worktreeName,
             worktreeRemoved: updated.worktreeRemoved,
@@ -2352,6 +2361,84 @@ const setSessionFlags = async (
     }
     fail(e);
     return "failed";
+  }
+};
+
+/// Applies a sleep/wake answer's item, unless a newer write already landed:
+/// another client can wake after this client's sleep event, and this reply —
+/// in flight since before that wake — must not apply its older row over it.
+/// Sleep and wake both move `modified`, so the stale one loses on the string.
+/// The newest reading comes from `indexModifiedRef`, written synchronously
+/// in applyIndexItem — the rendered rows lag a wake by a frame, which is
+/// exactly the window a delayed reply arrives in — and only falls back to
+/// them for a session no write has recorded yet.
+const applySleepOutcome = (sessionId: string, outcome: SleepOutcome): boolean => {
+  const item = outcome.item;
+  if (!item) return false;
+  // The newest of the synchronous map, the latest applied row and the
+  // rendered rows: a list read writes `latestIndexRef` synchronously but
+  // renders a frame later, and a wake arriving that way (t3 in the ref,
+  // t1 in the map and rows) must still beat an older sleep reply landing
+  // in the gap. Preferring any one source alone loses to another's newer
+  // reading.
+  const candidates = [
+    indexModifiedRef.current.get(sessionId),
+    latestIndexRef.current.get(sessionId)?.modified,
+    sessionIndexItemsRef.current.find((i) => i.sessionId === sessionId)?.modified,
+  ].filter((m): m is string => m !== undefined);
+  const newest = candidates.length ? candidates.reduce((a, b) => (a < b ? b : a)) : undefined;
+  if (newest && item.modified < newest) return false;
+  applyIndexItem(item);
+  return true;
+};
+
+/// Puts a session to sleep (#396). With work live the server stops nothing
+/// and answers the blockers; those are put to the reader first, and only an
+/// accepted ask sleeps confirmed. What sleep stopped is shown on the
+/// session's own notice either way, so nothing goes unreported.
+const sleepSession = async (sessionId: string): Promise<boolean> => {
+  const fail = failUnlessLeft();
+  try {
+    let outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, blockedToken: null });
+    // A confirmed call can still answer blockers — the work changed since
+    // the asking — and then the new list is put to the reader again rather
+    // than falling through as a sleep that never happened.
+    while (!outcome.sleeping && (outcome.blocked?.length ?? 0) > 0) {
+      const go = await askSleep(outcome.blocked);
+      if (!go) return false;
+      // The token binds this go-ahead to the blocker list that was shown;
+      // work changed since answers a fresh list instead of inheriting it.
+      outcome = await invoke<SleepOutcome>("sleep_session", { sessionId, blockedToken: outcome.blockedToken ?? null });
+    }
+    // A stale reply (a newer wake already landed) applies nothing and
+    // announces nothing: the session it describes no longer exists.
+    const applied = applySleepOutcome(sessionId, outcome);
+    if (outcome.sleeping && applied) {
+      pushNotice({
+        sessionId,
+        kind: "sleep",
+        label: "Session asleep",
+        detail: outcome.stopped.length ? outcome.stopped.join(". ") + "." : undefined,
+      });
+    }
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
+  }
+};
+
+/// Wakes a sleeping session (#396). Clears the mark; the next send resumes
+/// the same conversation.
+const wakeSession = async (sessionId: string): Promise<boolean> => {
+  const fail = failUnlessLeft();
+  try {
+    const outcome = await invoke<SleepOutcome>("wake_session", { sessionId });
+    applySleepOutcome(sessionId, outcome);
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
   }
 };
 
@@ -3233,7 +3320,7 @@ useEffect(() => {
               setSessionIndexItems((prev) =>
                 prev.map((i) =>
                   i.sessionId === agentEvent.sessionId
-                    ? { ...i, aside: false, continueAt: undefined, continueOff: false, cut: undefined, modified }
+                    ? { ...i, aside: false, sleeping: false, continueAt: undefined, continueOff: false, cut: undefined, modified }
                     : i,
                 ),
               );
@@ -3512,6 +3599,12 @@ useEffect(() => setShownChats([selectedSessionId, ...onScreenRef.current]), [sel
 // once, so it needs the live index to name the session that just finished, and
 // the live statuses to answer "is the one on screen still unread".
 const sessionIndexItemsRef = useRef(sessionIndexItems);
+/// Each session's newest applied `modified`, written in [`applyIndexItem`]
+/// itself — synchronously, where the state it mirrors waits for a render.
+/// A sleep reply in flight when a wake lands must lose to that wake even
+/// before React renders it, which the ref above (render-assigned) cannot
+/// promise; this map is what its guard reads.
+const indexModifiedRef = useRef(new Map<string, string>());
 sessionIndexItemsRef.current = sessionIndexItems;
 // A space is a tag on the project, so `announce` needs the live project list to
 // answer whether the session that just spoke is one the reader has put away.
@@ -3958,7 +4051,13 @@ const loadTail = (sessionId: string, touch = true, hover = false): Promise<boole
       if ((indexWrites.get(sessionId) ?? 0) !== writesAtLoad) {
         const freshRow = latestIndexRef.current.get(sessionId);
         const urls = dismissedByIdRef.current.get(sessionId);
-        if (freshRow) landed = { ...snapshot, dismissedPrs: freshRow.dismissedPrs };
+        // Sleeping rides along only where the fresh row is actually newer:
+        // on paired transport this request can reach the server after the
+        // event landed here, and its snapshot then holds the later
+        // sleep/wake — `modified` says which sample is newer, separately
+        // from the dismissal epoch above. The composer's awake/asleep
+        // state reads it off this copy.
+        if (freshRow) landed = { ...snapshot, dismissedPrs: freshRow.dismissedPrs, sleeping: freshRow.modified > snapshot.modified ? freshRow.sleeping : snapshot.sleeping };
         else if (urls) {
           const byUrl = new Map((snapshot.dismissedPrs ?? []).map((d) => [d.url, d]));
           landed = { ...snapshot, dismissedPrs: urls.map((u) => byUrl.get(u) ?? { url: u, number: 0, title: "" }) };
@@ -4939,6 +5038,6 @@ const turnStatsView = turnLive
     ? { settled: settledStats }
     : null;
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, renameProjectGroup, setProjectCollapsedGroup, moveProjectGroup, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, renameProjectGroup, setProjectCollapsedGroup, moveProjectGroup, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, sleepSession, wakeSession, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

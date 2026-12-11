@@ -10,7 +10,9 @@ import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material.icons.outlined.Done
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.LinkOff
@@ -46,6 +48,8 @@ import com.wainhq.wain.store.detach
 import com.wainhq.wain.store.fork
 import com.wainhq.wain.store.markUnread
 import com.wainhq.wain.store.setFlags
+import com.wainhq.wain.store.sleep
+import com.wainhq.wain.store.wake
 import kotlinx.coroutines.launch
 
 private enum class MenuPage { Main, Fork, Attach }
@@ -124,6 +128,12 @@ fun RowMenu(
                 else if (!item.busy) MenuAction("Settle", Icons.Outlined.Done) {
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     set("archived" to true)
+                }
+                // Sleep stops even a running turn — the reader asked for it, and the outcome says what it
+                // stopped. Never on a settled row, already stopped.
+                if (!settled) {
+                    if (item.sleeping == true) MenuAction("Wake session", Icons.Outlined.WbSunny) { act { store.wake(key) } }
+                    else MenuAction("Sleep session", Icons.Outlined.DarkMode) { act { store.sleep(key) } }
                 }
                 if (row.depth > 0) MenuAction("Detach from parent", Icons.Outlined.LinkOff) { act { store.detach(key) } }
                 // One bot is named on the item itself; a submenu only where there is a choice.

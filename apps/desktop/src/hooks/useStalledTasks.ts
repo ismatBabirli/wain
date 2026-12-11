@@ -106,9 +106,10 @@ export function useStalledTasks({
         // A task on a machine too old to send the server its facts is
         // judged here, and nudged from here, as before.
         const known = new Set(card?.judged ?? []);
-        const rest = rows.filter((r) => !known.has(r.item.sessionId));
-        const local = rest.length ? stalledTasks(rest, prOf, readySince.current, now, markFresh) : [];
-        const stalls = [...serverCard(card, rows, server), ...local].sort((a, b) => a.since - b.since);
+        const local = rows.some((r) => !known.has(r.item.sessionId))
+          ? stalledTasks(rows, prOf, readySince.current, now, markFresh, known)
+          : [];
+        const stalls = [...serverCard(card, rows, server, now), ...local].sort((a, b) => a.since - b.since);
         out.set(bot.id, { chatId, rows, stalls, card: stalls.filter(onCard), local, fixes: card?.fixes ?? [] });
         continue;
       }

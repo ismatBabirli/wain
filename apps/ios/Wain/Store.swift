@@ -102,6 +102,12 @@ final class Store {
     /// either because the Island, which shares this store, has no card for them.
     private(set) var secretAsks: [SessionKey: [AgentEvent]] = [:]
     var lastError: String? { didSet { dropOffline() } }
+    /// What a sleep stopped (#396), shown once and cleared: an interrupted
+    /// turn must not vanish without a word.
+    var sleepNote: String?
+    /// A sleep waiting on the reader's word (#396): what it would stop and
+    /// its fingerprint, shown before anything is interrupted.
+    var sleepAsk: (key: SessionKey, blocked: [String], token: String?)?
     /// False while the device reaches no network, which every server shares.
     private(set) var online = true { didSet { dropOffline() } }
     /// A server that connected and then failed to read its sessions, by server.
@@ -1439,6 +1445,51 @@ final class Store {
                                       as: SessionItem?.self)
             if let item { items[key] = merged(key, item) }
         } catch { lastError = error.localizedDescription }
+    }
+
+    /// Puts a session to sleep (#396): stop its turn, tasks, agent, terminals
+    /// and what they started, keeping the conversation. With work live the
+    /// server stops nothing and answers `blocked`; those lines are put to
+    /// the reader first, and only then is the ask repeated confirmed. The
+    /// answer's item replaces the row unless a newer write already landed,
+    /// and `stopped` is shown — nothing interrupted goes unannounced.
+    func sleep(_ key: SessionKey, confirmedToken: String? = nil) async {
+        do {
+            var args: [String: JSON] = ["sessionId": .string(key.id)]
+            if let confirmedToken { args["blockedToken"] = .string(confirmedToken) }
+            let outcome = try await call(key.server, "sleep_session", args, as: SleepOutcome.self)
+            if outcome.sleeping != true, let blocked = outcome.blocked, !blocked.isEmpty {
+                // Unconfirmed, or confirmed against a list that has since
+                // changed: either way the reader sees the current lines first.
+                sleepAsk = (key, blocked, outcome.blockedToken)
+                return
+            }
+            // A stale reply (a newer wake already landed) applies and
+            // announces nothing: the session it describes no longer exists.
+            if applySleepOutcome(key, outcome), outcome.sleeping == true,
+               let stopped = outcome.stopped, !stopped.isEmpty {
+                sleepNote = stopped.joined(separator: ". ") + "."
+            }
+        } catch { lastError = error.localizedDescription }
+    }
+
+    /// Wakes a sleeping session (#396). The next send resumes it.
+    func wake(_ key: SessionKey) async {
+        do {
+            let outcome = try await call(key.server, "wake_session", ["sessionId": .string(key.id)], as: SleepOutcome.self)
+            applySleepOutcome(key, outcome)
+        } catch { lastError = error.localizedDescription }
+    }
+
+    /// A sleep/wake answer's item, unless a newer write already landed:
+    /// sleep and wake both move `modified`, so a delayed reply loses on it.
+    /// Answers whether it applied, for the caller's notice.
+    @discardableResult
+    private func applySleepOutcome(_ key: SessionKey, _ outcome: SleepOutcome) -> Bool {
+        guard let item = outcome.item else { return false }
+        if let current = items[key], item.modified < current.modified { return false }
+        items[key] = merged(key, item)
+        return true
     }
 
     /// Takes a read, finished session's unread mark back. Set here at once, ahead of the server's

@@ -258,6 +258,10 @@ struct SessionItem: Codable, Hashable {
     let pinned: Bool?
     /// Set aside by the reader: started, not wanted now.
     let aside: Bool?
+    /// Put to sleep by the reader (#396): agent, terminals and the processes
+    /// it started are stopped, the conversation kept. Absent from an older
+    /// server, which reads as awake.
+    let sleeping: Bool?
     let parentSessionId: String?
     let created: String?
     /// A bot task's one line to the reader, written by its bot (`wain session need`).
@@ -280,6 +284,22 @@ struct SessionItem: Codable, Hashable {
 
     var busy: Bool { status == "in_progress" }
     var project: String { (projectPath as NSString).lastPathComponent }
+}
+
+/// What a sleep or a wake answered (#396). Every field optional: the item is
+/// the row's next reading either way, and a server answering less still
+/// replaced nothing rather than failing the row.
+struct SleepOutcome: Codable {
+    let sessionId: String?
+    let sleeping: Bool?
+    /// One line per thing sleep stopped, for the reader to see.
+    let stopped: [String]?
+    /// What stands in sleep's way on an unconfirmed ask (#396): the client
+    /// explains these and repeats the ask with `blockedToken`, or stops nothing.
+    let blocked: [String]?
+    /// The shown blockers' fingerprint: work changed since the ask mismatches.
+    let blockedToken: String?
+    let item: SessionItem?
 }
 
 /// A restart's cut on an index entry; only that there was one is read.
@@ -1043,7 +1063,7 @@ enum Payload: Decodable {
     case notifySet(NotifySet)
     /// The agent ran a command in one of the session's terminals (#270), and how it ended.
     case terminalCommand(commandId: String, terminalId: String, terminal: String, command: String)
-    case terminalCommandEnded(commandId: String, exitCode: Int?, stopped: Bool)
+    case terminalCommandEnded(commandId: String, exitCode: Int?, stopped: Bool, failed: String?)
     case error(String)
     /// A line Wain wrote into the chat: a Wain Cloud bot's machine posts its lines this way (#258).
     case notice(String)
@@ -1155,7 +1175,8 @@ enum Payload: Decodable {
             case "terminal_command_ended":
                 self = .terminalCommandEnded(commandId: try c.decode(String.self, forKey: "commandId"),
                                              exitCode: try? c.decodeIfPresent(Int.self, forKey: "exitCode"),
-                                             stopped: (try? c.decode(Bool.self, forKey: "stopped")) ?? false)
+                                             stopped: (try? c.decode(Bool.self, forKey: "stopped")) ?? false,
+                                             failed: (try? c.decodeIfPresent(String.self, forKey: "failed")) ?? nil)
             default:
                 self = .other(type)
             }

@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -96,6 +97,7 @@ import com.wainhq.wain.store.pauseCloudTask
 import com.wainhq.wain.store.rememberedModel
 import com.wainhq.wain.store.setAutoContinue
 import com.wainhq.wain.store.usagePercent
+import com.wainhq.wain.store.wake
 import com.wainhq.wain.voice.Dictation
 import com.wainhq.wain.voice.Dictations
 import com.wainhq.wain.wire.CodexApprovalOptions
@@ -634,6 +636,31 @@ private fun ThisTaskSheet(
                 )
             }
         }
+    }
+}
+
+/**
+ * Where the dock stands for a sleeping session (#396): its history reads as usual, and waking
+ * is the one control that changes that.
+ */
+@Composable
+fun AsleepBar(key: SessionKey) {
+    val store = LocalStore.current
+    val scope = rememberCoroutineScope()
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)
+            .clip(RoundedCornerShape(Wain.Radius.md)).background(Wain.card).border(1.dp, Wain.border, RoundedCornerShape(Wain.Radius.md))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(Icons.Outlined.DarkMode, null, Modifier.size(16.dp), tint = Wain.tertiary)
+        Text(
+            "This session is asleep. Wake it to send a follow-up.",
+            style = Wain.Font.footnote.copy(color = Wain.secondary),
+            modifier = Modifier.weight(1f),
+        )
+        TextButton({ scope.launch { store.wake(key) } }) { Text("Wake session", style = Wain.Font.footnoteStrong) }
     }
 }
 

@@ -692,6 +692,31 @@ private struct CloudSavedReplyCard: View {
     }
 }
 
+/// Where the dock stands for a sleeping session (#396): its history reads as
+/// usual, and waking is the one control that changes that.
+struct AsleepBar: View {
+    @Environment(Store.self) private var store
+    let key: SessionKey
+
+    var body: some View {
+        HStack(spacing: Theme.Space.s) {
+            Image(systemName: "moon.zzz.fill").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.tertiary)
+            Text("This session is asleep. Wake it to send a follow-up.")
+                .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+            Spacer()
+            Button("Wake session") { Task { await store.wake(key) } }
+                .font(Theme.Font.footnoteStrong).foregroundStyle(Theme.accent)
+        }
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.vertical, Theme.Space.s)
+        .background(Theme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.hairline, lineWidth: 1))
+        .padding(.horizontal, Theme.Space.m)
+        .padding(.vertical, Theme.Space.s)
+    }
+}
+
 /// The end of a long reply, cut at a word with "…" before it: about three lines of the bubble.
 /// Cut here rather than by `truncationMode(.head)`, which a multi-line `Text` ignores.
 func spokenTail(_ text: String, limit: Int = 100) -> String {

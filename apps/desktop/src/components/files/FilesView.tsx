@@ -241,7 +241,7 @@ export default function FilesView({
         filtering={filtering}
       />
 
-      {handle}
+      {active && handle}
     </div>
   );
 

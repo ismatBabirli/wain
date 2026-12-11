@@ -3,6 +3,7 @@ package com.wainhq.wain.store
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.SessionItem
+import com.wainhq.wain.wire.SleepOutcome
 import com.wainhq.wain.wire.decodeOrNull
 import com.wainhq.wain.wire.jsonOf
 import kotlinx.serialization.json.JsonObject
@@ -19,6 +20,56 @@ suspend fun Store.setFlags(key: SessionKey, flags: Map<String, Boolean>) {
     } catch (e: Exception) {
         lastError = e.message
     }
+}
+
+/**
+ * Puts a session to sleep (#396): stop its turn, tasks, agent, terminals and what they started,
+ * keeping the conversation. With work live the server stops nothing and answers `blocked`; those
+ * lines are put to the reader first, and only then is the ask repeated confirmed. The answer's
+ * item replaces the row unless a newer write already landed, and `stopped` is shown — nothing
+ * interrupted goes unannounced.
+ */
+suspend fun Store.sleep(key: SessionKey, confirmedToken: String? = null) {
+    try {
+        val extra = confirmedToken?.let { mapOf("blockedToken" to JsonPrimitive(it)) } ?: emptyMap()
+        val args = JsonObject(extra + ("sessionId" to JsonPrimitive(key.id)))
+        val outcome = decodeOrNull<SleepOutcome>(call(key.server, "sleep_session", args))
+        if (outcome?.sleeping != true && !outcome?.blocked.isNullOrEmpty() && confirmedToken != outcome.blockedToken) {
+            // Unconfirmed, or confirmed against a list that has since changed:
+            // either way the reader sees the current lines first.
+            sleepAsk = key to (outcome.blocked to outcome.blockedToken)
+            return
+        }
+        // A stale reply (a newer wake already landed) applies and announces
+        // nothing: the session it describes no longer exists.
+        if (applySleepOutcome(key, outcome) && outcome?.sleeping == true) {
+            outcome.stopped.takeIf { it.isNotEmpty() }?.let { sleepNote = it.joinToString(". ") + "." }
+        }
+    } catch (e: Exception) {
+        lastError = e.message
+    }
+}
+
+/** Wakes a sleeping session (#396). The next send resumes it. */
+suspend fun Store.wake(key: SessionKey) {
+    try {
+        val outcome = decodeOrNull<SleepOutcome>(call(key.server, "wake_session", jsonOf("sessionId" to key.id)))
+        applySleepOutcome(key, outcome)
+    } catch (e: Exception) {
+        lastError = e.message
+    }
+}
+
+/**
+ * A sleep/wake answer's item, unless a newer write already landed: sleep and wake both move
+ * `modified`, so a delayed reply loses on it. Answers whether it applied, for the caller's notice.
+ */
+private fun Store.applySleepOutcome(key: SessionKey, outcome: SleepOutcome?): Boolean {
+    val item = outcome?.item ?: return false
+    val current = items[key]
+    if (current != null && item.modified < current.modified) return false
+    setItem(key, merged(key, item))
+    return true
 }
 
 /**

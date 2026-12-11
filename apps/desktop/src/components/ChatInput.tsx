@@ -211,6 +211,11 @@ type ChatInputProps = {
   /// bar inherits the form's column and sits exactly where the card would.
   archived?: boolean;
   onUnarchive?: () => void;
+  /// A sleeping session's composer is replaced by its wake bar (#396), for
+  /// the settled one's reason: opening and reading it must not wake the
+  /// agent, and waking is the one control that changes that.
+  sleeping?: boolean;
+  onWake?: () => void;
   /// Only set while the session still has a worktree on disk, which is what
   /// retires the button: the removal clears `worktreeName`, so the control
   /// goes away because the thing it acted on did.
@@ -295,6 +300,8 @@ export default function ChatInput({
   onDismissError,
   archived = false,
   onUnarchive,
+  sleeping = false,
+  onWake,
   onRemoveWorktree,
 }: ChatInputProps) {
   const [message, setMessage] = useDraft(sessionId);
@@ -761,7 +768,7 @@ export default function ChatInput({
   // dropped on a 60px strip. The card is where the affordance is drawn, because
   // that is where the file is about to land.
   useEffect(() => {
-    if (archived) return;
+    if (archived || sleeping) return;
 
     let unlisten: (() => void) | null = null;
     let live = true;
@@ -804,7 +811,7 @@ export default function ChatInput({
       live = false;
       unlisten?.();
     };
-  }, [attachKey, archived]);
+  }, [attachKey, archived, sleeping]);
 
   // `busy` no longer gates this: a prompt typed into a running turn is queued
   // rather than refused, and the CLI folds it into that turn on its own.
@@ -921,6 +928,25 @@ export default function ChatInput({
 
             <Button variant="secondary" size="sm" onClick={onUnarchive}>
               Unsettle
+            </Button>
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  // Asleep (#396): the settled bar's shape, its height held the same way. The
+  // history above stays readable — only sending is gone, until the wake.
+  if (sleeping) {
+    return (
+      <div className="px-4 pb-[3.125rem]">
+        <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 rounded-2xl border border-hairline bg-card px-3 py-3">
+          <span className="px-1 text-prompt text-muted-foreground">
+            This session is asleep. Wake it to send a follow-up.
+          </span>
+          <span className="flex shrink-0 items-center gap-1">
+            <Button variant="secondary" size="sm" onClick={onWake}>
+              Wake session
             </Button>
           </span>
         </div>

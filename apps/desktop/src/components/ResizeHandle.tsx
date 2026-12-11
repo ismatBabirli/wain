@@ -6,6 +6,7 @@ import {
   useState,
   useSyncExternalStore,
   type CSSProperties,
+  type PointerEvent,
   type ReactNode,
 } from "react";
 
@@ -174,9 +175,15 @@ export function useResizable({
   }
   // `raw` is the pointer's last width, kept here as well as in state: a release
   // landing in the same frame as a move must not read the width before it.
-  const from = useRef<{ x: number; width: number; raw?: number } | null>(null);
+  const from = useRef<{ pointerId: number; x: number; width: number; raw?: number } | null>(null);
   // A drag, and whether the default's detent has let go of it yet.
   const [drag, setDrag] = useState<"pull" | "free" | null>(null);
+  const handleRef = useCallback((node: HTMLDivElement | null) => {
+    // Closing a pane can remove the handle before it receives lostpointercapture.
+    if (node || !from.current) return;
+    from.current = null;
+    setDrag(null);
+  }, []);
 
   // One range for everything here, so what is drawn, what the keys move and
   // what assistive technology is told can never disagree. A CSS `max-width`
@@ -275,10 +282,11 @@ export function useResizable({
   // lost. `pointerup` alone used to clear it, so a cancelled drag left the
   // press live and every later pointer move resized the pane with nothing held
   // down. The write lands here because only the last frame is a preference.
-  const end = () => {
+  const end = (e: PointerEvent<HTMLDivElement>) => {
     const start = from.current;
-    if (!start) return;
+    if (!start || start.pointerId !== e.pointerId) return;
     from.current = null;
+    e.currentTarget.removeAttribute("data-pane-resizing");
     // A press with no move is not a drag, and must not pull a saved width in.
     if (start.raw === undefined) return;
     setDrag(null);
@@ -305,6 +313,7 @@ export function useResizable({
 
   const handle = (
     <div
+      ref={handleRef}
       role="separator"
       aria-orientation="vertical"
       aria-label={label}
@@ -313,17 +322,19 @@ export function useResizable({
       aria-valuemax={bounds.max}
       tabIndex={0}
       onPointerDown={(e) => {
+        if (e.button !== 0 || from.current) return;
         // Without this the drag starts a text selection at the handle and
         // extends it across whatever the pointer crosses. Cancelling
         // pointerdown suppresses the mouse events selection rides on — the
         // same cure a session-row drag takes.
         e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);
-        from.current = { x: e.clientX, width };
+        from.current = { pointerId: e.pointerId, x: e.clientX, width };
+        e.currentTarget.setAttribute("data-pane-resizing", "");
       }}
       onPointerMove={(e) => {
         const start = from.current;
-        if (!start) return;
+        if (!start || start.pointerId !== e.pointerId) return;
         const moved = edge === "right" ? e.clientX - start.x : start.x - e.clientX;
         // Out of the rail stops at the default for the rest of the drag:
         // going wider is a second drag, through the detent.
@@ -346,11 +357,11 @@ export function useResizable({
         onSettle?.(clamp(initial), true);
       }}
       className={cn(
-        // No hover fill: the pane already draws a border here, and lighting a
-        // second one beside it reads as the edge thickening. The cursor is the
-        // affordance, and the focus ring is its keyboard twin.
-        "absolute inset-y-0 z-10 w-1 cursor-col-resize rounded-full focus-visible:bg-ring focus-visible:outline-none",
-        edge === "right" ? (inside ? "right-0" : "-right-0.5") : inside ? "left-0" : "-left-0.5",
+        "absolute inset-y-0 z-10 cursor-col-resize focus-visible:outline-none",
+        "after:pointer-events-none after:absolute after:inset-y-0 after:w-1 after:rounded-full focus-visible:after:bg-ring",
+        // The inside handle fits in the panel's padding beside its header controls.
+        inside ? "w-2" : "w-2.5 after:left-[3px]",
+        edge === "right" ? (inside ? "right-0 after:right-0" : "-right-1.25") : inside ? "left-0 after:left-0" : "-left-1.25",
       )}
     />
   );

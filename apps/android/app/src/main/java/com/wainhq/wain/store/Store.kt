@@ -317,6 +317,10 @@ class Store(private val context: Context) {
         set(value) {
             if (value == null || online || !connectionFailure(value)) shownError = value
         }
+    /** What a sleep stopped (#396), shown once and cleared: an interrupted turn must not vanish without a word. */
+    var sleepNote by mutableStateOf<String?>(null)
+    /** A sleep waiting on the reader's word (#396): what it would stop and its fingerprint, shown before anything is interrupted. */
+    var sleepAsk by mutableStateOf<Pair<SessionKey, Pair<List<String>, String>>?>(null)
     /** False while the phone reaches no internet, captive portal included, which every server shares. */
     var online by mutableStateOf(true)
         private set
@@ -1040,7 +1044,17 @@ class Store(private val context: Context) {
         // the row an event installed since. Dismissal writes leave `modified`
         // unchanged, so the epoch is what tells them apart.
         val held = items[key]?.takeIf { read.modified < it.modified || (dismissalEpochs[key] ?: 0) > epoch }
-        val base = if (held != null) read.copy(dismissedPrs = held.dismissedPrs) else read
+        // Sleeping rides along only on the modified-newer branch: sleep/wake
+        // writes move `modified`, so a held row newer by that clock carries
+        // the current sleeping; on the dismissal-epoch branch alone the
+        // read's own sleeping is the newer-or-equal sample and stands.
+        val base = if (held != null) {
+            // The preserved sleeping carries held's modified with it: the
+            // stale-reply guard compares timestamps, so keeping the stale
+            // read's would let the next older sample overwrite this wake.
+            if (read.modified < held.modified) read.copy(dismissedPrs = held.dismissedPrs, sleeping = held.sleeping, modified = held.modified)
+            else read.copy(dismissedPrs = held.dismissedPrs)
+        } else read
         val s = statuses[key] ?: return base
         val m = s.modified ?: return base
         return if (m >= base.modified) base.copy(status = s.status, modified = m, finished = s.finished ?: base.finished) else base

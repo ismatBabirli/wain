@@ -682,6 +682,7 @@ async fn start_core(sink: Sink) -> Result<PathBuf> {
     crate::terminal::start(sink.clone()).await;
     #[cfg(unix)]
     tokio::spawn(crate::session_processes::run());
+    tokio::spawn(crate::local_servers::run_leftover_retry());
     tokio::spawn(crate::session::run_cleanup(sink.clone()));
     tokio::spawn(crate::remote_reports::run(sink.clone()));
     tokio::spawn(crate::remote_asks::run(sink.clone()));
@@ -2460,6 +2461,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             &session_id, Some(crate::bots::Act::Stopped), &sink.clone(), crate::interrupt_session(&session_id, sink),
         ).await;
         stop_task(session_id: String, task_id: String) => crate::stop_task(&session_id, &task_id).await;
+        sleep_session(session_id: String, blocked_token: Option<String>) => crate::sleep_session(&session_id, blocked_token, sink).await;
+        wake_session(session_id: String) => crate::wake_session(&session_id, sink).await;
         switch_agent(
             session_id: String, harness: Harness, model: ModelId, effort: Option<Effort>,
             permission_mode: ApprovalPolicy, fast: bool,
@@ -2699,6 +2702,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Servers listening on *this* machine, which is the one a forwarded
         // port reaches.
         list_local_servers(session_id: String) => crate::local_servers::list_local_servers(session_id).await;
+        list_leftover_servers() => crate::local_servers::list_leftover_servers().await;
+        stop_leftover_server(pid: u32, port: u16, process: String, cwd: Option<String>, born: Option<String>) => crate::local_servers::stop_leftover_server(pid, port, process, cwd, born).await;
         share_port(session_id: String, port: u16) => crate::share::share_port(session_id, port).await;
         stop_share(session_id: String, port: u16) => ok(crate::share::stop_share(session_id, port));
         share_ready() => ok(crate::share::share_ready().await);
@@ -3159,6 +3164,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_island_is_handed_the_apps_links() {
+        // The host list is the process's, as the tests offering a host know:
+        // a call made while one is registered here waits on an answer nobody
+        // is left to give, with no timeout on this path.
+        let _one = HOSTING.lock().await;
         assert!(island_links(false).await.is_err());
         assert_eq!(island_links(true).await, Ok(json!([])), "no app connected is no links");
     }

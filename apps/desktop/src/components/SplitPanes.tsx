@@ -141,7 +141,7 @@ function Pane({
 /// `min-width` — a chat's floor — or `CARD_MIN`.
 function Gap({ sessionId, left, right, at }: { sessionId: string; left: TabKey; right: TabKey; at: number }) {
   const start = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.currentTarget.hasAttribute("data-pane-resizing")) return;
     const host = e.currentTarget.closest(`[${SPLIT_HOST}]`);
     const cards = [...(host?.querySelectorAll<HTMLElement>(`[${SPLIT_CARD}]`) ?? [])].filter(
       (card) => card.offsetWidth > 0,
@@ -158,23 +158,29 @@ function Gap({ sessionId, left, right, at }: { sessionId: string; left: TabKey; 
     const [lo, hi] = [floor(l), pair - floor(r)];
     const x0 = e.clientX;
     const el = e.currentTarget;
-    el.setPointerCapture(e.pointerId);
+    const { pointerId } = e;
+    el.setPointerCapture(pointerId);
+    el.setAttribute("data-pane-resizing", "");
     const move = (ev: PointerEvent) => {
-      if (lo > hi) return;
+      if (ev.pointerId !== pointerId || lo > hi) return;
       const w = Math.min(Math.max(w0 + ev.clientX - x0, lo), hi);
       setSplitWeights(sessionId, [
         [left, w],
         [right, pair - w],
       ]);
     };
-    const end = () => {
+    const end = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      el.removeAttribute("data-pane-resizing");
       el.removeEventListener("pointermove", move);
       el.removeEventListener("pointerup", end);
       el.removeEventListener("pointercancel", end);
+      el.removeEventListener("lostpointercapture", end);
     };
     el.addEventListener("pointermove", move);
     el.addEventListener("pointerup", end);
     el.addEventListener("pointercancel", end);
+    el.addEventListener("lostpointercapture", end);
   };
   return (
     <div className="relative w-1.5 shrink-0 bg-surface-frame" style={{ order: cardOrder(at) + 1 }}>

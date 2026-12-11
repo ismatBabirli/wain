@@ -190,7 +190,10 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
                 }
                 Box(Modifier.align(Alignment.TopCenter)) { SessionBanner(key.server) { openSettings(key.server) } }
             }
-            CompositionLocalProvider(LocalAssistTop provides assistTop) { ReplyDock(key) }
+            // Asleep (#396): no dock — reading must not wake it. The wake bar stands where the dock would.
+            CompositionLocalProvider(LocalAssistTop provides assistTop) {
+                if (store.items[key]?.sleeping == true) AsleepBar(key) else ReplyDock(key)
+            }
         }
         subagent?.let { SubagentChat(key, it) { subagent = null } }
         gallery?.let { (shots, at) -> ImageViewer(shots, at) { gallery = null } }
