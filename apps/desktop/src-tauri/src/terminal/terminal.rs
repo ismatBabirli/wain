@@ -474,8 +474,16 @@ struct Inner {
     /// to someone else (an earlier reader line ahead of it in the shell):
     /// pending is queued behind that command, not skipped, and the
     /// idle-prompt settle must not fail it — for that command's prompt
-    /// cycle only (its id), cleared at the PromptEnd that ends it.
+    /// cycle only (its id): the settle stays barred until the second
+    /// prompt-ready moment after it was set, because the first prompt is
+    /// the earlier command's own redraw and a buffered line starts right
+    /// after it. `pending_missed_ready_at` is the count when it latched.
     pending_missed_start: Option<String>,
+    pending_missed_ready_at: u64,
+    /// Prompt-ready moments seen (PromptEnd, or PromptStart where an
+    /// integration never emits PromptEnd): the clock the missed-start
+    /// protection above runs on, fish included.
+    prompt_ready_count: u64,
     /// When the shell last became ready to consume a line — its next prompt
     /// drawn, not merely the previous command's exit (precmd hooks run
     /// between the two): a delivered line's freshness window runs from
@@ -840,15 +848,18 @@ impl Inner {
                     .map(|(i, _)| i)
                     .collect();
                 ordered.sort_by_key(|&i| self.submitted[i].write_order.unwrap_or(u64::MAX));
-                match ordered.first() {
-                    Some(&first) if self.submitted[first].unknown => Some(first),
-                    Some(&first) => ordered
-                        .iter()
-                        .copied()
-                        .find(|&i| textual(&self.submitted[i]))
-                        .or(Some(first)),
-                    None => None,
+                // Scan in write order and stop at the first unknown stamp:
+                // past it, a textual match belongs to a later line than the
+                // start this unknown line is about to produce.
+                let mut boundary = None;
+                for &i in &ordered {
+                    let entry = &self.submitted[i];
+                    if entry.unknown || textual(entry) {
+                        boundary = Some(i);
+                        break;
+                    }
                 }
+                boundary.or_else(|| ordered.first().copied())
             })
         } else {
             // Write order, skipping known-empty lines: a blank Enter starts
@@ -951,6 +962,7 @@ impl Inner {
         });
         if let Some(id) = missed_command_id {
             self.pending_missed_start = Some(id);
+            self.pending_missed_ready_at = self.prompt_ready_count;
         }
         self.at_prompt = false;
         self.user_typed = false;
@@ -1110,6 +1122,7 @@ impl Inner {
                     self.prompt_cycle_open = true;
                     if self.no_prompt_end {
                         self.ready_at = Some(Instant::now());
+                        self.prompt_ready_count += 1;
                     }
                 }
                 ShellMark::PromptEnd => {
@@ -1125,11 +1138,12 @@ impl Inner {
                     self.no_prompt_end = false;
                     self.ready_at = Some(Instant::now());
                     self.user_typed = false;
-                    // The earlier command's prompt cycle ends here: a
-                    // missed-start protection latched for it does not
-                    // carry into this prompt (pending behind it has had
-                    // its start by now, or was genuinely skipped).
-                    self.pending_missed_start = None;
+                    // Not cleared here: this prompt is the earlier
+                    // command's own redraw, and a buffered pending line
+                    // starts right after it — clearing now would let the
+                    // poll discard it in between. The count bars the
+                    // settle until the next prompt-ready moment.
+                    self.prompt_ready_count += 1;
                     self.retire_foreground_lines();
                 }
                 ShellMark::CommandLine(line) => self.next_line = Some(line),
@@ -1640,6 +1654,8 @@ impl Term {
                 writer_closed: false,
                 pending_orphaned: None,
                 pending_missed_start: None,
+                pending_missed_ready_at: 0,
+                prompt_ready_count: 0,
                 ready_at: None,
                 no_prompt_end: false,
                 prompt_cycle_open: false,
@@ -2015,10 +2031,16 @@ async fn poll() {
                 // idle signal. A missed start (someone else's command ran
                 // ahead of pending in the shell) means pending is queued,
                 // not skipped — never settle it from this prompt.
+                // Barred only until the second prompt-ready moment since
+                // the missed start: the first is that command's own
+                // redraw (a buffered pending line starts right after it),
+                // by the second a still-unmatched pending was skipped.
+                let missed_fresh = inner.pending_missed_start.is_some()
+                    && inner.prompt_ready_count <= inner.pending_missed_ready_at + 1;
                 if inner.integrated
                     && inner.pending.is_some()
                     && inner.command.is_none()
-                    && inner.pending_missed_start.is_none()
+                    && !missed_fresh
                     && (inner.at_prompt || inner.no_prompt_end)
                 {
                     let settled = inner.pending.as_ref().is_some_and(|p| {
@@ -2505,16 +2527,19 @@ pub fn call(
                 // refresh landing inside a paste does not turn the paste's
                 // remaining newlines into submissions. Only a fresh
                 // attachment mints a generation.
-                let (generation, paste, line, line_unknown) = match inner.subs.get(&conn) {
-                    Some(sub) => (sub.generation, sub.paste, sub.line.clone(), sub.line_unknown),
+                let (generation, paste, line, line_unknown, line_in_foreground) = match inner.subs.get(&conn) {
+                    // Same-generation refresh keeps the line and whether it
+                    // was typed into a foreground program: resetting the
+                    // flag would resurrect the consumed-keys lockout.
+                    Some(sub) => (sub.generation, sub.paste, sub.line.clone(), sub.line_unknown, sub.line_in_foreground),
                     None => {
                         inner.next_generation += 1;
-                        (inner.next_generation, false, Vec::new(), false)
+                        (inner.next_generation, false, Vec::new(), false, false)
                     }
                 };
                 inner.subs.insert(
                     conn,
-                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste, line, line_unknown, line_in_foreground: false },
+                    Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste, line, line_unknown, line_in_foreground },
                 );
                 let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
                 let info = inner.info(&term.id);
@@ -2946,11 +2971,23 @@ async fn type_in(term: &Arc<Term>, text: &str, enter: bool, pending_id: Option<&
     // fails before typing anything; the winner's stamps carry its own id.
     if let Some(pid) = pending_id {
         let mut inner = lock(&term.inner);
+        // Both rechecked under the lock: the outer idle gate ran before
+        // this wait, and the contender ahead of us may since have moved
+        // from pending to a running command — claiming then would type
+        // into it.
+        if let Some(running) = &inner.command {
+            bail!(
+                "{} is busy running `{}`. Run it in another terminal: `wain terminal run --new …`.",
+                inner.name(),
+                running.text
+            );
+        }
         if inner.pending.is_some() {
             bail!("Another terminal command is already being typed in {}.", inner.name());
         }
         inner.pending = Some(Pending { text: text.to_string(), id: pid.to_string(), at: Instant::now() });
         inner.pending_missed_start = None;
+        inner.pending_missed_ready_at = 0;
     }
     crate::analytics::feature_used("terminal_agent_command");
     let lines: Vec<&str> = text.split('\n').collect();
@@ -3231,17 +3268,24 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             // Pending is claimed inside type_in under the lifecycle lock,
             // by this Run's id; the error path clears only its own.
             if let Err(e) = type_in(&term, &command, true, Some(id.as_str())).await {
-                {
+                // Only our own claim's activity clears: a contender that
+                // lost the claim never owned the Typing state it replaced.
+                let ours = {
                     let mut inner = lock(&term.inner);
-                    if inner.pending.as_ref().is_some_and(|p| p.id == id) {
+                    let ours = inner.pending.as_ref().is_some_and(|p| p.id == id);
+                    if ours {
                         inner.pending = None;
                         inner.pending_missed_start = None;
+                        inner.pending_missed_ready_at = 0;
                     }
                     if inner.pending_orphaned.as_deref() == Some(id.as_str()) {
                         inner.pending_orphaned = None;
                     }
+                    ours
+                };
+                if ours {
+                    term.set_agent(None);
                 }
-                term.set_agent(None);
                 return Err(e);
             }
             {
