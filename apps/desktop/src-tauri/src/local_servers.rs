@@ -1061,10 +1061,12 @@ pub async fn stop_leftover_server(
 /// the project root shares nothing with a worktree under it, and counting
 /// it would block every worktree auto-stop while any such chat is open.
 fn tree_shared(listener_cwd: &Path, own_tree: Option<&Path>, others: &[PathBuf]) -> bool {
-    others.iter().any(|t| {
-        listener_cwd.starts_with(t)
-            && own_tree.map_or_else(|| t.starts_with(listener_cwd), |own| t.starts_with(own))
-    })
+    match own_tree {
+        // Another session working anywhere inside this session's own tree
+        // shares it, wherever inside the tree the listener sits.
+        Some(own) => others.iter().any(|t| t.starts_with(own)),
+        None => others.iter().any(|t| listener_cwd.starts_with(t)),
+    }
 }
 
 /// Snapshots what ending `session_id` owns before anything dies: listeners in
@@ -1950,6 +1952,9 @@ mod tests {
         assert!(tree_shared(&listener, Some(&own), &[own.clone()]));
         assert!(tree_shared(&listener, Some(&own), &[PathBuf::from("/repo/.claude/worktrees/task/sub")]));
         assert!(!tree_shared(&listener, Some(&own), &[PathBuf::from("/other")]));
+        // No own tree (plain session): the prefix rule stands as it was.
+        assert!(tree_shared(&listener, None, &[PathBuf::from("/repo/.claude/worktrees/task")]));
+        assert!(!tree_shared(&listener, None, &[PathBuf::from("/repo/.claude/worktrees/task/sub")]));
     }
 
     /// The real stop: a listener and the child it spawned both die on TERM
