@@ -384,6 +384,11 @@ pub(crate) struct OwnedRecord {
     pub cwd: Option<PathBuf>,
     /// Windows creation time; Unix re-verifies by port, name and cwd instead.
     pub born: Option<u64>,
+    /// A verified Delete journaled this before refusing: the row stays
+    /// unarchived, yet cleanup is still owed — unlike a reopen, which
+    /// makes the processes the session's again and moots the record.
+    #[serde(default)]
+    pub delete_owed: bool,
 }
 
 /// A listener still running after its session ended, for the review surface.
@@ -480,7 +485,14 @@ fn record_pending(home: &Path, records: &[OwnedRecord]) {
             .filter(|r| r.session_id == session_id)
             .collect::<Vec<_>>();
         for record in add {
-            if !kept.iter().any(|r| r.pid == record.pid && r.port == record.port) {
+            // Keyed by identity, like drop_pending: a newer process reusing
+            // pid+port under a different birth is a different record, and
+            // deduping it away would leave it untracked when the stale one
+            // is eventually dropped.
+            if !kept
+                .iter()
+                .any(|r| r.pid == record.pid && r.port == record.port && r.born == record.born)
+            {
                 kept.push(record);
             }
         }
@@ -529,40 +541,94 @@ fn pid_gone(pid: u32) -> bool {
 }
 
 /// Signals one process: TERM where the platform has one, hard kill on
-/// Windows. With a birth stamp the check lives inside the signal path
-/// (audit token / pidfd), so a pid reused between check and kill is never
-/// signalled; without one the stamp is re-read immediately before.
+/// Windows. The check lives inside the signal path (audit token / pidfd on
+/// Unix, one handle on Windows), so a pid reused between check and kill is
+/// never signalled. No birth stamp, no signal: an inconclusive identity
+/// fails closed and the record stays pending for a later, readable pass.
 fn signal_pid(pid: u32, born: Option<u64>, terminate: bool) {
     if pid <= 1 || pid == std::process::id() {
         return;
     }
+    let Some(b) = born else { return };
     #[cfg(unix)]
     {
         let how = if terminate { libc::SIGTERM } else { libc::SIGKILL };
-        match born {
-            Some(b) => {
-                crate::session_processes::signal_born(pid, b, how);
-            }
-            None => unsafe {
-                libc::kill(pid as libc::pid_t, how);
-            },
-        }
+        crate::session_processes::signal_born(pid, b, how);
     }
     #[cfg(not(unix))]
     {
         let _ = terminate;
-        if born.map_or(true, |b| birth_of(pid) == Some(b)) {
-            crate::platform::kill(pid);
-        }
+        crate::platform::terminate_bound(pid, b);
     }
 }
 
-/// Whether `pid` is still the process its recorded birth stamp describes.
-/// A stamp that cannot be read (process just exited, or no read access)
-/// never matches a recorded one: signalling on an unverified pid is how a
-/// reused pid collects a stranger's SIGKILL.
+/// How `pid` stands against its recorded birth stamp. `Unknown` (the stamp
+/// cannot be read) is neither alive-and-signalable nor gone: it counts as
+/// still present for verification, and is never signalled.
+#[derive(PartialEq)]
+enum IdentityState {
+    Alive,
+    Gone,
+    Unknown,
+}
+
+fn identity_state(pid: u32, born: Option<u64>) -> IdentityState {
+    if pid_gone(pid) {
+        return IdentityState::Gone;
+    }
+    match born {
+        None => IdentityState::Alive,
+        Some(b) => match birth_of(pid) {
+            Some(x) if x == b => IdentityState::Alive,
+            Some(_) => IdentityState::Gone,
+            None => IdentityState::Unknown,
+        },
+    }
+}
+
+/// Whether `pid` is positively still the recorded process.
 fn identity_alive(pid: u32, born: Option<u64>) -> bool {
-    !pid_gone(pid) && born.map_or(true, |b| birth_of(pid) == Some(b))
+    identity_state(pid, born) == IdentityState::Alive
+}
+
+/// The owned tree under `root`, admitted only while the root still is the
+/// recorded incarnation and each member's parent chain reaches it in this
+/// one process snapshot. A root that exited and whose pid was reused
+/// admits no children: the replacement's processes are not ours to signal.
+/// Births are read in the same pass; the signal itself re-checks them.
+fn bound_tree(root: u32, root_born: Option<u64>) -> HashMap<u32, Option<u64>> {
+    let procs = processes();
+    let mut tree: HashMap<u32, Option<u64>> = HashMap::from([(root, root_born.or_else(|| birth_of(root)))]);
+    if root_born.is_some() && birth_of(root) != root_born {
+        return tree;
+    }
+    let mut parent: HashMap<u32, u32> = HashMap::new();
+    for (ppid, kids) in &procs.children {
+        for kid in kids {
+            parent.insert(*kid, *ppid);
+        }
+    }
+    for pid in subtree(&procs.children, root) {
+        if pid == root {
+            continue;
+        }
+        let mut cur = pid;
+        let mut reaches = false;
+        for _ in 0..128 {
+            if cur == root {
+                reaches = true;
+                break;
+            }
+            match parent.get(&cur) {
+                Some(&p) => cur = p,
+                None => break,
+            }
+        }
+        if reaches {
+            tree.insert(pid, birth_of(pid));
+        }
+    }
+    tree
 }
 
 /// TERMs the whole owned tree, polls, KILLs survivors, polls again, and
@@ -571,7 +637,9 @@ fn identity_alive(pid: u32, born: Option<u64>) -> bool {
 /// grace keeps its number but not its birth, and is left alone.
 fn terminate_tree(tree: &HashMap<u32, Option<u64>>) -> bool {
     let alive = |tree: &HashMap<u32, Option<u64>>| {
-        tree.iter().filter(|(&p, &b)| identity_alive(p, b)).count()
+        tree.iter()
+            .filter(|(&p, &b)| identity_state(p, b) != IdentityState::Gone)
+            .count()
     };
     for (&pid, &born) in tree {
         if identity_alive(pid, born) {
@@ -645,6 +713,10 @@ fn terminate_record(record: &OwnedRecord) -> TerminateOutcome {
         // No stamp to hold (the read failed at snapshot time): only a
         // positive identification from this read authorizes any signal.
         if record.port != 0 {
+            // An empty recorded name is no identification at all.
+            if record.process.is_empty() {
+                return TerminateOutcome::pending();
+            }
             match &listeners {
                 Some(list) => {
                     let Some((_, name, _)) =
@@ -652,7 +724,7 @@ fn terminate_record(record: &OwnedRecord) -> TerminateOutcome {
                     else {
                         return TerminateOutcome::pending();
                     };
-                    if !record.process.is_empty() && *name != record.process {
+                    if *name != record.process {
                         return TerminateOutcome::done();
                     }
                 }
@@ -674,14 +746,12 @@ fn terminate_record(record: &OwnedRecord) -> TerminateOutcome {
             _ => return TerminateOutcome::pending(),
         }
     }
-    let mut tree: HashMap<u32, Option<u64>> =
-        descendants(record.pid).into_iter().map(|p| (p, birth_of(p))).collect();
-    tree.insert(record.pid, record.born.or_else(|| birth_of(record.pid)));
+    let tree = bound_tree(record.pid, record.born);
     let all_dead = terminate_tree(&tree);
     let procs = processes();
     let survivors: Vec<OwnedRecord> = tree
         .iter()
-        .filter(|(&pid, &born)| pid != record.pid && identity_alive(pid, born))
+        .filter(|(&pid, &born)| pid != record.pid && identity_state(pid, born) != IdentityState::Gone)
         .map(|(&pid, &born)| OwnedRecord {
             session_id: record.session_id.clone(),
             pid,
@@ -689,6 +759,7 @@ fn terminate_record(record: &OwnedRecord) -> TerminateOutcome {
             process: procs.args.get(&pid).cloned().unwrap_or_default(),
             cwd: None,
             born,
+            delete_owed: false,
         })
         .collect();
     if !all_dead || !survivors.is_empty() {
@@ -864,7 +935,11 @@ pub async fn stop_leftover_server(
         .map_err(|e| e.to_string())?;
     let home2 = home.clone();
     tokio::task::spawn_blocking(move || {
-        let listeners = listening();
+        // An enumeration failure is inconclusive, never "no such row": say
+        // so instead of reporting a stop that was never verified.
+        let Some(listeners) = listening_checked() else {
+            return Err("inconclusive".into());
+        };
         let cwds = cwd_of(listeners.iter().map(|(pid, _, _)| *pid).collect());
         let births: HashMap<u32, Option<u64>> = listeners.iter().map(|(p, _, _)| (*p, birth_of(*p))).collect();
         let pending = load_pending(&home2);
@@ -892,6 +967,7 @@ pub async fn stop_leftover_server(
                 process: row.process.clone(),
                 cwd: row.cwd.as_ref().map(PathBuf::from),
                 born: births.get(&pid).copied().flatten(),
+                delete_owed: false,
             });
         let outcome = terminate_record(&record);
         if outcome.done {
@@ -980,6 +1056,7 @@ pub(crate) async fn snapshot_session_end(session_id: &str) -> SessionEndSnapshot
                 process: name.clone(),
                 cwd: Some(cwd),
                 born: birth_of(*pid),
+                delete_owed: false,
             });
         }
         #[cfg(not(unix))]
@@ -1038,6 +1115,11 @@ pub(crate) async fn stop_cwd_owned(
     if !pending.is_empty() || !survivors.is_empty() {
         let mut journal = pending.clone();
         journal.extend(survivors);
+        if verify {
+            for record in &mut journal {
+                record.delete_owed = true;
+            }
+        }
         record_pending(&home, &journal);
         let ports: Vec<String> = pending.iter().map(|r| r.port.to_string()).collect();
         if verify {
@@ -1068,6 +1150,7 @@ pub(crate) fn descendant_records(session_id: &str, root: u32) -> Vec<OwnedRecord
             process: procs.args.get(&pid).cloned().unwrap_or_default(),
             cwd: None,
             born: birth_of(pid),
+            delete_owed: false,
         })
         .collect()
 }
@@ -1093,8 +1176,12 @@ pub(crate) async fn verify_gone(records: &[OwnedRecord], verify: bool) -> anyhow
         survivors.retain(|r| {
             !pid_gone(r.pid)
                 && match r.born {
-                    Some(b) => birth_of(r.pid) == Some(b),
-                    None => args.get(&r.pid).is_some_and(|a| a == &r.process),
+                    // Unreadable birth is unknown, not gone: keep it.
+                    Some(b) => birth_of(r.pid).map_or(true, |x| x == b),
+                    None => match args.get(&r.pid) {
+                        Some(a) => a == &r.process,
+                        None => true,
+                    },
                 }
         });
     }
@@ -1120,6 +1207,12 @@ pub(crate) async fn verify_gone(records: &[OwnedRecord], verify: bool) -> anyhow
         return Ok(());
     }
     let home = crate::store::get_home_app_dir().await?;
+    let mut still = still;
+    if verify {
+        for record in &mut still {
+            record.delete_owed = true;
+        }
+    }
     record_pending(&home, &still);
     let label = still
         .iter()
@@ -1150,9 +1243,11 @@ pub(crate) async fn run_leftover_retry() {
             by_session.entry(record.session_id.clone()).or_default().push(record);
         }
         for (session_id, records) in by_session {
-            // Eligibility is read under the lifecycle lock: a reopen that
-            // commits first (it takes the same lock) must win over a retry
-            // that decided from a snapshot taken before it.
+            // Eligibility is read under the cascade lock, then the session's
+            // own: a cascaded reopen takes them in that order (lib.rs), and
+            // retry must not slip between its per-child locks and its commit
+            // with a stale archive snapshot.
+            let _cascade = crate::session_processes::CASCADE.lock().await;
             let _lifecycle = crate::session_processes::lock(&session_id).await;
             let item = match crate::store::get_session_index_item(&session_id).await {
                 Ok(item) => item,
@@ -1160,10 +1255,20 @@ pub(crate) async fn run_leftover_retry() {
                 // this tick rather than signalling on a stale snapshot.
                 Err(_) => continue,
             };
-            if item.as_ref().is_some_and(|i| !i.archived) {
-                // Live again (unsettled, or its end never committed): its
-                // processes are its own once more, so the record is moot.
-                drop_pending(&home, &session_id, &records);
+            // Live again (unsettled): its processes are its own once more,
+            // so ordinary records are moot and dropped. Records a verified
+            // Delete journaled are owed cleanup even though the refused
+            // Delete left the row unarchived — those stay and proceed.
+            let (records, moot): (Vec<OwnedRecord>, Vec<OwnedRecord>) = match &item {
+                Some(i) if !i.archived => records
+                    .into_iter()
+                    .partition(|r| r.delete_owed),
+                _ => (records, Vec::new()),
+            };
+            if !moot.is_empty() {
+                drop_pending(&home, &session_id, &moot);
+            }
+            if records.is_empty() {
                 continue;
             }
             let (items, roots) = live_roots().await;
@@ -1634,6 +1739,7 @@ mod tests {
             process: String::new(),
             cwd,
             born,
+            delete_owed: false,
         }
     }
 
@@ -1730,6 +1836,7 @@ mod tests {
             process,
             cwd: Some(PathBuf::from(&dir)),
             born: None,
+            delete_owed: false,
         };
         let stopped = terminate_record(&record).done;
         // Read before any cleanup kill below: the assertion must judge what

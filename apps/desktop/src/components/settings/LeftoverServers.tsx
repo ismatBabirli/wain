@@ -76,7 +76,7 @@ export default function LeftoverServers({ machines }: { machines: ServerId[] }) 
       })
       .catch((e) => {
         if (serverRef.current !== target) return;
-        if (String(e).includes("changed")) {
+        if (String(e).includes("changed") || String(e).includes("inconclusive")) {
           setNotice("That process changed since it was listed. Refresh and review it again.");
           read();
         } else {
