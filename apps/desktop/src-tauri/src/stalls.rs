@@ -364,11 +364,11 @@ fn waiting_on_children<'a>(
 }
 
 /// Rechecks the local tree before accepting a stall nudge from an older client.
-pub async fn waits_on_child(task: &SessionIndexItem) -> bool {
-    let items = store::read_index().await.unwrap_or_default();
+pub async fn waits_on_child(task: &SessionIndexItem) -> anyhow::Result<bool> {
+    let items = store::read_index().await?;
     let children = crew(&items, &[&task.session_id]);
     if children.is_empty() {
-        return false;
+        return Ok(false);
     }
     let live = crate::serve::live_flags();
     let facts: Vec<_> = children
@@ -376,7 +376,7 @@ pub async fn waits_on_child(task: &SessionIndexItem) -> bool {
         .chain(std::iter::once(task))
         .map(|item| facts_of(item, &live, &HashMap::new(), &HashMap::new()))
         .collect();
-    waiting_on_children(facts.iter(), now_ms()).contains(task.session_id.as_str())
+    Ok(waiting_on_children(facts.iter(), now_ms()).contains(task.session_id.as_str()))
 }
 
 /// The tasks among `tasks` that have stalled, oldest first. `ready_since` is
@@ -508,14 +508,10 @@ async fn kept_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(store::get_home_app_dir().await?.join("stalls.json"))
 }
 
-async fn with_kept<R>(edit: impl FnOnce(&mut Kept) -> (R, bool)) -> R {
+async fn with_kept<R>(edit: impl FnOnce(&mut Kept) -> (R, bool)) -> anyhow::Result<R> {
     let mut guard = KEPT.lock().await;
     if guard.is_none() {
-        let read = match kept_path().await {
-            Ok(path) => store::read_json(&path).await.unwrap_or_default(),
-            Err(_) => Kept::default(),
-        };
-        *guard = Some(read);
+        *guard = Some(store::read_json(&kept_path().await?).await?);
     }
     let kept = guard.as_mut().expect("just filled");
     let (out, changed) = edit(kept);
@@ -527,29 +523,42 @@ async fn with_kept<R>(edit: impl FnOnce(&mut Kept) -> (R, bool)) -> R {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Whether a nudge with this mark went out already.
-pub async fn nudged(mark: &str) -> bool {
+async fn nudged(mark: &str) -> anyhow::Result<bool> {
     with_kept(|k| (k.nudged.iter().any(|m| m == mark), false)).await
 }
 
-/// Takes the nudge with this mark for sending: false where it went out
-/// already or another sender has it, so the app and this server never both
-/// deliver one. A taker ends with [`note_nudged`] or [`release_nudge`].
-pub async fn claim_nudge(mark: &str) -> bool {
-    with_kept(|k| (!k.nudged.iter().any(|m| m == mark) && k.sending.insert(mark.to_string()), false)).await
+pub(crate) enum NudgeClaim {
+    Claimed,
+    AlreadySent,
+    InFlight,
+}
+
+/// Reserves a nudge until its sender records delivery or releases the claim.
+pub(crate) async fn claim_nudge(mark: &str) -> anyhow::Result<NudgeClaim> {
+    with_kept(|k| {
+        let claim = if k.nudged.iter().any(|m| m == mark) {
+            NudgeClaim::AlreadySent
+        } else if k.sending.insert(mark.to_string()) {
+            NudgeClaim::Claimed
+        } else {
+            NudgeClaim::InFlight
+        };
+        (claim, false)
+    }).await
 }
 
 /// Gives a claimed nudge back after a failed send, for the next try.
 pub async fn release_nudge(mark: &str) {
-    with_kept(|k| (k.sending.remove(mark), false)).await;
+    let _ = with_kept(|k| (k.sending.remove(mark), false)).await;
 }
 
 /// Notes that a nudge with this mark went out.
 pub async fn note_nudged(mark: String) {
-    with_kept(|k| {
+    let _ = with_kept(|k| {
         k.sending.remove(&mark);
         if k.nudged.contains(&mark) {
             return ((), false);
@@ -559,13 +568,13 @@ pub async fn note_nudged(mark: String) {
         k.nudged.drain(..over);
         ((), true)
     })
-    .await
+    .await;
 }
 
 /// Notes a task asked to mend `status` on PR `pr`. A standing ask for the same
 /// problem keeps its time, so a second nudge never hides how long it has run.
 async fn note_fix(session_id: &str, pr: u64, status: &str) {
-    with_kept(|k| {
+    let _ = with_kept(|k| {
         if k.fixes.iter().any(|f| f.session_id == session_id && f.pr == pr && f.status == status) {
             return ((), false);
         }
@@ -573,11 +582,11 @@ async fn note_fix(session_id: &str, pr: u64, status: &str) {
         k.fixes.push(FixAsk { session_id: session_id.into(), pr, status: status.into(), at: now_ms() });
         ((), true)
     })
-    .await
+    .await;
 }
 
 /// Drops each ask whose task's PR has moved off what it was asked about.
-async fn prune_fixes(prs: &HashMap<&str, &PrMark>) -> Vec<FixAsk> {
+async fn prune_fixes(prs: &HashMap<&str, &PrMark>) -> anyhow::Result<Vec<FixAsk>> {
     with_kept(|k| {
         let before = k.fixes.len();
         k.fixes.retain(|f| prs.get(f.session_id.as_str()).is_none_or(|pr| !fix_done(f, pr)));
@@ -680,14 +689,13 @@ async fn remote_path() -> anyhow::Result<std::path::PathBuf> {
 }
 
 /// Read on first use, so a restart while a machine is down still draws its rows.
-async fn load_remote(state: &mut State) {
+async fn load_remote(state: &mut State) -> anyhow::Result<()> {
     if state.remote_loaded {
-        return;
+        return Ok(());
     }
+    state.remote = store::read_json(&remote_path().await?).await?;
     state.remote_loaded = true;
-    if let Ok(path) = remote_path().await {
-        state.remote = store::read_json(&path).await.unwrap_or_default();
-    }
+    Ok(())
 }
 
 async fn save_remote(state: &State) {
@@ -702,7 +710,10 @@ async fn save_remote(state: &State) {
 /// asked about, `None` from a machine too old to say.
 pub async fn remote_answered(id: &str, name: &str, facts: Option<Vec<Value>>) {
     let mut state = STATE.lock().await;
-    load_remote(&mut state).await;
+    if let Err(e) = load_remote(&mut state).await {
+        eprintln!("[stalls remote read err] {e:#}");
+        return;
+    }
     let Some(facts) = facts else {
         if state.remote.remove(id).is_some() {
             save_remote(&state).await;
@@ -725,7 +736,7 @@ pub async fn remote_answered(id: &str, name: &str, facts: Option<Vec<Value>>) {
 /// same outbox and is Wain's, not the task's, so it is passed over.
 pub async fn note_said(id: &str, reports: impl IntoIterator<Item = (String, String)>) {
     let mut state = STATE.lock().await;
-    load_remote(&mut state).await;
+    if load_remote(&mut state).await.is_err() { return; }
     let Some(remote) = state.remote.get_mut(id) else { return };
     let mut changed = false;
     for (task, text) in reports {
@@ -744,14 +755,14 @@ pub async fn note_said(id: &str, reports: impl IntoIterator<Item = (String, Stri
 /// A task on another machine's last message, as its newest report said it.
 async fn said_of(task: &str) -> Option<String> {
     let mut state = STATE.lock().await;
-    load_remote(&mut state).await;
+    load_remote(&mut state).await.ok()?;
     state.remote.values().find_map(|r| r.said.get(task).cloned())
 }
 
 /// A task on another machine as that machine last described it.
 pub async fn last_known(id: &str) -> Option<SessionIndexItem> {
     let mut state = STATE.lock().await;
-    load_remote(&mut state).await;
+    load_remote(&mut state).await.ok()?;
     state.remote.values().flat_map(|r| &r.facts).find(|f| f.item.session_id == id).map(|f| f.item.clone())
 }
 
@@ -761,7 +772,7 @@ pub async fn last_known(id: &str) -> Option<SessionIndexItem> {
 pub async fn remote_with_pr(cwd: &str, number: u64) -> Vec<SessionIndexItem> {
     let Some(slug) = crate::github::slug_of(cwd) else { return Vec::new() };
     let mut state = STATE.lock().await;
-    load_remote(&mut state).await;
+    if load_remote(&mut state).await.is_err() { return Vec::new(); }
     state
         .remote
         .values()
@@ -779,7 +790,7 @@ pub async fn remote_with_pr(cwd: &str, number: u64) -> Vec<SessionIndexItem> {
 /// what it last said, marked offline.
 pub async fn remote_down(id: &str) {
     let mut state = STATE.lock().await;
-    load_remote(&mut state).await;
+    if load_remote(&mut state).await.is_err() { return; }
     let Some(machine) = state.remote.get_mut(id).and_then(|r| r.machine.as_mut()) else { return };
     if machine.offline {
         return;
@@ -792,7 +803,7 @@ pub async fn remote_down(id: &str) {
 
 /// Forgets a machine's tasks once nothing here tracks any task on it.
 async fn drop_untracked(state: &mut State) {
-    let tracked = crate::remote_reports::tracked_machines().await;
+    let Ok(tracked) = crate::remote_reports::try_tracked_machines().await else { return };
     let before = state.remote.len();
     state.remote.retain(|id, _| tracked.contains(id));
     if state.remote.len() != before {
@@ -877,11 +888,10 @@ fn owed_tree<'a>(items: &'a [SessionIndexItem], owed: &'a [String]) -> Vec<&'a S
 /// The serve command `parent_reports`' extra answer: what this server knows of
 /// `children`, tasks here whose bot runs on the asking machine, and of
 /// everything they started.
-pub async fn facts_for(children: &[String]) -> Vec<TaskFacts> {
-    let items = store::read_index().await.unwrap_or_default();
+pub async fn facts_for(children: &[String], items: &[SessionIndexItem]) -> Vec<TaskFacts> {
     let live = crate::serve::live_flags();
     let state = STATE.lock().await;
-    let mut out: Vec<TaskFacts> = owed_tree(&items, children)
+    let mut out: Vec<TaskFacts> = owed_tree(items, children)
         .into_iter()
         .map(|item| facts_of(item, &live, &state.marks, &state.moved_at))
         .collect();
@@ -936,7 +946,10 @@ async fn pass(sink: &Sink) {
     let live = crate::serve::live_flags();
     let now = now_ms();
     let mut state = STATE.lock().await;
-    load_remote(&mut state).await;
+    if let Err(e) = load_remote(&mut state).await {
+        eprintln!("[stalls remote read err] {e:#}");
+        return;
+    }
     drop_untracked(&mut state).await;
 
     let ours = ours_of(&here);
@@ -1092,7 +1105,7 @@ async fn pass(sink: &Sink) {
         })
         .collect();
     state.pr_seen.retain(|id, _| by_id.contains_key(id.as_str()));
-    let fixes = prune_fixes(&prs).await;
+    let fixes = prune_fixes(&prs).await.unwrap_or_default();
     drop(prs);
 
     for card in &mut cards {
@@ -1158,8 +1171,16 @@ async fn nudge(due: Vec<(Stall, Option<Remote>)>, tried: HashMap<String, i64>, n
         let problem = stall.fix.as_ref().map(|(_, p)| p.clone());
         let ready = (stall.row.kind == StallKind::Ready).then(|| stall.row.pr.as_ref().map(|p| p.number as u32)).flatten();
         let mark = nudge_mark(item, problem.as_deref(), ready);
-        if nudged(&mark).await || tried.get(&mark).is_some_and(|at| now - at < NUDGE_RETRY) {
+        if tried.get(&mark).is_some_and(|at| now - at < NUDGE_RETRY) {
             continue;
+        }
+        match nudged(&mark).await {
+            Ok(false) => {}
+            Ok(true) => continue,
+            Err(e) => {
+                eprintln!("[stalls nudge read err] {e:#}");
+                return;
+            }
         }
         STATE.lock().await.tried.insert(mark.clone(), now);
         let sent = match &machine {
@@ -1217,6 +1238,41 @@ async fn nudge_remote(machine: &Remote, task: &SessionIndexItem, problem: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_remote_status_survives_failed_first_reads() {
+        use crate::tests::{in_disposable_home, session_row};
+
+        const TEST: &str = "stalls::tests::persisted_remote_status_survives_failed_first_reads";
+        in_disposable_home(TEST, async {
+            let home = store::get_home_app_dir().await.unwrap();
+            let item = session_row("remote-task", home.to_str().unwrap(), Some("chat"));
+            let facts = facts_of(&item, &crate::serve::live_flags(), &HashMap::new(), &HashMap::new());
+            let remote = RemoteFacts {
+                machine: Some(Remote { id: "worker".into(), name: "Worker".into(), offline: true }),
+                facts: vec![facts],
+                said: HashMap::new(),
+            };
+            let saved = serde_json::to_string(&HashMap::from([("worker", remote)])).unwrap();
+            let path = remote_path().await.unwrap();
+            store::write_atomic(&path, "{").await.unwrap();
+            let mut restarted = State::default();
+            assert!(load_remote(&mut restarted).await.is_err());
+            store::write_atomic(&path, saved.clone()).await.unwrap();
+            load_remote(&mut restarted).await.unwrap();
+            assert!(restarted.remote["worker"].machine.as_ref().unwrap().offline);
+
+            let tracking = home.join("remote-tasks.json");
+            store::write_atomic(&tracking, "[").await.unwrap();
+            drop_untracked(&mut restarted).await;
+            assert_eq!(restarted.remote["worker"].facts[0].item.session_id, "remote-task");
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), saved);
+
+            store::write_atomic(&tracking, "[]").await.unwrap();
+            drop_untracked(&mut restarted).await;
+            assert!(restarted.remote.is_empty());
+        });
+    }
 
     fn item(id: &str, modified: &str) -> SessionIndexItem {
         serde_json::from_value(serde_json::json!({
