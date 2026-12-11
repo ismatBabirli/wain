@@ -246,7 +246,7 @@ import AutoContinueNotice from "@/components/composer/AutoContinueNotice";
 import type { Attachment, Bot, BotPreview, CloneProgress, Harness, IssueRef, MergeMethod, PrMark, Project, SessionIndexItem, SessionSnapshot, WorktreeDisposition } from "@/types/events";
 import { useSlashCommands } from "@/hooks/useSlashCommands";
 import { useRecorder } from "@/hooks/useTranscription";
-import { useUpdater } from "@/hooks/useUpdater";
+import { localTurnRunning, useUpdater } from "@/hooks/useUpdater";
 import { appendToDraft, onDraftWrite, readDraft, writeDraft } from "@/hooks/useDraft";
 import { draftKey, useDrafts } from "@/hooks/useDrafts";
 import { setIssueOpener } from "@/lib/issue";
@@ -369,6 +369,7 @@ function App() {
     sessionIndexItems,
     askDismissed,
     statusBySession,
+    localRunningKnown,
     unreadWorking,
     askingSessions,
     archivedShown,
@@ -845,6 +846,7 @@ function App() {
     const checkouts = checkoutsOf(spaceProjects, path);
     handleSelectProject(checkouts.length ? lastUsedCheckout(checkouts).path : path);
   };
+  const updateBlocked = localTurnRunning(statusBySession, localRunningKnown ? undefined : sessionIndexItems);
   const {
     status: updateStatus,
     manual: updateManual,
@@ -852,18 +854,8 @@ function App() {
     checkNow: checkForUpdates,
     channel: updateChannel,
     setChannel: setUpdateChannel,
-  } = useUpdater();
+  } = useUpdater(updateBlocked);
   const { request: installUpdate, dialog: serverUpdateDialog } = useInstallWithServers(updateChannel, installAppUpdate);
-
-  // Every session the app has started this run, not the open one: the install
-  // relaunches the app, so any live child is one this would kill mid-turn. A
-  // session from a previous run cannot still be running — no child survives a
-  // restart — so the live map answers this on its own.
-  //
-  // The turn alone, never outstanding background tasks: a `local_bash` task
-  // never ends, so a session running a dev server blocked the update for the
-  // rest of its life with nothing saying why. Same reading Stop and fork take.
-  const anyRunning = Object.values(statusBySession).some((s) => s === "in_progress");
 
   const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(null);
   // Subagents open as tabs in a session's row, by the spawning call's id, and
@@ -4828,7 +4820,7 @@ function App() {
             setDraftsShown(!draftsShown);
           }}
           updateStatus={updateStatus}
-          updateBlocked={anyRunning}
+          updateBlocked={updateBlocked}
           updateManual={updateManual}
           onInstallUpdate={() => void installUpdate()}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -5961,7 +5953,7 @@ function App() {
       integrations={integrations}
       updateStatus={updateStatus}
       updateManual={updateManual}
-      updateBlocked={anyRunning}
+      updateBlocked={updateBlocked}
       onCheckUpdates={checkForUpdates}
       onInstallUpdate={installUpdate}
       updateChannel={updateChannel}
