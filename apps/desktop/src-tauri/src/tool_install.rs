@@ -75,8 +75,10 @@ pub fn gh_terminal_line() -> Option<String> {
 #[cfg(windows)]
 pub fn gh_terminal_line() -> Option<String> {
     // No winget, no line: the caller opens GitHub's page instead of a
-    // PowerShell console printing "winget is not recognized".
-    winget().map(|_| format!("winget install {}", winget_args("GitHub.cli").join(" ")))
+    // PowerShell console printing "winget is not recognized". The found
+    // path runs, quoted: it may sit in WindowsApps off this `PATH`, which
+    // the PowerShell window inherits.
+    winget().map(|w| format!("& {} install {}", crate::apps::ps_quote(&w.to_string_lossy()), winget_args("GitHub.cli").join(" ")))
 }
 
 #[cfg(target_os = "macos")]

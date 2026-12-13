@@ -968,7 +968,7 @@ pub(crate) fn agent_line(bin: &Path, args: &str, cwd: &str) -> String {
 }
 
 /// Quotes one word for PowerShell: single quotes, a quote inside doubled.
-fn ps_quote(word: &str) -> String {
+pub(crate) fn ps_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "''"))
 }
 
