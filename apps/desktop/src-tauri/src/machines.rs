@@ -355,6 +355,10 @@ pub struct Welcome {
     /// through a relay as reached directly.
     #[serde(default)]
     pub identity: Option<String>,
+    /// The public address this server currently serves at (`wss://…`), where
+    /// Remote access has attached one (#423). Absent from an older server.
+    #[serde(default, rename = "remoteAddress")]
+    pub remote_address: Option<String>,
 }
 
 impl Welcome {

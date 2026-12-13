@@ -909,7 +909,7 @@ async fn run(id: String) {
         let kept_token = crate::issues::credential(&credential_name(&id)).await.unwrap_or_default();
         // `admitted` is a socket the SSH fallback already opened, kept rather
         // than thrown away and opened a second time.
-        let (url, token, tunnel, admitted) = match &saved.ssh {
+        let (mut url, token, tunnel, admitted) = match &saved.ssh {
             Some(target) => match ssh::open(target, |stage| set(&id, ServerStatus::Connecting, Some(stage), None, None)).await {
                 Ok(tunnel) => {
                     remember_boat(&id, tunnel.boat.as_deref(), target).await;
@@ -932,18 +932,24 @@ async fn run(id: String) {
                         failure.permanent = false;
                     }
                     // No login, but the server's tunnel address from the last
-                    // one that worked, with the token it read.
-                    let fallback =
-                        if saved.url.is_empty() { None } else { admit(&saved.url, &kept_token).await.ok() };
-                    if let Some(ws) = fallback {
-                        (saved.url, kept_token, None, Some(ws))
+                    // one that worked, with the token it read — or the relay
+                    // name that token derives, where the server has moved
+                    // providers since (#423).
+                    let derived = admit_derived(&id, &saved.url, &kept_token).await;
+                    let fallback = match derived {
+                        Some((at, ws, welcome)) => Some((at, (ws, welcome))),
+                        None if saved.url.is_empty() => None,
+                        None => admit(&saved.url, &kept_token).await.ok().map(|a| (saved.url.clone(), a)),
+                    };
+                    if let Some((at, ws)) = fallback {
+                        (at, kept_token, None, Some(ws))
                     } else if failure.permanent && !saved.url.is_empty() {
                         // The warning stays up throughout. The key is never
                         // accepted here; only the reader can settle that.
                         let waiting = format!("Waiting for its tunnel address to answer. {}", failure.message);
                         set(&id, ServerStatus::Disconnected, None, Some(waiting), failure.fix);
-                        let ws = wait_for_address(&saved.url, &kept_token, &mut backoff, &mut back).await;
-                        (saved.url, kept_token, None, Some(ws))
+                        let (at, ws, welcome) = wait_for_address(&id, &saved.url, &kept_token, &mut backoff, &mut back).await;
+                        (at, kept_token, None, Some((ws, welcome)))
                     } else {
                         set(&id, ServerStatus::Disconnected, None, Some(failure.message), failure.fix);
                         if failure.permanent {
@@ -954,14 +960,26 @@ async fn run(id: String) {
                     }
                 }
             },
-            None => (saved.url, kept_token, None, None),
+            None => (saved.url.clone(), kept_token, None, None),
         };
         // Through a tunnel, a refused admit is usually ssh refusing the forward,
         // and ssh's own sentence says that better than a closed socket does.
         let said = |fallback: String| tunnel.as_ref().and_then(ssh::Tunnel::said).unwrap_or(fallback);
         let admitted = match admitted {
             Some(ws) => Ok(ws),
-            None => admit(&url, &token).await,
+            None => match admit(&url, &token).await {
+                ok @ Ok(_) => ok,
+                err @ Err(_) => match admit_derived(&id, &saved.url, &token).await {
+                    // The saved address was the old provider's and answers
+                    // no more, but the server is on the relay at the name
+                    // this token derives (#423): saved there in place.
+                    Some((at, ws, welcome)) => {
+                        url = at;
+                        Ok((ws, welcome))
+                    }
+                    None => err,
+                },
+            },
         };
         match admitted {
             Ok((mut ws, welcome)) => {
@@ -982,6 +1000,14 @@ async fn run(id: String) {
                     let _ = ws.send(Message::text(restart.to_string())).await;
                 }
                 let os = welcome.os.clone();
+                // A server reached by any route says the public address it
+                // currently serves at: where its saved one is a previous
+                // provider's, move the saved one there in place (#423).
+                let migrate_to = welcome
+                    .remote_address
+                    .clone()
+                    .filter(|_| migratable(&saved.url) && welcome_is_ours(&welcome, &token))
+                    .filter(|a| normalize(a).ok().as_deref() != normalize(&saved.url).ok().as_deref());
                 let moved = {
                     let mut list = conns();
                     retire_twins(&mut list, &token);
@@ -990,9 +1016,15 @@ async fn run(id: String) {
                         conn.met = Some(welcome);
                         let moved = os.is_some() && conn.saved.os != os;
                         if moved {
-                            conn.saved.os = os;
+                            conn.saved.os = os.clone();
                         }
-                        moved
+                        match &migrate_to {
+                            Some(at) if normalize(at).is_ok() => {
+                                conn.saved.url = normalize(at).unwrap();
+                                true
+                            }
+                            _ => moved,
+                        }
                     })
                 };
                 // Kept for when it is off or down; a server says it once, so
@@ -2017,21 +2049,92 @@ pub async fn cloud_transcript(server: String, session_id: String) -> Option<Valu
     serde_json::from_str(&tokio::fs::read_to_string(path).await.ok()?).ok()
 }
 
+
+/// Whether `url`'s host is one a server moved off when it switched to the
+/// relay (#423): the old tunnel provider's zone, or a relay name a
+/// `relay-url` change has since replaced. Only those are ever rewritten
+/// under a saved server; an address typed in by hand (a LAN host, a
+/// tailnet name) is the reader's own and stays.
+fn migratable(url: &str) -> bool {
+    let Some(host) = reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)) else { return false };
+    host.ends_with(".opentunnel.xyz") || host.contains(".relay.")
+}
+
+/// The relay hostname a server with no relay identity yet derives from its
+/// serve token, as a `wss://` address (#423). The token the reader's client
+/// holds is that same token, so the name is recomputable here while the old
+/// address is already unreachable.
+fn derived_relay_url(token: &str) -> Option<String> {
+    wain_relay::hostname_for_token(token, wain_relay::DEFAULT_ZONE).map(|h| format!("wss://{h}"))
+}
+
+/// Whether `welcome` is the very server `token` admits to, where it says so.
+fn welcome_is_ours(welcome: &Welcome, token: &str) -> bool {
+    welcome.identity.is_none() || welcome.identity.as_deref() == Some(crate::serve::server_id(token).as_str())
+}
+
+/// Moves server `id`'s saved address to `url`, keeping its row, name and
+/// token. Answers whether it changed.
+async fn move_saved_address(id: &str, url: &str) -> bool {
+    let Ok(url) = normalize(url) else { return false };
+    let moved = {
+        let mut list = conns();
+        let Some(conn) = list.iter_mut().find(|c| c.saved.id == id) else { return false };
+        let moved = normalize(&conn.saved.url).ok().as_deref() != Some(url.as_str());
+        if moved {
+            conn.saved.url = url;
+        }
+        moved
+    };
+    if moved {
+        let _ = save().await;
+    }
+    moved
+}
+
+/// Tries the relay address derived from `token` for a server whose saved
+/// address a previous provider served (#423): admitted there, with the
+/// welcome naming this token's server, the saved address moves to it in
+/// place. `None` where the saved address is no such host, the token derives
+/// none, or that address does not answer as this server.
+async fn admit_derived(id: &str, saved_url: &str, token: &str) -> Option<(String, Socket, Welcome)> {
+    if !migratable(saved_url) || token.is_empty() {
+        return None;
+    }
+    let url = derived_relay_url(token)?;
+    if normalize(saved_url).ok().as_deref() == Some(url.as_str()) {
+        return None;
+    }
+    let (ws, welcome) = admit(&url, token).await.ok()?;
+    if !welcome_is_ours(&welcome, token) || welcome.identity.is_none() {
+        return None;
+    }
+    move_saved_address(id, &url).await;
+    Some((url, ws, welcome))
+}
+
 /// Retries a saved tunnel address until it answers, with `ssh` left alone: a
 /// refused key tried every few seconds is what fail2ban bans. A server coming
 /// back attaches its tunnel well after it starts — measured at 7s from a clean
 /// stop, 66s to 183s where the old machine vanished with its session open —
 /// so one failed try says little.
 async fn wait_for_address(
+    id: &str,
     url: &str,
     token: &str,
     backoff: &mut Duration,
     back: &mut tokio::sync::watch::Receiver<u64>,
-) -> (Socket, Welcome) {
+) -> (String, Socket, Welcome) {
     loop {
         pause(backoff, back).await;
-        if let Ok(admitted) = admit(url, token).await {
-            return admitted;
+        if let Ok((ws, welcome)) = admit(url, token).await {
+            return (url.to_string(), ws, welcome);
+        }
+        // The old address may never answer again because the server moved
+        // providers while SSH stays refused (#423): the derived relay name
+        // is tried each round, and moves the saved address when it admits.
+        if let Some((derived, ws, welcome)) = admit_derived(id, url, token).await {
+            return (derived, ws, welcome);
         }
     }
 }
@@ -3463,6 +3566,28 @@ mod tests {
     /// A relayed machine's id keys its kept rows on disk and its paths as
     /// `wain://<id>/…`, so it must be the same every run and safe in both.
     #[test]
+    fn only_a_previous_providers_hosts_are_migrated() {
+        assert!(migratable("wss://abc.def.opentunnel.xyz"));
+        assert!(migratable("https://abc.relay.wainhq.com"));
+        assert!(migratable("wss://abc.relay.localhost:8443"));
+        assert!(!migratable("wss://192.168.1.20:7417"));
+        assert!(!migratable("wss://box.example.ts.net"));
+        assert!(!migratable(""));
+        assert!(!migratable("not a url"));
+    }
+
+    #[test]
+    fn a_token_derives_its_relay_address() {
+        let token = "a".repeat(64);
+        let url = derived_relay_url(&token).unwrap();
+        let host = wain_relay::hostname_for_token(&token, wain_relay::DEFAULT_ZONE).unwrap();
+        assert_eq!(url, format!("wss://{host}"));
+        assert!(host.ends_with(".relay.wainhq.com"), "{host}");
+        assert_eq!(derived_relay_url(&token), derived_relay_url(&token), "the same every time");
+        assert_ne!(derived_relay_url(&token), derived_relay_url(&"b".repeat(64)));
+    }
+
+    #[test]
     fn a_relayed_id_is_stable_and_safe_as_a_file_and_path() {
         let id = relayed_id("4f2a", "3c749e49");
         assert_eq!(id, relayed_id("4f2a", "3c749e49"));
@@ -3918,8 +4043,8 @@ mod tests {
         let mut backoff = Duration::from_millis(5);
         let waiting = tokio::spawn(async move {
             let mut back = crate::network::back();
-            let admitted = wait_for_address(&format!("ws://{addr}"), "t", &mut backoff, &mut back).await;
-            (admitted.1.version, backoff)
+            let admitted = wait_for_address("waiting-fixture", &format!("ws://{addr}"), "t", &mut backoff, &mut back).await;
+            (admitted.2.version, backoff)
         });
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(!waiting.is_finished(), "nothing is listening yet");
@@ -4265,7 +4390,7 @@ mod tests {
         start(Sink::new(|_, _| {})).await;
         let token = on_server("cat ~/.wain/serve-token");
         let first = address();
-        assert!(first.ends_with(".opentunnel.xyz"), "is the tunnel on? {first}");
+        assert!(first.contains(".relay."), "is the relay on? {first}");
 
         // By address alone, as another Mac with no SSH would add it.
         let added = add_server(first.clone(), token.clone(), Some("tunnel".into()), None).await.unwrap();

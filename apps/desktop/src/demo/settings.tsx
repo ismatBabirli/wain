@@ -167,7 +167,7 @@ const BOT_SERVERS = !botsShown
     : [botServer("designer", "Designer", botsShown === "deleted" ? "deleted" : "paused", "4cpu-8gb", 0, 0)];
 const REMOTES = [
   server("build", "build-box", "linux", { ssh: "ssh build-box" }),
-  server("studio", "Studio Mac", "mac", { url: "wss://studio.opentunnel.xyz" }),
+  server("studio", "Studio Mac", "mac", { url: "wss://studio.relay.wainhq.com" }),
   params.get("tailnet")
     ? server("win", "Dev server", "linux", { url: "wss://dev-server.tail1a2b.ts.net", status: "disconnected", error: TAILNET_ONLY })
     : server("win", "Windows PC", "windows", { status: "disconnected", error: "Not reachable" }),
@@ -427,27 +427,27 @@ const NEED: TailscaleNeed | null = (() => {
 const remoteMode = params.get("remote");
 const remotes: Record<string, RemoteAccess> = {
   local: (() => {
-    if (NEED) return { on: true, tailscale: true, address: null, error: null, need: NEED, used: true };
+    if (NEED) return { on: true, tailscale: true, transport: "tailscale", address: null, error: null, need: NEED, used: true };
     switch (remoteMode) {
       case "off":
-        return { on: false, tailscale: false, address: null, error: null, need: null, used: true };
+        return { on: false, tailscale: false, transport: "relay", address: null, error: null, need: null, used: true };
       case "tailscale":
-        return { on: true, tailscale: true, address: TAILNET_AT("ismat-mbp"), error: null, need: null, used: true };
+        return { on: true, tailscale: true, transport: "tailscale", address: TAILNET_AT("ismat-mbp"), error: null, need: null, used: true };
       case "starting":
-        return { on: true, tailscale: true, address: null, error: null, need: null, used: true };
+        return { on: true, tailscale: true, transport: "tailscale", address: null, error: null, need: null, used: true };
       default:
-        return { on: true, tailscale: false, address: RELAY_AT("ismat-mbp"), error: null, need: null, used: true };
+        return { on: true, tailscale: false, transport: "relay", address: RELAY_AT("ismat-mbp"), error: null, need: null, used: true };
     }
   })(),
-  build: { on: false, tailscale: false, address: null, error: null, need: null, used: false },
+  build: { on: false, tailscale: false, transport: "relay", address: null, error: null, need: null, used: false },
   studio:
     remoteMode === "starting"
-      ? { on: true, tailscale: false, address: null, error: null, need: null, used: true }
-      : { on: false, tailscale: false, address: null, error: null, need: null, used: true },
+      ? { on: true, tailscale: false, transport: "relay", address: null, error: null, need: null, used: true }
+      : { on: false, tailscale: false, transport: "relay", address: null, error: null, need: null, used: true },
 };
 // A server from before Tailscale answers the three fields it had.
 const answer = (id: string) => {
-  const now = remotes[id] ?? { on: false, tailscale: false, address: null, error: null, need: null, used: true };
+  const now = remotes[id] ?? { on: false, tailscale: false, transport: "relay", address: null, error: null, need: null, used: true };
   return id === "studio" && params.get("old") ? { on: now.on, address: now.address, error: now.error } : now;
 };
 const announce = (id: string) => {
@@ -480,7 +480,7 @@ mockIPC(async (cmd, args) => {
       const was = remotes[call.server];
       const on = Boolean(call.args.on);
       const tailscale = params.get("old") && call.server === "studio" ? false : ((call.args.tailscale as boolean | undefined) ?? was?.tailscale ?? false);
-      remotes[call.server] = { on, tailscale, address: null, error: null, need: on && tailscale && call.server === "local" ? NEED : null, used: (was?.used ?? true) || on };
+      remotes[call.server] = { on, tailscale, transport: tailscale ? "tailscale" : "relay", address: null, error: null, need: on && tailscale && call.server === "local" ? NEED : null, used: (was?.used ?? true) || on };
       // As the server does: every view of it hears the switch, not just the caller.
       setTimeout(() => announce(call.server));
       if (on) serve(call.server);

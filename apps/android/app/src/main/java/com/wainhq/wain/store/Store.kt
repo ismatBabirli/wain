@@ -741,6 +741,17 @@ class Store(private val context: Context) {
             else notify.remove(s.id)
         }
         c.onEvent = { name, frame -> handle(s.id, name, frame) }
+        // A proved new public address (#423) replaces the saved one in place:
+        // same row, same token, so a relaunched app dials it first.
+        c.onAddress = { address ->
+            if (s.via == null) {
+                val i = servers.indexOfFirst { it.id == s.id }
+                if (i >= 0 && address(servers[i].url) != address(address)) {
+                    servers = servers.mapIndexed { idx, x -> if (idx == i) x.copy(url = address) else x }
+                    save()
+                }
+            }
+        }
         c.onFrame = { browserFrame(s.id, it) }
         connections[s.id] = c
         restoreList(s.id)

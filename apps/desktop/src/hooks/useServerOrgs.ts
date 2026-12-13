@@ -110,7 +110,7 @@ export function useRemoteAccess(server: ServerId, connected: boolean) {
     const way = tailscale ?? remote.tailscale ?? false;
     const keeps = on && way === (remote.tailscale ?? false);
     const used = (remote.used ?? true) || on;
-    setRemote({ on, tailscale: way, address: keeps ? remote.address : null, error: null, need: null, used });
+    setRemote({ on, tailscale: way, transport: way ? "tailscale" : "relay", address: keeps ? remote.address : null, error: null, need: null, used });
     void invoke<RemoteAccess>("set_remote_access", { on, tailscale }, server)
       .then(setRemote)
       .catch((e) => setRemote({ ...remote, error: String(e) }));
