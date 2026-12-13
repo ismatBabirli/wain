@@ -156,7 +156,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
             // Again on every return to this screen, so a page closed by Cloud closing takes the row too.
             val servers = cloudServers(store)
             LaunchedEffect(servers) { cloudAnswers(store, servers).takeIf { it.isNotEmpty() }?.let { a -> cloud = a.any { it.second.available } } }
-            ServerCards(5, open = { pages.add(Page.Server(it)) }, all = { pages.add(Page.Servers) }, add = add)
+            ServerCards(3, open = { pages.add(Page.Server(it)) }, all = { pages.add(Page.Servers) }, add = add)
             RowGroup {
                 if (cloud) SettingsRow("Cloud", icon = { Icon(Icons.Outlined.Cloud, null, Modifier.size(20.dp), tint = Wain.secondary) }) { cloudOpened(); pages.add(Page.Cloud) }
                 SettingsRow("Dictation", icon = { Icon(Icons.Outlined.Mic, null, Modifier.size(20.dp), tint = Wain.secondary) }, onClick = dictation)

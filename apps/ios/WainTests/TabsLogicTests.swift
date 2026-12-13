@@ -270,11 +270,13 @@ final class RoutineLabelTests: XCTestCase {
             ("b", #"{"type":"assistant_text","text":"The login fix is in."}"#),
         ]
         let items = botItems(try events(lines), routines: ["run-1"])
-        XCTAssertEqual(items.map(\.id), ["r", "a", "b"])
+        XCTAssertEqual(items.map(\.id), ["r", "a", "t", "b"])
         guard case .routine(_, let name, let ts) = items[0] else { return XCTFail("no routine label") }
         XCTAssertEqual(name, "Morning PR sweep")
         XCTAssertEqual(ts, "2026-11-27T09:01:00Z")
-        XCTAssertEqual(botItems(try events(lines)).map(\.id), ["a", "b"], "with no routine runs held, no label")
+        // With no routine runs held, the routine's own report stays hidden as
+        // the desktop's does; the task's report folds to its own line.
+        XCTAssertEqual(botItems(try events(lines)).map(\.id), ["a", "t", "b"], "with no routine runs held, no label")
     }
 
     func testATailnetAddressIsKnownByItsHostAlone() {

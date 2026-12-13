@@ -19,6 +19,8 @@ enum BotItem: Identifiable {
     case sent(id: String, target: String, ts: String?)
     /// A message another bot sent this one.
     case botMessage(id: String, botId: String, title: String, text: String, ts: String?)
+    /// A task's report-back, folded to one line until opened.
+    case report(id: String, sessionId: String, title: String, text: String, images: [ImageRef], ts: String?)
     /// "Messaged" another bot, by the id `wain bot send` printed where it did.
     case botSent(id: String, name: String, botId: String?, ts: String?)
     /// `sessionId`: the session it was logged in, which `bot_learned_diff` and `bot_undo_learned` name.
@@ -36,6 +38,7 @@ enum BotItem: Identifiable {
         switch self {
         case .user(let id, _, _, _, _), .assistant(let id, _, _, _, _), .notice(let id, _, _), .card(let id, _, _),
              .issues(let id, _, _, _, _), .task(let id, _, _, _), .sent(let id, _, _), .botMessage(let id, _, _, _, _), .botSent(let id, _, _, _),
+             .report(let id, _, _, _, _, _),
              .learned(let id, _, _, _, _, _), .routine(let id, _, _), .routinePrompt(let id, _, _, _), .line(let id, _, _, _): id
         case .secret(let e): e.id
         }
@@ -45,6 +48,7 @@ enum BotItem: Identifiable {
         switch self {
         case .user(_, _, _, _, let ts), .assistant(_, _, _, _, let ts), .notice(_, _, let ts), .card(_, _, let ts),
              .issues(_, _, _, _, let ts), .task(_, _, _, let ts), .sent(_, _, let ts), .botMessage(_, _, _, _, let ts), .botSent(_, _, _, let ts),
+             .report(_, _, _, _, _, let ts),
              .learned(_, _, _, _, _, let ts), .routine(_, _, let ts), .routinePrompt(_, _, _, let ts), .line(_, _, _, let ts): ts
         case .secret(let e): e.ts
         }
@@ -71,9 +75,9 @@ enum BotRow: Identifiable {
     }
 }
 
-/// The chat's items from one session's events. Task reports carry no row: the
-/// bot's reply already says what they held. A routine's report, a session among
-/// `routines`, draws its label. Kickoffs and review turns draw nothing.
+/// The chat's items from one session's events. Task reports draw folded to
+/// one line each. A routine's report, a session among `routines`, draws its
+/// label. Kickoffs and review turns draw nothing.
 func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
     let main = events.filter { $0.subagent == nil }
     var undone = Set<String>()
@@ -112,6 +116,9 @@ func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
             } else if let fromId {
                 if routines.contains(fromId.lowercased()) {
                     items.append(.routine(id: e.id, name: fromTitle ?? "Routine", ts: e.ts))
+                } else if !e.fromRoutine {
+                    items.append(.report(id: e.id, sessionId: fromId, title: fromTitle ?? "",
+                                         text: stripSender(text, title: fromTitle, id: fromId), images: images, ts: e.ts))
                 }
                 continue
             } else if !kickoff {

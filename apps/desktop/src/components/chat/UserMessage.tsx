@@ -76,6 +76,7 @@ export default function UserMessage({
   from = null,
   cwd: writtenIn = null,
   reaction = null,
+  bare = false,
   onOpenSession,
   onOpenBot,
 }: {
@@ -97,6 +98,8 @@ export default function UserMessage({
   cwd?: string | null;
   /// A bot's emoji on this message, drawn as a badge on the bubble's corner.
   reaction?: string | null;
+  /// No bubble of its own: the text sits on whatever card contains it.
+  bare?: boolean;
   /// Opens the sending session. Absent where nothing can navigate, which draws
   /// the attribution as a plain line rather than hiding it.
   onOpenSession?: (sessionId: string) => void;
@@ -136,7 +139,7 @@ export default function UserMessage({
   const waitsOn = useWaitsOnCloud(eventId);
 
   return (
-    <div className={cn("flex flex-col items-end gap-1.5", (uploading !== null || waitsOn) && "opacity-55")}>
+    <div className={cn("flex flex-col gap-1.5", bare ? "items-start" : "items-end", (uploading !== null || waitsOn) && "opacity-55")}>
       {/* Topmost, above even the attachments: who is talking is read before
           anything they sent. The mark is generated from the session's id rather
           than fetched — a session is not an account and has no picture — so it
@@ -191,7 +194,9 @@ export default function UserMessage({
         // edge, and the crisper one read as an edge cut under it.
         <div
           className={cn(
-            "user-bubble max-w-[85%] rounded-xl bg-card px-3 py-2 text-card-foreground shadow-(--shadow-card)",
+            bare
+              ? "max-w-full text-card-foreground"
+              : "user-bubble max-w-[85%] rounded-xl bg-card px-3 py-2 text-card-foreground shadow-(--shadow-card)",
             reaction && "relative",
           )}
           // The colour rides in and App.css paints it — a palette that fills

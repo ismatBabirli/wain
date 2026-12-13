@@ -274,6 +274,10 @@ internal fun DictationStrip(draft: SessionKey, typed: String) {
             Modifier.padding(end = 14.dp).heightIn(max = 168.dp),
             style = Wain.Font.body.copy(lineHeight = 24.sp),
         )
+        // The orb grown 76 → 120 as listening starts, its light turning once; Cancel closes it at once.
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            DockOrb(draft, if (state == Dictation.Idle) 76.dp else 120.dp, tap = {})
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Box(
                 Modifier.size(40.dp).clip(CircleShape).background(Wain.tile).clickable(onClickLabel = "Cancel") {
@@ -283,7 +287,6 @@ internal fun DictationStrip(draft: SessionKey, typed: String) {
                 contentAlignment = Alignment.Center,
             ) { Glyph24(18.dp) { crossGlyph(Wain.text) } }
             Row(Modifier.weight(1f).height(40.dp), verticalAlignment = Alignment.CenterVertically) {
-                LevelMeter(draft, state == Dictation.Recording, Modifier.weight(1f))
                 Elapsed(Dictations.since[draft])
             }
             Box(
@@ -298,36 +301,6 @@ internal fun DictationStrip(draft: SessionKey, typed: String) {
         }
     }
 }
-
-/** The last couple of seconds of the voice as bars, newest on the right; dim stubs until there is sound. */
-@Composable
-private fun LevelMeter(draft: SessionKey, live: Boolean, modifier: Modifier) {
-    val bars = remember { mutableStateListOf<Float>().apply { repeat(BARS) { add(0f) } } }
-    LaunchedEffect(live) {
-        var last = 0L
-        while (live) withFrameMillis { t ->
-            if (t - last >= 80) {
-                last = t
-                bars.removeAt(0)
-                bars.add(Dictations.level(draft))
-            }
-        }
-    }
-    val loud = Wain.text
-    val quiet = Wain.dim
-    Canvas(modifier.height(40.dp)) {
-        val w = 3.dp.toPx()
-        val step = 6.dp.toPx()
-        val n = minOf(BARS, (size.width / step).toInt())
-        for (i in 0 until n) {
-            val v = bars[BARS - n + i]
-            val h = (4.dp.toPx() + v * 22.dp.toPx()).coerceAtMost(size.height)
-            drawRoundRect(if (v > 0.05f) loud else quiet, Offset(i * step, (size.height - h) / 2), Size(w, h), CornerRadius(2.dp.toPx()))
-        }
-    }
-}
-
-private const val BARS = 40
 
 @Composable
 private fun Elapsed(since: Long?) {
