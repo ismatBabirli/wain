@@ -672,7 +672,7 @@ static POKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// card or take it off wakes the judge.
 pub fn poke(event: &str, payload: &Value) {
     let wakes = match event {
-        "session_status" | "session_changed" | "session_created" | "session_serving" => true,
+        "session_status" | "session_changed" | "session_created" | "session_serving" | "held_flags_changed" => true,
         "agent_event" => matches!(
             payload["payload"]["type"].as_str(),
             Some("permission_requested" | "questions_asked" | "permission_decided" | "background_tasks_changed")
@@ -891,9 +891,17 @@ fn owed_tree<'a>(items: &'a [SessionIndexItem], owed: &'a [String]) -> Vec<&'a S
 pub async fn facts_for(children: &[String], items: &[SessionIndexItem]) -> Vec<TaskFacts> {
     let live = crate::serve::live_flags();
     let state = STATE.lock().await;
+    let held = crate::held_flags::list().await;
     let mut out: Vec<TaskFacts> = owed_tree(items, children)
         .into_iter()
-        .map(|item| facts_of(item, &live, &state.marks, &state.moved_at))
+        .map(|item| {
+            let mut item = item.clone();
+            let session_id = item.session_id.clone();
+            for flag in held.iter().filter(|f| f.session_id == session_id) {
+                flag.overlay(crate::held_flags::LOCAL, &mut item);
+            }
+            facts_of(&item, &live, &state.marks, &state.moved_at)
+        })
         .collect();
     // What those tasks started on machines further on, which this server
     // collects and the asking one cannot reach: passed along, named.
@@ -995,6 +1003,24 @@ async fn pass(sink: &Sink) {
     let live = crate::serve::live_flags();
     let now = now_ms();
     let ours = ours_of(&here);
+    let held = crate::held_flags::list().await;
+    let mut by_session: HashMap<&str, Vec<&crate::held_flags::Held>> = HashMap::new();
+    for flag in &held {
+        by_session.entry(&flag.session_id).or_default().push(flag);
+    }
+    // Own tasks draw a flag queued here over the row this server last wrote.
+    let ours: Vec<crate::store::SessionIndexItem> = ours
+        .iter()
+        .map(|i| {
+            let mut item = (**i).clone();
+            if let Some(flags) = by_session.get(item.session_id.as_str()) {
+                for flag in flags {
+                    flag.overlay(crate::held_flags::LOCAL, &mut item);
+                }
+            }
+            item
+        })
+        .collect();
     let mut state = STATE.lock().await;
     for item in &ours {
         let moved = state.moved_at.get(&item.session_id).is_none_or(|(m, _)| m != &item.modified);
@@ -1032,6 +1058,14 @@ async fn pass(sink: &Sink) {
         let Some(machine) = &r.machine else { continue };
         for f in &r.facts {
             let mut f = f.clone();
+            // Further relayed facts name the forwarding server, so its id cannot identify their owner.
+            if f.machine.is_none() {
+                if let Some(flags) = by_session.get(f.item.session_id.as_str()) {
+                    for flag in flags {
+                        flag.overlay(&machine.id, &mut f.item);
+                    }
+                }
+            }
             if machine.offline || f.offline {
                 // Liveness is as last known; the PR is read afresh by its repo.
                 let slug = f.pr.as_ref().and_then(|p| crate::github::slug_from_pr_url(&p.url));
@@ -1054,6 +1088,13 @@ async fn pass(sink: &Sink) {
 
     // Every task anywhere, for walking a bot's tree across machines.
     let mut items = here.items.clone();
+    for item in &mut items {
+        if let Some(flags) = by_session.get(item.session_id.as_str()) {
+            for flag in flags {
+                flag.overlay(crate::held_flags::LOCAL, item);
+            }
+        }
+    }
     let known: HashSet<String> = items.iter().map(|i| i.session_id.clone()).collect();
     items.extend(remote.iter().filter(|(_, f)| !known.contains(&f.item.session_id)).map(|(_, f)| f.item.clone()));
     let by_id: HashMap<&str, Judged> = local
