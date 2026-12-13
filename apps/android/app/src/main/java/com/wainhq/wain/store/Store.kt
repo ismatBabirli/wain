@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.wainhq.wain.model.Entry
+import com.wainhq.wain.model.HeldAnswers
 import com.wainhq.wain.model.GroupInfo
 import com.wainhq.wain.model.Picks
 import com.wainhq.wain.model.ProjectRun
@@ -900,6 +901,7 @@ class Store(private val context: Context) {
             }
         }
         if (servers.none { it.id == server }) return
+        scope.launch { flushHeld(server) }
         scope.launch { loadBots(server) }
         scope.launch { loadShared(server) }
         onConnected.forEach { it(server) }
@@ -1575,7 +1577,7 @@ class Store(private val context: Context) {
     }
 
     suspend fun respond(key: SessionKey, requestId: String, optionId: String): Boolean = try {
-        call(key.server, "respond_permission", jsonOf("sessionId" to key.id, "requestId" to requestId, "optionId" to optionId))
+        answerCard(key, "respond_permission", jsonOf("sessionId" to key.id, "requestId" to requestId, "optionId" to optionId), listOf(requestId))
         retire(key, requestId)
         true
     } catch (e: Exception) {
@@ -1585,7 +1587,7 @@ class Store(private val context: Context) {
 
     /** Answers keyed by each question's own text, which is how the CLI matches them. */
     suspend fun answer(key: SessionKey, requestId: String, answers: Map<String, String>): Boolean = try {
-        call(key.server, "answer_questions", jsonOf("sessionId" to key.id, "requestId" to requestId, "answers" to answers))
+        answerCard(key, "answer_questions", jsonOf("sessionId" to key.id, "requestId" to requestId, "answers" to answers), listOf(requestId))
         retire(key, requestId)
         true
     } catch (e: Exception) {
@@ -1606,21 +1608,58 @@ class Store(private val context: Context) {
     suspend fun answerSecret(
         key: SessionKey, requestId: String, value: String?, keep: Boolean, useSaved: Boolean, always: Boolean, from: String?,
     ) {
-        call(
-            key.server, "answer_secret_request",
-            jsonOf(
-                "sessionId" to key.id, "requestId" to requestId, "value" to value, "keep" to keep,
-                "useSaved" to useSaved, "always" to always, "from" to from,
-            ),
+        val args = jsonOf(
+            "sessionId" to key.id, "requestId" to requestId, "value" to value, "keep" to keep,
+            "useSaved" to useSaved, "always" to always, "from" to from,
         )
+        answerSecretCard(key, "answer_secret_request", args, listOf(requestId), declined = value == null && !useSaved)
         retire(key, requestId)
     }
 
     /** Answers a grouped secret card whole, one `secretReply` per row, so the agent gets one prompt. */
     suspend fun answerSecrets(key: SessionKey, answers: List<Map<String, Any>>) {
-        call(key.server, "answer_secret_requests", jsonOf("sessionId" to key.id, "answers" to answers))
-        answers.forEach { retire(key, it["requestId"] as String) }
+        val ids = answers.map { it["requestId"] as String }
+        val args = jsonOf("sessionId" to key.id, "answers" to answers)
+        answerSecretCard(key, "answer_secret_requests", args, ids, declined = answers.all { it.size == 1 })
+        ids.forEach { retire(key, it) }
     }
+
+    private val heldAnswers = HeldAnswers()
+
+    /**
+     * Answers a card on its session's server. Where that server can't be reached, the card closes
+     * here at once and the answer goes once it is back ([HeldAnswers]).
+     */
+    private suspend fun answerCard(key: SessionKey, cmd: String, args: kotlinx.serialization.json.JsonObject, requestIds: List<String>) {
+        if (serverState[key.server] == ConnState.Connected) {
+            try {
+                call(key.server, cmd, args)
+                return
+            } catch (e: Exception) {
+                if (serverState[key.server] == ConnState.Connected) throw e
+            }
+        }
+        heldAnswers.hold(HeldAnswers.Held(key.server, cmd, args, requestIds))
+    }
+
+    /** A decline is held like any answer; a value first wakes a machine this phone can wake. */
+    private suspend fun answerSecretCard(key: SessionKey, cmd: String, args: kotlinx.serialization.json.JsonObject, requestIds: List<String>, declined: Boolean) {
+        if (declined) return answerCard(key, cmd, args, requestIds)
+        if (serverState[key.server] != ConnState.Connected) {
+            runCatching { wakeIfCloud(key.server) }
+            if (serverState[key.server] != ConnState.Connected) {
+                val home = servers.firstOrNull { it.via == null && it.id != key.server && serverState[it.id] == ConnState.Connected }
+                if (home != null) {
+                    runCatching { call(home.id, "resume_boat", jsonOf("id" to key.server)) }
+                    connections[key.server]?.retryNow()
+                }
+            }
+        }
+        call(key.server, cmd, args)
+    }
+
+    private suspend fun flushHeld(server: String) =
+        heldAnswers.flush(server, up = { serverState[server] == ConnState.Connected }) { call(server, it.cmd, it.args) }
 
     private fun retire(key: SessionKey, requestId: String) {
         asks[key]?.let { list -> asks[key] = list.filter { it.payload.askId != requestId } }
@@ -1652,6 +1691,8 @@ class Store(private val context: Context) {
                 tasks.keys.filter { it.server == server }.forEach { tasks.remove(it) }
                 // Open secret and login cards ride apart from `asks`, logged and outliving the turn; absent from an older server.
                 for (a in AgentEvent.list(live["asks"]) + AgentEvent.list(live["secrets"]) + AgentEvent.list(live["logins"])) {
+                    // Answered here while it was down: closed until that answer lands.
+                    if (heldAnswers.has(a.payload.askId)) continue
                     val k = SessionKey(server, a.sessionId)
                     if (asks[k].orEmpty().none { it.payload.askId == a.payload.askId }) asks[k] = asks[k].orEmpty() + a
                 }
