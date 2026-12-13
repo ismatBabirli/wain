@@ -2512,12 +2512,13 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         // Where each conversation was last read, shared by every client.
         read_mark(session_id: String, bot_id: Option<String>) => crate::reads::read_mark(session_id, bot_id).await;
         set_read_mark(session_id: String, seq: u64, ts: String, bot_id: Option<String>) => crate::reads::set_read_mark(session_id, seq, ts, bot_id).await;
-        set_session_flags(session_id: String, archived: Option<bool>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+        // Absent `stop_any_turn` is a held/legacy replay, which lands as asked.
+        set_session_flags(session_id: String, archived: Option<bool>, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>, stop_any_turn: Option<bool>) =>
             Box::pin(crate::bots::reader_did(
                 &session_id,
                 (archived == Some(true)).then_some(crate::bots::Act::Settled),
                 &sink.clone(),
-                crate::set_session_flags(&session_id, archived, pinned, hidden, aside, sink),
+                crate::set_session_flags(&session_id, archived, pinned, hidden, aside, stop_any_turn.or(Some(true)), sink),
             )).await;
         // Set aside on a row whose own server is down (#1050).
         held_session_flags() => ok(crate::held_flags::list().await);
@@ -2532,9 +2533,10 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
             crate::held_flags::hold_settle_and_announce(machine, session_id, Some(created), remove_worktree, sink).await;
         hold_session_end(machine: String, session_id: String, created: String, delete: bool, request: Option<String>) =>
             crate::held_flags::hold_end(machine, session_id, created, delete, request, sink).await;
-        finish_held_session(session_id: String, created: String, delete: bool, request: String, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>, report_receipt_pending: Option<bool>, remove_worktree: Option<bool>) =>
+        finish_held_session(session_id: String, created: String, delete: bool, request: String, pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>, report_receipt_pending: Option<bool>, remove_worktree: Option<bool>, stop_any_turn: Option<bool>) =>
             Box::pin(async {
-                let result = crate::finish_held_session(&session_id, &created, delete, &request, pinned, hidden, aside, remove_worktree.unwrap_or_default(), sink).await;
+                let mid_turn = if stop_any_turn == Some(false) { crate::MidTurn::Refuse } else { crate::MidTurn::Stop };
+                let result = crate::finish_held_session_midturn(&session_id, &created, delete, &request, pinned, hidden, aside, remove_worktree.unwrap_or_default(), mid_turn, sink).await;
                 match result {
                     Err(error) if report_receipt_pending == Some(true) && error.0.is::<crate::store::CommittedDeleteReceiptPending>() =>
                         Ok(crate::held_flags::EndOutcome::ReceiptPending { message: error.0.to_string() }),
@@ -2693,9 +2695,10 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         cloud_archive_work(session_id: String, created: String) =>
             crate::cloud_archive_work(&session_id, &created).await;
         archive_cloud_session(session_id: String, created: String, request: String, checkout: String,
-            pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>) =>
+            pinned: Option<bool>, hidden: Option<bool>, aside: Option<bool>, stop_any_turn: Option<bool>) =>
             Box::pin(crate::finish_session_end(
-                &session_id, &created, false, &request, pinned, hidden, aside, false, Some(&checkout), sink,
+                &session_id, &created, false, &request, pinned, hidden, aside, false, Some(&checkout),
+                if stop_any_turn == Some(true) { crate::MidTurn::Stop } else { crate::MidTurn::Refuse }, sink,
             )).await;
         log_commits(cwd: String, limit: u32, skip: u32) => git::log_commits(&cwd, limit, skip).await;
         log_branch_commits(cwd: String, limit: u32, skip: u32) => git::log_branch_commits(&cwd, limit, skip).await;

@@ -1046,7 +1046,9 @@ pub(crate) enum MidTurn {
 
 /// Writes the flags, then closes processes and tabs for sessions that settled.
 /// A settle mid-turn is refused: the sidebar's own check reads a status that
-/// can be a send behind.
+/// can be a send behind. `stop_any_turn` is the cascade settle's spelling (a
+/// parent settling its children elsewhere): those stop whatever runs, as a
+/// same-machine cascade child always has.
 #[cfg_attr(feature = "desktop", tauri::command)]
 async fn set_session_flags(
     session_id: &str,
@@ -1054,13 +1056,15 @@ async fn set_session_flags(
     pinned: Option<bool>,
     hidden: Option<bool>,
     aside: Option<bool>,
+    stop_any_turn: Option<bool>,
     sink: Sink,
 ) -> Result<Option<SessionIndexItem>, Fail> {
     let locks = match archived {
         Some(_) => Some((session_processes::CASCADE.lock().await, session_processes::lock(session_id).await)),
         None => None,
     };
-    let item = write_session_flags(session_id, archived, pinned, hidden, aside, sink.clone(), locks, None, None, MidTurn::Refuse).await?
+    let mid_turn = if stop_any_turn == Some(true) { MidTurn::Stop } else { MidTurn::Refuse };
+    let item = write_session_flags(session_id, archived, pinned, hidden, aside, sink.clone(), locks, None, None, mid_turn).await?
         .map(|(item, _)| item);
     if archived == Some(true) && item.is_some() {
         announce_archive_verified(session_id, &sink);
@@ -1091,7 +1095,7 @@ async fn set_held_session_aside(session_id: &str, created: &str, pinned: Option<
     if !store::get_session_index_item(session_id).await?.is_some_and(|item| item.created == created) {
         return Ok(None);
     }
-    set_session_flags(session_id, None, pinned, None, aside, sink).await
+    set_session_flags(session_id, None, pinned, None, aside, None, sink).await
 }
 
 /// Reserves the owner lifecycle for Send ahead of an uncommitted queued archive.
@@ -1315,6 +1319,8 @@ async fn delete_session_locked(
 }
 
 /// A queued end goes only to the row the client saw before losing its host.
+/// A queued end lands as asked, turn or no turn: the reader already settled
+/// this session once, and a replay refusing it would strand the request.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn finish_held_session(
     session_id: &str,
@@ -1327,7 +1333,24 @@ async fn finish_held_session(
     remove_worktree: bool,
     sink: Sink,
 ) -> Result<held_flags::EndOutcome, Fail> {
-    finish_session_end(session_id, created, delete, request, pinned, hidden, aside, remove_worktree, None, sink).await
+    finish_held_session_midturn(session_id, created, delete, request, pinned, hidden, aside, remove_worktree, MidTurn::Stop, sink).await
+}
+
+/// [`finish_held_session`] naming what a turn running in the session does.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn finish_held_session_midturn(
+    session_id: &str,
+    created: &str,
+    delete: bool,
+    request: &str,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    aside: Option<bool>,
+    remove_worktree: bool,
+    mid_turn: MidTurn,
+    sink: Sink,
+) -> Result<held_flags::EndOutcome, Fail> {
+    finish_session_end(session_id, created, delete, request, pinned, hidden, aside, remove_worktree, None, mid_turn, sink).await
 }
 
 #[cfg(any(feature = "serve", feature = "desktop"))]
@@ -1341,6 +1364,7 @@ async fn finish_session_end(
     aside: Option<bool>,
     remove_worktree: bool,
     checkout: Option<&str>,
+    mid_turn: MidTurn,
     sink: Sink,
 ) -> Result<held_flags::EndOutcome, Fail> {
     use held_flags::EndOutcome;
@@ -1398,7 +1422,7 @@ async fn finish_session_end(
             bots::reader_did(
                 session_id, Some(bots::Act::Settled), &sink.clone(),
                 write_session_flags(session_id, Some(true), pinned, hidden, aside, sink.clone(),
-                    Some((cascade, lifecycle)), Some(store::ArchiveRequest { id: request, remove_worktree }), None, MidTurn::Refuse),
+                    Some((cascade, lifecycle)), Some(store::ArchiveRequest { id: request, remove_worktree }), None, mid_turn),
             ).await.map(|result| result.map(|(item, _)| item))
         }
     };
@@ -1978,8 +2002,8 @@ mod tests {
             let row = store::get_session_index_item("root").await.unwrap().unwrap();
             assert!(matches!(store::held_merge_checkout(&row, &request).unwrap(), Some(store::HeldMergeCheckout::Ready)));
 
-            set_session_flags("root", Some(false), None, None, None, sink.clone()).await.unwrap();
-            set_session_flags("root", Some(true), None, None, None, sink.clone()).await.unwrap();
+            set_session_flags("root", Some(false), None, None, None, None, sink.clone()).await.unwrap();
+            set_session_flags("root", Some(true), None, None, None, None, sink.clone()).await.unwrap();
             let replay = finish_held_session("root", &created, false, &request, None, None, None, false, sink).await.unwrap();
             assert!(matches!(replay, held_flags::EndOutcome::Applied { item: None, cleanup_warning: None }));
             let row = store::get_session_index_item("root").await.unwrap().unwrap();
@@ -2030,7 +2054,7 @@ mod tests {
             for row in [&root, &child, &grandchild, &visible] {
                 store::append_session_index_item(row.clone()).await.unwrap();
             }
-            set_session_flags("root", Some(true), None, None, None, sink.clone()).await.unwrap();
+            set_session_flags("root", Some(true), None, None, None, None, sink.clone()).await.unwrap();
             let mut fences: Vec<_> = [&child, &grandchild, &visible].into_iter().map(|row| store::ReopenFence {
                 target: store::ArchiveTarget::from(row),
                 request: uuid::Uuid::new_v4().to_string(),
@@ -2067,12 +2091,12 @@ mod tests {
             let sink = Sink::new(|_, _| {});
             store::append_session_index_item(root.clone()).await.unwrap();
             store::append_session_index_item(child.clone()).await.unwrap();
-            set_session_flags("root", Some(true), None, None, None, sink.clone()).await.unwrap();
+            set_session_flags("root", Some(true), None, None, None, None, sink.clone()).await.unwrap();
             let version = store::reopen_version("root").await.unwrap().unwrap();
             let fences = [store::ReopenFence {
                 target: store::ArchiveTarget::from(&child), request: uuid::Uuid::new_v4().to_string(),
             }];
-            set_session_flags("child", Some(true), None, None, None, sink.clone()).await.unwrap();
+            set_session_flags("child", Some(true), None, None, None, None, sink.clone()).await.unwrap();
             let reopen = store::ReopenRequest { created: &root.created, revision: &version.revision, fences: &fences };
             assert!(reopen_session_fenced("root", reopen, Some(true), None, None, sink).await.is_err());
             let root = store::get_session_index_item("root").await.unwrap().unwrap();
@@ -2162,7 +2186,7 @@ mod tests {
             assert!(store::get_session_index_item("hidden").await.unwrap().unwrap().archived);
             assert!(notify::state().await.chats.iter().any(|c| c.chat == "hidden"));
 
-            set_session_flags("reopened", Some(false), None, None, None, sink.clone()).await.unwrap();
+            set_session_flags("reopened", Some(false), None, None, None, None, sink.clone()).await.unwrap();
             let result = finish_held_session("root", &created, false, &request, None, None, None, false, sink).await.unwrap();
             assert!(matches!(result, held_flags::EndOutcome::Applied { cleanup_warning: None, .. }));
             assert!(matches!(store::recorded_archive(&store::get_session_index_item("root").await.unwrap().unwrap(), &request).unwrap(), Some(store::ArchiveReceipt::Complete(_))));
@@ -2255,8 +2279,8 @@ mod tests {
                     child.created = "2000-01-01T00:00:00Z".into();
                     store::append_session_index_item(child).await.unwrap();
                 } else {
-                    set_session_flags(child_id, Some(false), None, None, None, sink.clone()).await.unwrap();
-                    set_session_flags(child_id, Some(true), None, None, None, sink.clone()).await.unwrap();
+                    set_session_flags(child_id, Some(false), None, None, None, None, sink.clone()).await.unwrap();
+                    set_session_flags(child_id, Some(true), None, None, None, None, sink.clone()).await.unwrap();
                 }
                 let retry = finish_held_session(root_id, &root.created, true, &request, None, None, None, false, sink.clone()).await.unwrap();
                 assert!(matches!(retry, held_flags::EndOutcome::Refused { .. }));
@@ -2647,3 +2671,4 @@ mod tests {
         assert!(ran.is_ok());
     }
 }
+

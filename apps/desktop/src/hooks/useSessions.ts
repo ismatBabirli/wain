@@ -2225,7 +2225,7 @@ const holdEndIfOffline = async (server: ServerId, end: SessionEnd | undefined): 
 /// Writes a session's flags or queues the action for its offline owner.
 const setSessionFlags = async (
   sessionId: string,
-  flags: { archived?: boolean; pinned?: boolean; hidden?: boolean; aside?: boolean },
+  flags: { archived?: boolean; pinned?: boolean; hidden?: boolean; aside?: boolean; stopAnyTurn?: boolean },
 ): Promise<SessionFlagWrite> => {
   const fail = failUnlessLeft();
   const server = serverOfSession(sessionId);
@@ -2295,7 +2295,7 @@ const setSessionFlags = async (
         return item && qualifyRecord(item, server) as SessionIndexItem;
       }
       if (end) {
-        const outcome = await finishSessionEnd(server, end, { pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside }, checkout);
+        const outcome = await finishSessionEnd(server, end, { pinned: flags.pinned, hidden: flags.hidden, aside: flags.aside, stopAnyTurn: flags.stopAnyTurn }, checkout);
         if (outcome?.status === "applied") {
           cleanupVerified = outcome.cleanupWarning == null;
           if (outcome.cleanupWarning) {
@@ -2319,6 +2319,7 @@ const setSessionFlags = async (
         pinned: flags.pinned ?? null,
         hidden: flags.hidden ?? null,
         aside: flags.aside ?? null,
+        stopAnyTurn: flags.stopAnyTurn ?? null,
       });
     };
     const updated = await write().finally(() => countFlagWrite(machine, -1));
@@ -2339,7 +2340,9 @@ const setSessionFlags = async (
     // caller that refetches the other side afterwards reads them already moved.
     if (flags.archived !== undefined) {
       await rereadChildren(sessionId);
-      await Promise.all(away.map((c) => setSessionFlags(c.sessionId, { archived: flags.archived })));
+      // A cascade settle stops its children whatever is running on them, as a
+      // same-machine cascade child is stopped; a direct settle still refuses.
+      await Promise.all(away.map((c) => setSessionFlags(c.sessionId, { archived: flags.archived, stopAnyTurn: flags.archived === true })));
     }
     const retired = await retirement;
     if (retired === "retired") return "retired";

@@ -2029,12 +2029,23 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
     let bot = bots.remove(at);
     save_list(&bots).await?;
     for session_id in open {
-        // MidTurn::Stop: deleting a bot settles over a running turn.
-        if let Err(e) = crate::write_session_flags(&session_id, Some(true), None, None, None, sink.clone(), None, None, None, crate::MidTurn::Stop).await.map(|_| ()) {
-            // Back on the list, so the delete can be tried again.
-            bots.insert(at, bot);
-            save_list(&bots).await?;
-            return Err(e);
+        // MidTurn::Stop: deleting a bot settles over a running turn. The
+        // CASCADE and lifecycle locks `set_session_flags` takes for an
+        // archived write are held here too, so a send cannot get past the
+        // settled check and spawn behind the flag.
+        let locks = (crate::session_processes::CASCADE.lock().await, crate::session_processes::lock(&session_id).await);
+        match crate::write_session_flags(&session_id, Some(true), None, None, None, sink.clone(), Some(locks), None, None, crate::MidTurn::Stop).await {
+            Ok(written) => {
+                if written.is_some() {
+                    crate::announce_archive_verified(&session_id, &sink);
+                }
+            }
+            Err(e) => {
+                // Back on the list, so the delete can be tried again.
+                bots.insert(at, bot);
+                save_list(&bots).await?;
+                return Err(e);
+            }
         }
     }
     if let Err(e) = crate::routines::remove_bot(&bot.id).await {

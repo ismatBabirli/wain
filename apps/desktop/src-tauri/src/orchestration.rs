@@ -1768,7 +1768,7 @@ async fn dispatch(request: Request, app: &Sink) -> Result<Response> {
             Ok(Response::Unlinked { org: linked_org(done.org, done.site), warning: done.warning })
         }
         Request::SetAside(aside) => {
-            crate::set_session_flags(&aside.session_id, None, None, None, Some(aside.aside), app.clone()).await?;
+            crate::set_session_flags(&aside.session_id, None, None, None, Some(aside.aside), None, app.clone()).await?;
             answer_session(&aside.session_id).await
         }
         mut on_screen => {
@@ -2170,7 +2170,7 @@ async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<Settle
         crate::announce_archive_verified(id, app);
         return Ok(Response::Session { session: summarize(archived) });
     } else {
-        crate::set_session_flags(id, Some(false), None, None, None, app.clone()).await?;
+        crate::set_session_flags(id, Some(false), None, None, None, None, app.clone()).await?;
     }
     answer_session(id).await
 }
