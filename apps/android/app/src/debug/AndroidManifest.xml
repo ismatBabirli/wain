@@ -23,5 +23,9 @@
             android:name=".ui.ReactionDemoActivity"
             android:exported="true"
             android:theme="@style/Theme.Wain" />
+        <activity
+            android:name=".ui.IdleCompactionDemoActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Wain" />
     </application>
 </manifest>

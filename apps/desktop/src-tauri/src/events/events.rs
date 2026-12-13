@@ -793,6 +793,13 @@ pub enum AgentEventPayload {
         pre_tokens: Option<u64>,
         post_tokens: Option<u64>,
         duration_ms: Option<u64>,
+        /// Why Wain compacted: `idle` for the cache-expiry timer,
+        /// `before_sending` for compact-first on a cold send (#515). Stamped
+        /// by the session layer, which alone knew the send was Wain's; `None`
+        /// for a manual `/compact`, a harness auto-compaction, and every log
+        /// written before the field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     Error {
         source: ErrorSource,

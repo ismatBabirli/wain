@@ -13,6 +13,7 @@ import PrStateIcon from "@/components/PrStateIcon";
 import "./App.css";
 import Chat from "@/components/Chat";
 import ChatInput from "@/components/ChatInput";
+import CompactPhaseLine from "@/components/chat/CompactPhaseLine";
 import DiffWorkerPool from "@/components/DiffWorkerPool";
 import NoticeStack from "@/components/NoticeStack";
 import BreakOverlay from "@/components/BreakOverlay";
@@ -430,6 +431,8 @@ function App() {
     setUseWorktree,
     handleSendMsg,
     retryCloudStart,
+    compactPhaseBySession,
+    compactAnnouncement,
     handleInterrupt,
     handleStopTask,
     queuedMessages,
@@ -5604,6 +5607,15 @@ function App() {
             }}
             focusComposer={() => document.querySelector<HTMLElement>('[data-chat-composer]')?.focus()} />
         )}
+        {/* Compact-first announcements (#515): always mounted while one is
+            current, so the fallback spoken at acceptance survives the phase
+            line clearing in the same render. Mounting by key re-speaks a
+            repeated phrase; focus is never touched. */}
+        {compactAnnouncement && (
+          <span key={compactAnnouncement.id} role="status" aria-live="polite" className="sr-only">
+            {compactAnnouncement.text}
+          </span>
+        )}
         <ChatInput
           retainDraft={taskMachine?.host === "cloud"}
           sendingCloud={isCloudReplyInFlight(cloudActiveReply?.phase)}
@@ -5758,6 +5770,8 @@ function App() {
                   Your next message goes to {AGENT_LABELS[harness]}
                 </p>
               </div>
+            ) : selectedSessionId && compactPhaseBySession[selectedSessionId] ? (
+              <CompactPhaseLine phase={compactPhaseBySession[selectedSessionId]} />
             ) : selectedItem?.continueAt && (
               <AutoContinueNotice
                 at={selectedItem.continueAt}

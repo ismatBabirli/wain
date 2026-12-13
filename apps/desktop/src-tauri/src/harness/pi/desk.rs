@@ -167,6 +167,13 @@ pub fn find(session_id: &str) -> Option<Desk> {
 }
 
 impl Desk {
+    /// Whether pi is compacting on this desk. Its compaction opens no turn
+    /// the tracker can see, so the compact-first wait (#515) polls this
+    /// beside the tracker rather than reading a closed turn as done.
+    pub fn compacting(&self) -> bool {
+        self.client.compacting()
+    }
+
     /// Answers one dialog, in the shape the method that asked reads.
     pub fn answer(
         &self,

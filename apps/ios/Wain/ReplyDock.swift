@@ -1,4 +1,5 @@
 import SwiftUI
+import ThinkingOrbs
 import UIKit
 
 /// The foot of a session: the composer, and under it the session's model and
@@ -213,6 +214,17 @@ struct ReplyDock: View {
                     .padding(.leading, Theme.Space.xs)
             }
             if cloudMachine != nil || !savedReplies.isEmpty { cloudNotice }
+            if let phase = store.compactPhases[key] {
+                HStack(alignment: .center, spacing: Theme.Space.s) {
+                    Orb(.working, size: 16)
+                    Text(phase.text)
+                        .font(Theme.Font.footnote)
+                        .foregroundStyle(Theme.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.leading, Theme.Space.xs)
+                .accessibilityHidden(true)
+            }
             Composer(draft: key, placeholder: busy ? "Queue a message" : asleep ? "Reply…" : store.bot(key).map { "Message \($0.name)" } ?? "Message",
                      busy: busy || dispatching, sending: sendingReply, wakeOnSend: asleep && cloudMachine != nil,
                      canSend: (connected || cloud != nil) && dictation == .idle, send: { send() },

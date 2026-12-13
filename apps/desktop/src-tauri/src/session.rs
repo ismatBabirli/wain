@@ -1920,6 +1920,16 @@ impl SessionManager {
         if !is_new_session && crate::cloud_held::holds(session_id) {
             bail!("This task hasn't started: it waits for the user to sign its agent in on its Cloud machine, or add an API key.");
         }
+        // A send into a chat whose prompt cache has gone cold compacts first
+        // (#515), ahead of the lifecycle lock below — the compaction's own
+        // send takes that lock, and this wait holds none. A restart's resume
+        // and a bare `/compact` are not sends into a cold chat in this sense.
+        if !is_new_session
+            && claim_continue.is_none()
+            && !crate::bots::compact::is_compact(prompt, attachment_paths)
+        {
+            self.compact_first_if_cold(session_id, app).await;
+        }
         let _lifecycle = crate::session_processes::lock(session_id).await;
         let mut fallback_clear = false;
         if !is_new_session {
@@ -3291,6 +3301,18 @@ impl SessionManager {
         let guard = slot.lock().await;
         match guard.as_ref() {
             Some(s) => s.status.lock().await.turn_in_flight(),
+            None => false,
+        }
+    }
+
+    /// Whether a live child holds a turn or a background task: the wider
+    /// reading [`turn_in_flight`](Self::turn_in_flight) deliberately is not.
+    /// fx compaction swaps the child, so it owes this one (#515).
+    pub async fn has_outstanding_work(&self, session_id: &str) -> bool {
+        let Some(slot) = self.existing(session_id).await else { return false };
+        let guard = slot.lock().await;
+        match guard.as_ref() {
+            Some(s) => s.status.lock().await.has_outstanding_work(),
             None => false,
         }
     }
@@ -5829,6 +5851,17 @@ async fn ingest_event(ctx: &Ingest<'_>, mut agent_event: AgentEvent, app: &Sink,
     // Never logged or drawn: the `block_stop` behind it retires its preview.
     if agent_event.subagent.is_none() && drops_echo(ctx.session_id, &mut agent_event.payload) {
         return;
+    }
+    // Why Wain compacted (#515): the send that started this compaction was
+    // Wain's own, and only this layer still knows it by the time the harness
+    // reports the boundary. A manual `/compact` carries no mark and keeps
+    // `reason: None`.
+    if agent_event.subagent.is_none() {
+        if let AgentEventPayload::ContextCompacted { reason, .. } = &mut agent_event.payload {
+            if reason.is_none() {
+                *reason = crate::bots::compact::take_reason(ctx.session_id);
+            }
+        }
     }
 
     // Filled here rather than in the mapper because only the session layer

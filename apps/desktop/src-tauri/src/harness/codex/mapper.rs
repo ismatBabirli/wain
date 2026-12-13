@@ -803,6 +803,7 @@ impl Mapper {
                     pre_tokens: None,
                     post_tokens: None,
                     duration_ms: None,
+                    reason: None,
                 })]
             }
         }
@@ -1407,6 +1408,32 @@ mod tests {
                    "item": {"type": "userMessage", "id": "um_1", "content": []}}),
         );
         assert!(events.is_empty());
+    }
+
+    /// The compaction `thread/compact/start` runs (#515's host trigger):
+    /// started opens the indicator, completed closes it, and Codex reports
+    /// no before/after counts, so the finish carries none rather than
+    /// inventing a saving.
+    #[test]
+    fn a_compaction_opens_and_closes() {
+        let mut m = mapper();
+        let item = json!({"type": "contextCompaction", "id": "cc_1"});
+        let opened = map_one(
+            &mut m,
+            "item/started",
+            json!({"threadId": "t", "turnId": "u", "item": item}),
+        );
+        assert!(opened.iter().any(|e| matches!(e.payload, AgentEventPayload::ContextCompactionStarted)));
+
+        let done = map_one(
+            &mut m,
+            "item/completed",
+            json!({"threadId": "t", "turnId": "u", "item": item}),
+        );
+        assert!(done.iter().any(|e| matches!(
+            &e.payload,
+            AgentEventPayload::ContextCompacted { trigger: None, pre_tokens: None, post_tokens: None, .. }
+        )));
     }
 
     /// Every event inside a turn names it. Codex is the first harness to give

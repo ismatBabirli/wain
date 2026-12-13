@@ -2678,6 +2678,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
         privacy_settings() => ok(crate::analytics::privacy_settings().await);
         set_privacy_settings(usage: bool, crash_reports: bool) => crate::analytics::set_privacy_settings(usage, crash_reports).await;
+        idle_compaction_enabled() => ok(crate::settings::idle_compaction_enabled().await);
+        set_idle_compaction(enabled: bool) => crate::settings::set_idle_compaction(enabled).await;
         track_active_day() => ok(crate::analytics::track_active_day());
         // The panel opening, which nothing else reaches the server for; counted
         // by `island_used` off the connection, so the call itself does nothing.

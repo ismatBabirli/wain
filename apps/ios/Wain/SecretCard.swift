@@ -779,6 +779,8 @@ struct SecretLine: View {
                 .foregroundStyle(Theme.tertiary)
                 .lineLimit(cut.outcome == "resumed" ? 1 : nil)
                 .frame(maxWidth: .infinity, alignment: .leading)
+        } else if case .contextCompacted(let pre, let post, let saved, let reason) = event.payload {
+            CompactionLine(preTokens: pre, postTokens: post, saved: saved, reason: reason)
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: login ? "rectangle.portrait.and.arrow.right" : "key.fill").imageScale(.small)
@@ -872,6 +874,69 @@ struct SecretLine: View {
             }
         }
     }
+}
+
+/// A settled compaction (#515): why Wain compacted, and the counts it took
+/// the chat from and to, where the harness reported both. A manual
+/// `/compact` keeps the plainer line the desktop draws.
+struct CompactionLine: View {
+    let preTokens: Int64?
+    let postTokens: Int64?
+    let saved: Int64?
+    let reason: String?
+
+    private var label: String {
+        switch reason {
+        case "idle": "Compacted while idle"
+        case "before_sending": "Compacted before sending"
+        default: "Compacted"
+        }
+    }
+
+    private var counts: String? {
+        if reason != nil, let pre = preTokens, let post = postTokens {
+            return "\(compactTokens(pre)) → \(compactTokens(post))"
+        }
+        if reason == nil, let saved, saved > 0 {
+            return "Saved \(compactTokens(saved)) tokens"
+        }
+        return nil
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+            Text(label)
+                .font(Theme.Font.footnoteMedium)
+                .foregroundStyle(Theme.text)
+            if let counts {
+                if reason != nil {
+                    Text("·").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                }
+                Text(counts).font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    /// The counts as full numbers, where both are drawn.
+    private var accessibilityText: String {
+        if reason != nil, let pre = preTokens, let post = postTokens {
+            return "\(label). \(pre.formatted()) tokens to \(post.formatted()) tokens."
+        }
+        return label
+    }
+}
+
+/// `152K`, the board's shorthand; the full counts ride the accessibility label.
+func compactTokens(_ n: Int64) -> String {
+    if n < 1_000 { return "\(n)" }
+    if n < 1_000_000 {
+        let v = Double(n) / 1_000
+        return (v.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(v))K" : String(format: "%.1fK", v))
+    }
+    let v = Double(n) / 1_000_000
+    return (v.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(v))M" : String(format: "%.1fM", v))
 }
 
 // MARK: Settings

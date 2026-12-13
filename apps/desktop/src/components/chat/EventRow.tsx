@@ -481,6 +481,43 @@ export default function EventRow({
         payload.preTokens != null && payload.postTokens != null
           ? payload.preTokens - payload.postTokens
           : null;
+      // Wain's own automatic compactions say why (#515); a manual `/compact`
+      // and a harness auto-compaction carry no reason and keep the row below.
+      const reason =
+        payload.reason === "idle"
+          ? "Compacted while idle"
+          : payload.reason === "before_sending"
+            ? "Compacted before sending"
+            : null;
+      // The board's shorthand is an uppercase K; the shared formatter's is not.
+      const counts =
+        payload.preTokens != null && payload.postTokens != null
+          ? `${compactTokens(payload.preTokens).replace(/k$/, "K")} → ${compactTokens(payload.postTokens).replace(/k$/, "K")}`
+          : null;
+
+      if (reason) {
+        // The counts read as full numbers, not the drawn shorthand.
+        const spoken = counts
+          ? `${reason}. ${payload.preTokens!.toLocaleString("en-US")} tokens to ${payload.postTokens!.toLocaleString("en-US")} tokens.`
+          : `${reason}.`;
+        return (
+          <div className="flex w-full items-center gap-2 text-chat" aria-label={spoken}>
+            <span aria-hidden className="shrink-0 font-medium text-foreground">
+              {reason}
+            </span>
+            {counts && (
+              <>
+                <span aria-hidden className="shrink-0 text-muted-foreground">
+                  ·
+                </span>
+                <span aria-hidden className="min-w-0 truncate text-muted-foreground">
+                  {counts}
+                </span>
+              </>
+            )}
+          </div>
+        );
+      }
 
       return (
         <div className="flex w-full items-center gap-2 text-chat">

@@ -35,6 +35,7 @@ import { setAgentEnabled, useEnabledAgents } from "@/hooks/useEnabledAgents";
 import { setAutoUpdateAgents, useAgentUpdates } from "@/hooks/useAgentUpdates";
 import SettingRow from "@/components/settings/SettingRow";
 import BotAutoMerge from "@/components/settings/BotAutoMerge";
+import IdleCompactionSettings from "@/components/settings/IdleCompactionSettings";
 import { AddRow, CardRow, IconTile, Note, Notes, SettingsCard, SettingsSection } from "@/components/settings/SettingsCard";
 import { Switch } from "@/components/ui/switch";
 import { onFocusChange } from "@/lib/focus";
@@ -647,6 +648,7 @@ export default function AccountsSettings({
 
   return (
     <div className="flex flex-col gap-4">
+      {!only && <IdleCompactionSettings />}
       {/* No preamble about the logins. A paragraph here explained *Wain's*
           constraints — which CLI can be driven headlessly and which cannot — to
           a reader who came to see which account they are on. Both facts are
