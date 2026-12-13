@@ -208,8 +208,13 @@ final class Connection {
             }
             // The saved address may be a previous provider's, already gone:
             // the relay name this token derives is tried at once, and only
-            // its welcome adopts it (above) (#423).
-            if !triedDerived, via == nil, migratable(url), let derived = derivedRelayURL(token: token),
+            // its welcome adopts it (above) (#423). A derived dial that
+            // answered nothing puts the saved address back first, so no
+            // later retry is stranded on the derived name.
+            if let original = pendingOriginal {
+                pendingOriginal = nil
+                url = original
+            } else if !triedDerived, via == nil, migratable(url), let derived = derivedRelayURL(token: token),
                derived.lowercased() != url.lowercased() {
                 triedDerived = true
                 pendingOriginal = url
@@ -222,7 +227,10 @@ final class Connection {
             attempt += 1
             onState(.waiting(problem, until: Date().addingTimeInterval(wait)))
             try? await Task.sleep(for: .seconds(wait))
-            if gen == generation { connect() }
+            if gen == generation {
+                triedDerived = false
+                connect()
+            }
         }
     }
 

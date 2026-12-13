@@ -284,12 +284,21 @@ impl Files {
 
     /// Ed25519: the server's identity, its id being this key hashed. A
     /// seeded first making stores the raw seed — 32 bytes, where a random
-    /// identity's PKCS#8 is 48 — and reloads from it; either way it is kept
-    /// on disk, so rotating the token afterwards never moves the address.
+    /// identity's PKCS#8 is 48 — and reloads from it. A seeded identity
+    /// follows its token: where the stored seed is no longer the current
+    /// token's, it is remade from the current one, so a rotated-out token's
+    /// holder cannot keep signing as this server. The address moves, which
+    /// a rotation already forces every client through.
     fn identity(&self) -> Result<ring::signature::Ed25519KeyPair> {
         use ring::signature::KeyPair;
         let path = self.dir.join("identity.pk8");
         let bytes = match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() == 32 && self.seed.is_some_and(|seed| seed[..] != bytes[..]) => {
+                let seed = self.seed.expect("some, checked above").to_vec();
+                let _ = std::fs::remove_file(self.cert_path());
+                store::write_private_atomic(&path, &seed).with_context(|| format!("could not write {}", path.display()))?;
+                seed
+            }
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(&self.dir)?;
@@ -794,6 +803,15 @@ mod tests {
         assert_eq!(made.public_key().as_ref(), pair.public_key().as_ref());
         let again = Files::at(dir.clone(), None).identity().unwrap();
         assert_eq!(again.public_key().as_ref(), pair.public_key().as_ref(), "kept on disk, seed or none");
+        // A rotated token remakes the seeded identity: the old holder's key
+        // signs as this server no longer, and its certificate is dropped.
+        std::fs::write(dir.join("cert.pem"), "stale").unwrap();
+        let rotated_seed = wain_relay::identity_seed(&"b".repeat(64));
+        let rotated = Files::at(dir.clone(), Some(rotated_seed)).identity().unwrap();
+        let rotated_pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&rotated_seed).unwrap();
+        assert_eq!(rotated.public_key().as_ref(), rotated_pair.public_key().as_ref());
+        assert_ne!(rotated.public_key().as_ref(), pair.public_key().as_ref());
+        assert!(!dir.join("cert.pem").exists(), "the old name's certificate goes with it");
         let _ = std::fs::remove_dir_all(dir);
     }
 

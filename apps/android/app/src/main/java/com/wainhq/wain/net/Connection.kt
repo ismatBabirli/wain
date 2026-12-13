@@ -300,8 +300,14 @@ class Connection(
         }
         // The saved address may be a previous provider's, already gone: the
         // relay name this token derives is tried at once, and only its
-        // welcome adopts it (above) (#423).
-        if (!triedDerived && via == null && migratable(url)) {
+        // welcome adopts it (above) (#423). A derived dial that answered
+        // nothing puts the saved address back first, so no later retry is
+        // stranded on the derived name.
+        val original = pendingOriginal
+        if (original != null) {
+            pendingOriginal = null
+            url = original
+        } else if (!triedDerived && via == null && migratable(url)) {
             val derived = derivedRelayUrl(token)
             if (derived != null && derived.lowercase() != url.lowercase()) {
                 triedDerived = true
@@ -317,7 +323,10 @@ class Connection(
         onState(ConnState.Waiting(problem, System.currentTimeMillis() + (wait * 1000).toLong()))
         scope.launch {
             delay((wait * 1000).toLong())
-            if (gen == generation) connect()
+            if (gen == generation) {
+                triedDerived = false
+                connect()
+            }
         }
     }
 

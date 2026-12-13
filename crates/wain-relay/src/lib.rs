@@ -132,7 +132,9 @@ pub const DEFAULT_ZONE: &str = "relay.wainhq.com";
 /// The Ed25519 seed a server derives from its serve token when it has no
 /// relay identity yet: SHA-256 of `wain-relay-identity-v1\0` and the token.
 /// Whoever holds the token can recompute it, and the token already admits
-/// them to the whole server, so the derivation exposes nothing new. It is
+/// them to the whole server, so while it is current the derivation exposes
+/// nothing new; a server remakes a seeded identity when its token rotates,
+/// so a revoked holder derives a key the server no longer signs with. It is
 /// what lets a client whose saved address is the old tunnel's — already
 /// unreachable — compute the server's relay hostname from the token it
 /// holds and move its saved address there (#423).
