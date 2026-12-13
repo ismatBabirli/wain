@@ -617,7 +617,13 @@ impl BridgeState {
                                         status.send_modify(|s| s.url = Some(address.clone()));
                                     }
                                     Ok(Err(e)) => self.log(&format!("certificate refused: {e:#}")),
-                                    Err(_) => self.log("certificate install timed out"),
+                                    Err(_) => {
+                                        self.log("certificate install timed out");
+                                        // The blocking install may still land it and serve
+                                        // visitors; look again soon and publish the
+                                        // address then, rather than at the renew tick.
+                                        cert_retry = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                                    }
                                 }
                             }
                             Ok(Control::CertificateError { reason }) => {
@@ -657,6 +663,10 @@ impl BridgeState {
                     cert_retry = None;
                     if !certifying && self.needs_certificate(&hostname).await {
                         certifying = self.certify(&hostname, &control_tx);
+                    } else if status.borrow().url.is_none() && !self.needs_certificate(&hostname).await {
+                        // A timed-out install that landed late: visitors are
+                        // served again, so the address goes out now.
+                        status.send_modify(|s| s.url = Some(address.clone()));
                     }
                 }
             }
