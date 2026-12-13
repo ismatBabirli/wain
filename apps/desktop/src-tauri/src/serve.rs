@@ -64,7 +64,10 @@ use tokio_tungstenite::tungstenite::{
 /// is read. Bump it when a change would leave the other side doing the wrong
 /// thing without saying so — the rule `wain_proto::PROTOCOL_VERSION` follows.
 /// The frontend states it again in `transport.ts`.
-pub const PROTOCOL: u32 = 1;
+/// v2 (#515): `ContextCompacted.reason` and the idle-compaction settings
+/// commands — a v1 client would draw an automatic compaction with no reason
+/// and could not flip the switch, which is the wrong thing said silently.
+pub const PROTOCOL: u32 = 2;
 
 /// Frames shorter than this go out as text even to a client that asked for
 /// deflate: an event or a short reply saves too little to be worth the CPU.
@@ -2678,6 +2681,8 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         track_js_error(name: String, rejection: bool, frames: Vec<String>) => ok(crate::track_js_error(name, rejection, frames));
         privacy_settings() => ok(crate::analytics::privacy_settings().await);
         set_privacy_settings(usage: bool, crash_reports: bool) => crate::analytics::set_privacy_settings(usage, crash_reports).await;
+        idle_compaction_enabled() => ok(crate::settings::idle_compaction_enabled().await);
+        set_idle_compaction(enabled: bool) => crate::settings::set_idle_compaction(enabled).await;
         track_active_day() => ok(crate::analytics::track_active_day());
         // The panel opening, which nothing else reaches the server for; counted
         // by `island_used` off the connection, so the call itself does nothing.

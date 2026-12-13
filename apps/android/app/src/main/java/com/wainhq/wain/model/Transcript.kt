@@ -89,6 +89,8 @@ sealed interface Item {
         val signedIn: String? = null,
         /** A harness notice a Wain line rides on (#420's unenforced-stance warning). */
         val notice: String? = null,
+        /** A settled compaction (#515): why Wain compacted, and its counts. */
+        val compacted: Payload.ContextCompacted? = null,
     ) : Item
 
     /** Moves whenever the row grows: a group keeps its first call's id but gains calls. */
@@ -346,6 +348,10 @@ fun buildTurns(events: List<AgentEvent>, busy: Boolean): List<Turn> {
             is Payload.Notice -> {
                 ensureTurn(e)
                 secret(Item.Secret(e.id, null, notice = p.text))
+            }
+            is Payload.ContextCompacted -> {
+                ensureTurn(e)
+                secret(Item.Secret(e.id, null, compacted = p))
             }
             is Payload.AssistantText -> if (p.text.isNotBlank()) {
                 ensureTurn(e)

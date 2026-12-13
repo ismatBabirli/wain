@@ -100,6 +100,7 @@ import com.wainhq.wain.model.secretCardReady
 import com.wainhq.wain.model.secretReply
 import com.wainhq.wain.store.Store
 import com.wainhq.wain.wire.Bot
+import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.RestartCut
 import com.wainhq.wain.wire.SecretAnswer
 import com.wainhq.wain.wire.SecretRequest
@@ -825,6 +826,7 @@ fun SecretItemLine(item: Item.Secret) {
     val store = LocalStore.current
     val key = LocalCallSession.current
     item.notice?.let { return Text(it, style = lineStyle) }
+    item.compacted?.let { return CompactionLine(it) }
     item.restart?.let { return RestartLine(it) }
     item.cloudLost?.let { return CloudLostLine(it) }
     item.signedIn?.let { return SignedInLine(it) }
@@ -862,6 +864,53 @@ fun SecretAnswerLine(answer: SecretAnswer, server: String?) {
         }
         Text(said, style = lineStyle)
         party?.let { PartyChip(it) }
+    }
+}
+
+/** `152K`: the board's shorthand; the full counts ride the accessibility label. */
+internal fun compactTokens(n: Long): String = when {
+    n < 1_000 -> "$n"
+    n < 1_000_000 -> {
+        val v = n / 1_000.0
+        if (v % 1.0 == 0.0) "${v.toLong()}K" else String.format("%.1fK", v)
+    }
+    else -> {
+        val v = n / 1_000_000.0
+        if (v % 1.0 == 0.0) "${v.toLong()}M" else String.format("%.1fM", v)
+    }
+}
+
+/** A settled compaction (#515): why Wain compacted, and the counts where the harness reported both. */
+@Composable
+fun CompactionLine(compacted: Payload.ContextCompacted) {
+    val label = when (compacted.reason) {
+        "idle" -> "Compacted while idle"
+        "before_sending" -> "Compacted before sending"
+        else -> "Compacted"
+    }
+    val counts = if (compacted.reason != null && compacted.preTokens != null && compacted.postTokens != null) {
+        "${compactTokens(compacted.preTokens)} → ${compactTokens(compacted.postTokens)}"
+    } else if (compacted.reason == null && (compacted.saved ?: 0) > 0) {
+        "Saved ${compactTokens(compacted.saved!!)} tokens"
+    } else null
+    val spoken = if (compacted.reason != null && compacted.preTokens != null && compacted.postTokens != null) {
+        val format = java.text.NumberFormat.getInstance(java.util.Locale.US)
+        "$label. ${format.format(compacted.preTokens)} tokens to ${format.format(compacted.postTokens)} tokens."
+    } else {
+        label
+    }
+    Row(
+        Modifier.semantics(mergeDescendants = true) { contentDescription = spoken },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(label, style = Wain.Font.footnote.copy(fontWeight = FontWeight.Medium, color = Wain.text))
+        if (counts != null) {
+            if (compacted.reason != null) {
+                Text("·", style = Wain.Font.footnote.copy(color = Wain.secondary))
+            }
+            Text(counts, style = Wain.Font.footnote.copy(color = Wain.secondary))
+        }
     }
 }
 

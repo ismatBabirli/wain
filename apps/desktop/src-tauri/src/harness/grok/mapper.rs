@@ -386,6 +386,7 @@ impl Mapper {
                     pre_tokens: tokens_before,
                     post_tokens: tokens_after,
                     duration_ms: None,
+                    reason: None,
                 })]
             }
 

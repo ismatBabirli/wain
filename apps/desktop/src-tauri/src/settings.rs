@@ -83,6 +83,11 @@ pub struct AppSettings {
     /// webview open, on whichever machine owns the files.
     #[serde(default)]
     pub cleanup: crate::cleanup::CleanupSettings,
+    /// Whether idle chats compact automatically before their prompt cache
+    /// expires (#515). On unless turned off. Here because the server acts on
+    /// it with no webview open, on whichever machine owns the chat.
+    #[serde(default = "enabled_by_default")]
+    pub idle_compaction_enabled: bool,
 }
 
 /// The transcription picks. Model and device mean "not chosen" when absent.
@@ -141,8 +146,22 @@ impl Default for AppSettings {
             share_machines: false,
             wain_cloud: false,
             cleanup: crate::cleanup::CleanupSettings::default(),
+            idle_compaction_enabled: enabled_by_default(),
         }
     }
+}
+
+/// Whether automatic idle compaction is on (#515): the stored switch,
+/// on by default.
+pub async fn idle_compaction_enabled() -> bool {
+    read().await.idle_compaction_enabled
+}
+
+/// Saves the automatic idle compaction switch and answers what is stored.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn set_idle_compaction(enabled: bool) -> std::result::Result<bool, String> {
+    let saved = update(|s| s.idle_compaction_enabled = enabled).await.map_err(|e| format!("{e:#}"))?;
+    Ok(saved.idle_compaction_enabled)
 }
 
 /// Reads `settings.json`, any failure reading as the defaults.
@@ -323,6 +342,7 @@ mod tests {
             share_machines: true,
             wain_cloud: true,
             cleanup: crate::cleanup::CleanupSettings { auto: true, retention_days: 29 },
+            idle_compaction_enabled: false,
         };
 
         write_to(&dir, &off).await.unwrap();

@@ -122,6 +122,51 @@ private fun address(url: String) = (socketUrl(url) ?: url).lowercase().trim('/')
 /** One folder however it was written: a bot's path and its chat's cwd differ by a trailing slash at most. */
 fun samePath(a: String, b: String) = a.trim('/') == b.trim('/')
 
+/** Where a compact-first send stands (#515), drawn in the dock and announced once per transition. */
+enum class CompactPhase(val text: String, val announcement: String) {
+    Compacting("Compacting before sending…", "Compacting before sending."),
+    Sending("Sending…", "Compaction complete. Sending message."),
+    Failed("Couldn’t compact. Sending with full context…", "Couldn’t compact. Sending with full context."),
+}
+
+/**
+ * One in-flight send being watched for a compact-first. `kickoffAt` is when Wain's own
+ * `/compact` prompt landed; pi closes a synthetic turn the instant its compaction starts,
+ * so a `turnCompleted` inside the grace is that close, not a failure — the desktop's
+ * `compactPhaseStep`, in Kotlin.
+ */
+data class CompactSend(val phase: CompactPhase? = null, val kickoffAtMs: Long? = null) {
+    companion object {
+        fun step(cur: CompactSend, payload: Payload, nowMs: Long): Pair<CompactSend?, CompactPhase?> = when (payload) {
+            is Payload.UserMessage -> if (payload.kickoff) {
+                if (cur.phase == null && payload.text.trim() == "/compact") {
+                    CompactSend(CompactPhase.Compacting, nowMs) to CompactPhase.Compacting
+                } else {
+                    cur to null
+                }
+            } else {
+                // The reader's own message landed: still compacting here means
+                // the failure is only knowable now.
+                null to if (cur.phase == CompactPhase.Compacting) CompactPhase.Failed else null
+            }
+            is Payload.ContextCompacted -> when (cur.phase) {
+                CompactPhase.Compacting -> CompactSend(CompactPhase.Sending, cur.kickoffAtMs) to CompactPhase.Sending
+                CompactPhase.Failed -> CompactSend(CompactPhase.Sending, cur.kickoffAtMs) to null
+                else -> cur to null
+            }
+            is Payload.TurnCompleted -> {
+                val at = cur.kickoffAtMs
+                if (cur.phase == CompactPhase.Compacting && at != null && nowMs - at >= 2_000) {
+                    CompactSend(CompactPhase.Failed, at) to CompactPhase.Failed
+                } else {
+                    cur to null
+                }
+            }
+            else -> cur to null
+        }
+    }
+}
+
 /**
  * Every server's sessions, merged, and what the phone holds about each: the iOS app's
  * `Store`, ported. Everything here is touched on the main thread.
@@ -146,6 +191,14 @@ class Store(private val context: Context) {
     val queued = mutableStateMapOf<SessionKey, List<Queued>>()
     /** Counts the phone's own sends per session: a send brings its chat back to the bottom. */
     val sends = mutableStateMapOf<SessionKey, Int>()
+    /** Compact-first phases (#515) per session, drawn in the dock while a cold send compacts first. */
+    val compactPhases = mutableStateMapOf<SessionKey, CompactPhase>()
+    /** Sends being watched for a compact-first, marked before `send_msg` and walked by `apply`. */
+    private val compactSends = mutableMapOf<SessionKey, CompactSend>()
+    /** The latest compact-first announcement, keyed by a counter so a repeat still speaks. */
+    var compactAnnouncement by mutableStateOf<Pair<Int, String>?>(null)
+        private set
+    private var compactAnnouncementId = 0
     /** Counts `session_changed` per session, so a send can tell whether the server already spoke for it. */
     private val announced = mutableMapOf<SessionKey, Int>()
     internal val declaredBotSpaces = mutableStateMapOf<String, List<String>>()
@@ -1479,6 +1532,9 @@ class Store(private val context: Context) {
                     check(saveCloudReply(key, it.copy(phase = phase, attempted = true))) { "Couldn’t save your draft." }
                 }
             }
+            // Watched from here (#515): a cold chat compacts before this
+            // prompt goes out, and `apply` narrates that wait.
+            if (messageId == null) compactSends[key] = CompactSend()
             val reply = c.call(
                 "send_msg",
                 jsonOf(
@@ -1515,8 +1571,14 @@ class Store(private val context: Context) {
                 }
             }
             sends[key] = (sends[key] ?: 0) + 1
+            // A warm send never showed a phase: its watch ends here. One
+            // that showed Compacting keeps its watch until `apply` sees the
+            // reader's own message land.
+            if (compactSends[key]?.phase == null) compactSends.remove(key)
             true
         } catch (e: Exception) {
+            compactSends.remove(key)
+            compactPhases.remove(key)
             if (messageId != null) cloud.replies[key]?.takeIf { it.id == messageId }?.let {
                 val proof = if (it.attempted == true && e !is kotlinx.coroutines.CancellationException) {
                     try { cloudRecoveryStatus(key, messageId) }
@@ -1787,6 +1849,23 @@ class Store(private val context: Context) {
 
     private fun apply(key: SessionKey, e: AgentEvent) {
         notice(key)
+        // Compact-first (#515): walk a send of the reader's own through its
+        // compaction. The watch is marked only around that send, so a timer
+        // compaction nobody waits on never enters here.
+        compactSends[key]?.let { watched ->
+            val (next, announcement) = CompactSend.step(watched, e.payload, System.currentTimeMillis())
+            if (announcement != null) {
+                compactAnnouncementId += 1
+                compactAnnouncement = compactAnnouncementId to announcement.announcement
+            }
+            if (next != null) {
+                compactSends[key] = next
+                next.phase?.let { compactPhases[key] = it }
+            } else {
+                compactSends.remove(key)
+                compactPhases.remove(key)
+            }
+        }
         when (val p = e.payload) {
             is Payload.PermissionRequested, is Payload.QuestionsAsked ->
                 if (asks[key].orEmpty().none { it.payload.askId == p.askId }) asks[key] = asks[key].orEmpty() + e

@@ -79,6 +79,8 @@ struct SettingsView: View {
 
                     autoMerge
 
+                    IdleCompactionGroup()
+
                     RowGroup {
                         SettingsRow("Version", value: version, trailing: nil)
                         RowDivider()
@@ -1044,6 +1046,51 @@ private struct KindSwitch: View {
         }
         .padding(.leading, Theme.Space.l).padding(.trailing, 14).padding(.vertical, Theme.Space.m)
         .accessibilityIdentifier("notify.\(label)")
+    }
+}
+
+// MARK: Chats
+
+/// Automatic idle compaction (#515), on by default: the server's stored
+/// switch, read and written on the first connected server — the machine
+/// running the chats decides, so this phone only flips it there. Drawn from
+/// what the server answers, never optimistically; hidden until a server can
+/// be asked, rather than drawn guessing either way.
+private struct IdleCompactionGroup: View {
+    @Environment(Store.self) private var store
+    @State private var on: Bool?
+
+    private var server: UUID? {
+        store.live.first { store.connection($0.id) != nil }?.id
+    }
+
+    var body: some View {
+        Group {
+            if server != nil {
+                VStack(alignment: .leading, spacing: Theme.Space.s) {
+                    GroupLabel("Chats")
+                    RowGroup {
+                        switchRow("Automatic idle compaction",
+                                  detail: "Shortens long idle chats to lower the cost of your next message.",
+                                  Binding(get: { on ?? true }, set: { set($0) }))
+                            .disabled(on == nil)
+                    }
+                }
+            }
+        }
+        .task(id: server) {
+            guard let server, on == nil else { return }
+            on = try? await store.call(server, "idle_compaction_enabled", as: Bool.self)
+        }
+    }
+
+    private func set(_ value: Bool) {
+        guard let server else { return }
+        Task {
+            if let said: Bool = try? await store.call(server, "set_idle_compaction", ["enabled": .bool(value)]) {
+                on = said
+            }
+        }
     }
 }
 

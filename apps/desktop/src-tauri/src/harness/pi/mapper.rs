@@ -506,6 +506,7 @@ impl Mapper {
                     // pi times no compaction. Absent rather than zero, which the
                     // UI would draw as one that took no time at all.
                     duration_ms: None,
+                    reason: None,
                 })]
             }
 
@@ -1423,6 +1424,7 @@ mod tests {
                 pre_tokens: Some(120000),
                 post_tokens: Some(18000),
                 duration_ms: None,
+                reason: None,
             } if reason == "threshold"
         ));
     }

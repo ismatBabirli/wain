@@ -3,6 +3,7 @@ import Foundation
 import Network
 import Observation
 import Security
+import UIKit
 
 struct Server: Codable, Identifiable, Hashable {
     let id: UUID
@@ -63,6 +64,68 @@ func samePath(_ a: String, _ b: String) -> Bool {
     a.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == b.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 }
 
+/// Where a compact-first send stands (#515), drawn in the dock and announced
+/// once per transition; focus never moves.
+enum CompactPhase {
+    case compacting, sending, failed
+
+    var text: String {
+        switch self {
+        case .compacting: "Compacting before sending…"
+        case .sending: "Sending…"
+        case .failed: "Couldn’t compact. Sending with full context…"
+        }
+    }
+
+    var announcement: String {
+        switch self {
+        case .compacting: "Compacting before sending."
+        case .sending: "Compaction complete. Sending message."
+        case .failed: "Couldn’t compact. Sending with full context."
+        }
+    }
+}
+
+/// One in-flight send being watched for a compact-first. `kickoffAt` is when
+/// Wain's own `/compact` prompt landed; pi closes a synthetic turn the
+/// instant its compaction starts, so a `turnCompleted` inside the grace is
+/// that close, not a failure — the desktop's `compactPhaseStep`, in Swift.
+struct CompactSend {
+    var phase: CompactPhase?
+    var kickoffAt: Date?
+
+    static func step(_ cur: CompactSend, _ payload: Payload, now: Date) -> (next: CompactSend?, announcement: CompactPhase?) {
+        switch payload {
+        case .userMessage(let text, _, _, _, _, let kickoff, _):
+            if kickoff {
+                if cur.phase == nil, text.trimmingCharacters(in: .whitespacesAndNewlines) == "/compact" {
+                    return (CompactSend(phase: .compacting, kickoffAt: now), .compacting)
+                }
+                return (cur, nil)
+            }
+            // The reader's own message landed: still compacting here means
+            // the failure is only knowable now.
+            return (nil, cur.phase == .compacting ? .failed : nil)
+        case .contextCompacted:
+            if cur.phase == .compacting {
+                return (CompactSend(phase: .sending, kickoffAt: cur.kickoffAt), .sending)
+            }
+            if cur.phase == .failed {
+                return (CompactSend(phase: .sending, kickoffAt: cur.kickoffAt), nil)
+            }
+            return (cur, nil)
+        case .turnCompleted:
+            if cur.phase == .compacting, let kickoffAt = cur.kickoffAt,
+               now.timeIntervalSince(kickoffAt) >= 2 {
+                return (CompactSend(phase: .failed, kickoffAt: cur.kickoffAt), .failed)
+            }
+            return (cur, nil)
+        default:
+            return (cur, nil)
+        }
+    }
+}
+
 /// Every server's sessions, merged, and what the phone holds about each.
 @MainActor @Observable
 final class Store {
@@ -80,6 +143,13 @@ final class Store {
     @ObservationIgnored private var cancelling: Set<SessionKey> = []
     /// Counts the phone's own sends per session: a send brings its chat back to the bottom.
     private(set) var sends: [SessionKey: Int] = [:]
+    /// Compact-first phases (#515) per session, drawn in the dock while a
+    /// cold send compacts before its prompt goes out.
+    private(set) var compactPhases: [SessionKey: CompactPhase] = [:]
+    /// Sends being watched for a compact-first, marked before `send_msg` and
+    /// walked by `apply`; cleared when the reader's own message lands or the
+    /// send fails.
+    @ObservationIgnored private var compactSends: [SessionKey: CompactSend] = [:]
     private(set) var boatAlerts: [BoatAlert] = [] { didSet { boatChanged() } }
     private var declaredBotSpaces: [UUID: [String]] = [:]
     private(set) var projects: [UUID: [Project]] = [:] { didSet { keepList() } }
@@ -1937,6 +2007,9 @@ final class Store {
                 reply.attempted = true
                 cloud.saveReply(key, reply)
             }
+            // Watched from here (#515): a cold chat compacts before this
+            // prompt goes out, and `apply` narrates that wait.
+            if !isNew, messageId == nil { compactSends[to] = CompactSend() }
             let outcome: SendOutcome = try await c.call("send_msg", picks.merging([
                 "sessionId": .string(to.id),
                 "prompt": .string(text),
@@ -1965,8 +2038,14 @@ final class Store {
                 cloud.updateQueuedReply(key, id: messageId, reply: reply)
             }
             sends[to, default: 0] += 1
+            // A warm send never showed a phase: its watch ends here. One
+            // that showed `compacting` keeps its watch until `apply` sees
+            // the reader's own message land.
+            if compactSends[to]?.phase == nil { compactSends[to] = nil }
             return to
         } catch {
+            compactSends[key] = nil
+            compactPhases[key] = nil
             if let messageId, var reply = cloud.replies[key], reply.id == messageId {
                 if reply.attempted == true {
                     let proof = try? await cloudRecoveryStatus(key, messageId)
@@ -2341,6 +2420,22 @@ final class Store {
 
     private func apply(_ key: SessionKey, _ e: AgentEvent) {
         notice(key)
+        // Compact-first (#515): walk a send of the reader's own through its
+        // compaction. The watch is marked only around that send, so a timer
+        // compaction nobody waits on never enters here.
+        if let watched = compactSends[key] {
+            let (next, announcement) = CompactSend.step(watched, e.payload, now: Date())
+            if let announcement {
+                UIAccessibility.post(notification: .announcement, argument: announcement.announcement)
+            }
+            if let next {
+                compactSends[key] = next
+                if let phase = next.phase { compactPhases[key] = phase }
+            } else {
+                compactSends[key] = nil
+                compactPhases[key] = nil
+            }
+        }
         switch e.payload {
         case .permissionRequested, .questionsAsked:
             if !(asks[key]?.contains { $0.payload.askId == e.payload.askId } ?? false) {

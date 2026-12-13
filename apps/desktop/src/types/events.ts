@@ -558,7 +558,15 @@ message: string | null, } | { "type": "context_compacted",
 /**
  * `manual` or `auto`.
  */
-trigger: string | null, preTokens: number | null, postTokens: number | null, durationMs: number | null, } | { "type": "error", source: ErrorSource, message: string, fatal: boolean, } | { "type": "unrecognized" };
+trigger: string | null, preTokens: number | null, postTokens: number | null, durationMs: number | null,
+/**
+ * Why Wain compacted: `idle` for the cache-expiry timer,
+ * `before_sending` for compact-first on a cold send (#515). Stamped
+ * by the session layer, which alone knew the send was Wain's; `None`
+ * for a manual `/compact`, a harness auto-compaction, and every log
+ * written before the field existed.
+ */
+reason?: string | null, } | { "type": "error", source: ErrorSource, message: string, fatal: boolean, } | { "type": "unrecognized" };
 
 export type AgentState = "typing" | "running" | "waiting_for_user";
 
@@ -658,7 +666,13 @@ wainCloud: boolean,
  * an unused worktree keeps. Here because the server acts on it with no
  * webview open, on whichever machine owns the files.
  */
-cleanup: CleanupSettings, };
+cleanup: CleanupSettings,
+/**
+ * Whether idle chats compact automatically before their prompt cache
+ * expires (#515). On unless turned off. Here because the server acts on
+ * it with no webview open, on whichever machine owns the chat.
+ */
+idleCompactionEnabled: boolean, };
 
 /**
  * Permission stance a session *runs under*, in roughly increasing order of
