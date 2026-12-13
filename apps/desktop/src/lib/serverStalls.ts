@@ -98,7 +98,9 @@ export function serverCard(card: BotStalls | undefined, rows: readonly CrewRow[]
   // row carrying a need stays, as the server's own judge keeps it.
   const tasks = new Set([...held.keys(), ...(card?.judged ?? []), ...(card?.rows ?? []).map((r) => r.item.sessionId)]);
   return (card?.rows ?? []).flatMap((r): Stall[] => {
-    if (r.kind === "ready" && tasks.has(r.item.parentSessionId ?? "")) return [];
+    // The tree parent: a settled parent's subtask hangs under its adopter.
+    const tp = r.item.parentSessionId && tasks.has(r.item.parentSessionId) ? r.item.parentSessionId : (r.item.adoptedBy ?? r.item.parentSessionId);
+    if (r.kind === "ready" && tp && tasks.has(tp)) return [];
     const own = held.get(r.item.sessionId);
     if (waiting.has(r.item.sessionId)) return [];
     if (own && (own.item.modified !== r.item.modified || own.busy || own.asking)) return [];

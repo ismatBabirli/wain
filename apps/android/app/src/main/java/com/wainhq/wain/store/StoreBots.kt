@@ -336,7 +336,7 @@ fun Store.judgedStalls(server: String, botId: String, tasks: List<SessionKey>, n
     // own judge keeps it.
     val parents = listed + known + card?.rows.orEmpty().map { it.item.sessionId }
     val judged = card?.rows.orEmpty().mapNotNull { r ->
-        if (r.kind == "ready" && r.item.parentSessionId in parents) return@mapNotNull null
+        if (r.kind == "ready" && com.wainhq.wain.model.treeParent(r.item) { it in parents } in parents) return@mapNotNull null
         val key = tasks.firstOrNull { it.id == r.item.sessionId } ?: items.keys.firstOrNull { it.id == r.item.sessionId }
         val own = key?.let { items[it] }
         // A PR its task put away judges as no PR, as the server now does (#451).
@@ -366,7 +366,7 @@ fun Store.stalls(tasks: List<SessionKey>, now: Long = System.currentTimeMillis()
         val touched = parseDate(item.modified) ?: return@mapNotNull null
         if (now - touched < STALL_AFTER_MS) return@mapNotNull null
         val pr = taskPr(key, item)
-        val isSubtask = item.parentSessionId in listed
+        val isSubtask = com.wainhq.wain.model.treeParent(item) { it in listed } in listed
         val currentNeed = item.need?.let { n ->
             n.text.isNotBlank() && parseDate(n.at)?.let { at -> at >= touched } == true
         } == true

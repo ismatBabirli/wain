@@ -394,7 +394,7 @@ fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -
         // on the reader, so it draws no card row and its bot hears of nothing
         // but a fix to a PR of its own. Nudged idle, it woke its task to say
         // nothing.
-        let parent = item.parent_session_id.as_deref().and_then(|p| by_id.get(p)).copied();
+        let parent = tree_parent(item, &ids).and_then(|p| by_id.get(p)).copied();
         // A PR this task put away judges as no PR: its host holds the mark,
         // but no ready row or fix nudge may ride on it (#451). `facts.pr`
         // itself stays raw for merge settlement, which is not a mark.
@@ -1135,8 +1135,9 @@ async fn pass(sink: &Sink) {
         // The bot hears of a shared PR's merge once, from the task that owns it.
         let facts_of_task: HashMap<&str, &TaskFacts> =
             judged.iter().map(|j| (j.facts.item.session_id.as_str(), j.facts)).collect();
+        let judged_ids: HashSet<&str> = facts_of_task.keys().copied().collect();
         for j in &judged {
-            let parent = j.facts.item.parent_session_id.as_deref().and_then(|p| facts_of_task.get(p)).copied();
+            let parent = tree_parent(&j.facts.item, &judged_ids).and_then(|p| facts_of_task.get(p)).copied();
             if let Some(pr) = own_pr(j.facts, parent) {
                 prs.insert(&j.facts.item.session_id, pr);
             }

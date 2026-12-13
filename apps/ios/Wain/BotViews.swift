@@ -1214,7 +1214,9 @@ extension Store {
         // waiting row carrying a need stays, as the server's own judge keeps it.
         let parents = listed.union(known).union((card?.rows ?? []).map(\.item.sessionId))
         let judged: [Stall] = (card?.rows ?? []).compactMap { r in
-            if r.kind == "ready", let p = r.item.parentSessionId, parents.contains(p) { return nil }
+            // The tree parent: a settled parent's subtask hangs under its adopter.
+            let tp = (r.item.parentSessionId.flatMap { parents.contains($0) ? $0 : nil }) ?? r.item.adoptedBy ?? r.item.parentSessionId
+            if r.kind == "ready", let tp, parents.contains(tp) { return nil }
             // `tasks` already prefers a connected copy over a cached one of the same task.
             let key = tasks.first { $0.id == r.item.sessionId } ?? items.keys.first { $0.id == r.item.sessionId }
             // A PR its task put away judges as no PR, as the server now does (#451).
@@ -1243,7 +1245,8 @@ extension Store {
             guard let item = items[key], !item.busy, !isAsking(key), !inBackground(key), item.aside != true,
                   let touched = parseDate(item.modified), now.timeIntervalSince(touched) >= stallAfter else { return nil }
             let pr = taskPr(key, item)
-            let isSubtask = listed.contains(item.parentSessionId ?? "")
+            let treeParent = item.parentSessionId.flatMap { listed.contains($0) ? $0 : nil } ?? item.adoptedBy ?? item.parentSessionId
+            let isSubtask = treeParent.map { listed.contains($0) } ?? false
             let currentNeed = item.need.flatMap { n -> Bool? in
                 guard !n.text.trimmingCharacters(in: .whitespaces).isEmpty,
                       let at = parseDate(n.at), at >= touched else { return nil }
