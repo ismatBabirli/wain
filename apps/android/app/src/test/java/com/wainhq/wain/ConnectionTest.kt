@@ -2,6 +2,8 @@ package com.wainhq.wain
 
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.net.Connection
+import com.wainhq.wain.net.derivedRelayUrl
+import com.wainhq.wain.net.migratable
 import com.wainhq.wain.wire.wireJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -138,6 +140,17 @@ class ConnectionTest {
         assertTrue(frames[0].contentEquals(frame))
         assertEquals(listOf("""{"ack":7}"""), acks.toList())
         withContext(main) { c.stop() }
+    }
+
+    /** The vector the relay wire pins: sixty-four `a`s derive this hostname on every platform (#423). */
+    @Test
+    fun aTokenDerivesItsRelayHostname() {
+        assertEquals("wss://96jau16ctc5cevul.relay.wainhq.com", derivedRelayUrl("a".repeat(64)))
+        assertEquals(null, derivedRelayUrl("not-a-token"))
+        assertTrue(migratable("wss://abc.def.opentunnel.xyz"))
+        assertTrue(migratable("wss://abc.relay.wainhq.com"))
+        assertTrue(!migratable("wss://192.168.1.20:7417"))
+        assertTrue(!migratable("wss://box.example.ts.net"))
     }
 
     @Test

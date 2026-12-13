@@ -670,6 +670,14 @@ final class Store {
             if state == .connected { Task { await self.connected(s.id) } }
         }
         c.onEvent = { [weak self] name, data in self?.handle(s.id, name, data) }
+        // A proved new public address (#423) replaces the saved one in
+        // place: same row, same token, so a relaunched app dials it first.
+        c.onAddress = { [weak self] moved in
+            guard let self, s.via == nil, let i = servers.firstIndex(where: { $0.id == s.id }),
+                  address(servers[i].url) != address(moved) else { return }
+            servers[i].url = moved
+            save()
+        }
         c.onFrame = { [weak self, weak c] data in self?.browsers.frame(s.id, data, connection: c) }
         connections[s.id] = c
         if s.via == nil { awaitingShares.insert(s.id) }

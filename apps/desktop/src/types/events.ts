@@ -2623,6 +2623,12 @@ export type RemoteAccess = { on: boolean,
  */
 tailscale: boolean,
 /**
+ * The way in this address was actually reached by: `relay`, `tailscale`,
+ * or, from a server still on the old provider, `opentunnel`. Absent
+ * from one older, whose clients read it off the address's host.
+ */
+transport: string | null,
+/**
  * `wss://…`, once the relay has it attached.
  */
 address: string | null,
