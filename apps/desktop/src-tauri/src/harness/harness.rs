@@ -533,14 +533,17 @@ mod install_tests {
                 harness
             );
             // PowerShell on Windows, and nothing where the vendor publishes no
-            // installer there; the docs link below is the cure then.
+            // installer there (fx alone); the docs link below is the cure then.
+            // OpenCode's is the one long script wain_proto carries, not an
+            // `irm … | iex` line.
             #[cfg(windows)]
             assert!(
-                matches!(harness, Harness::Fx | Harness::OpenCode)
-                    == harness.install_command().is_empty()
+                matches!(harness, Harness::Fx) == harness.install_command().is_empty()
                     && (harness.install_command().is_empty()
-                        || harness.install_command().starts_with("irm https://")
-                            && harness.install_command().ends_with(".ps1 | iex")),
+                        || (harness == Harness::OpenCode
+                            && harness.install_command() == wain_proto::OPENCODE_WINDOWS_INSTALL)
+                        || (harness.install_command().starts_with("irm https://")
+                            && harness.install_command().ends_with(".ps1 | iex"))),
                 "{:?} has the wrong Windows install command",
                 harness
             );
@@ -842,28 +845,6 @@ pub struct Capabilities {
     pub fork_needs_cli: bool,
 }
 
-/// OpenCode 2 on Windows. OpenCode publishes no `install.ps1` (404), but its
-/// `install` script does this same thing under Git Bash: the newest
-/// `@opencode/cli` binary package off npm's registry (`-baseline` for a CPU
-/// without AVX2), its `opencode.exe` into `~/.opencode/bin`, which `binpath`
-/// knows. The user `PATH` gets the folder too, for the reader's own
-/// terminals. Needs nothing but PowerShell and Windows' own `tar`.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) const OPENCODE_WINDOWS_INSTALL: &str = concat!(
-    "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';",
-    "$a=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'arm64'}else{'x64'};",
-    "if($a -eq 'x64' -and -not (Add-Type -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern bool IsProcessorFeaturePresent(int f);' -Name K -Namespace OpenCodeInstall -PassThru)::IsProcessorFeaturePresent(40)){$a='x64-baseline'};",
-    "$v=(Invoke-RestMethod https://registry.npmjs.org/@opencode/cli/latest).version;",
-    "$t=Join-Path $env:TEMP \"opencode-install-$v\";New-Item -ItemType Directory -Force $t|Out-Null;",
-    "Invoke-WebRequest \"https://registry.npmjs.org/@opencode/cli-windows-$a/-/cli-windows-$a-$v.tgz\" -OutFile \"$t\\cli.tgz\";",
-    "tar -xzf \"$t\\cli.tgz\" -C $t;if($LASTEXITCODE){throw 'could not unpack OpenCode'};",
-    "$d=Join-Path $HOME '.opencode\\bin';New-Item -ItemType Directory -Force $d|Out-Null;",
-    "Move-Item -Force \"$t\\package\\bin\\opencode.exe\" \"$d\\opencode.exe\";Remove-Item -Recurse -Force $t;",
-    "$p=[Environment]::GetEnvironmentVariable('Path','User');",
-    "if(\";$p;\" -notlike \"*;$d;*\"){$n=(@($d,$p)|Where-Object{$_}) -join ';';[Environment]::SetEnvironmentVariable('Path',$n,'User')};",
-    "Write-Output \"installed OpenCode $v\"",
-);
-
 impl Harness {
     /// The one table. Exhaustive, so a harness added later is asked every
     /// question the last one was asked.
@@ -1082,7 +1063,7 @@ impl Harness {
             Harness::Codex => "irm https://chatgpt.com/codex/install.ps1 | iex",
             Harness::Pi => "irm https://pi.dev/install.ps1 | iex",
             Harness::Grok => "irm https://x.ai/cli/install.ps1 | iex",
-            Harness::OpenCode => OPENCODE_WINDOWS_INSTALL,
+            Harness::OpenCode => wain_proto::OPENCODE_WINDOWS_INSTALL,
             Harness::Fx | Harness::Other(_) => "",
         }
     }
