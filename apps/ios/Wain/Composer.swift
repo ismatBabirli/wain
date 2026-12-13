@@ -222,76 +222,87 @@ private struct MicButton: View {
     }
 }
 
-/// Under the words while dictation runs: Cancel, the microphone's level, the
-/// time so far and Done; a spinner while the words are read.
+/// Under the words while dictation runs: the orb, then Cancel, the time so
+/// far and Done; a spinner while the words are read. Starting to listen, the
+/// orb grows 76 → 120 and its light turns once about its axis (1.2s, easing
+/// out); with Reduce Motion it is simply there at 120, faded in over 150ms.
+/// Cancel closes it at once, turn or no turn.
 struct DictationStrip: View {
     @Environment(Store.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let draft: SessionKey
-    @State private var levels = Array(repeating: Float(0), count: 18)
+    @State private var starts = 0
+    @State private var grown = false
 
     var body: some View {
         let state = Dictations.shared.state(draft)
         let reading = state == .transcribing
-        HStack(spacing: Theme.Space.m) {
-            Button {
-                Dictations.shared.cancel(draft)
-                Haptic.tap()
-            } label: {
-                Image(systemName: "xmark").font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.text)
-                    .frame(width: 32, height: 32).background(Theme.raised, in: Circle())
+        let listening = state == .starting || state == .recording
+        VStack(spacing: Theme.Space.m) {
+            // The orb at rest is the mic's 76pt; open is 120pt. Reduce Motion
+            // skips the grow and the turn alike: there, faded in.
+            KeyframeAnimator(initialValue: 0.0, trigger: starts) { turn in
+                TimelineView(.animation(minimumInterval: 1 / 20, paused: state != .recording)) { _ in
+                    VoiceOrb(size: reduceMotion ? 120 : (grown ? 120 : 76),
+                             level: state == .recording ? Dictations.shared.level(draft) : 0,
+                             state: state, turn: reduceMotion ? 0 : turn)
+                }
+            } keyframes: { _ in
+                MoveKeyframe(0)
+                LinearKeyframe(-2 * .pi, duration: 1.2, timingCurve: .bezier(startControlPoint: UnitPoint(x: 0.2, y: 0.9), endControlPoint: UnitPoint(x: 0.3, y: 1)))
             }
-            .buttonStyle(RowButtonStyle())
-            .accessibilityLabel("Cancel")
+            .frame(width: reduceMotion ? 120 : (grown ? 120 : 76), height: reduceMotion ? 120 : (grown ? 120 : 76))
+            .clipShape(Circle())
+            .shadow(color: .black.opacity(0.6), radius: grown || reduceMotion ? 20 : 15, y: grown || reduceMotion ? 16 : 10)
+            .transition(reduceMotion ? .opacity.animation(.easeOut(duration: 0.15)) : .identity)
             if reading {
-                ProgressView().controlSize(.small).tint(Theme.secondary)
-                Text("Transcribing…").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
-            } else {
-                LevelMeter(levels: levels)
-            }
-            Spacer(minLength: 0)
-            if !reading {
-                TimelineView(.periodic(from: Dictations.shared.since[draft] ?? .now, by: 1)) { context in
-                    let s = Dictations.shared.since[draft].map { max(0, Int(context.date.timeIntervalSince($0))) } ?? 0
-                    Text(String(format: "%d:%02d", s / 60, s % 60))
-                        .font(Theme.Font.footnote.font.monospacedDigit()).foregroundStyle(Theme.secondary)
+                HStack(spacing: Theme.Space.s) {
+                    ProgressView().controlSize(.small).tint(Theme.secondary)
+                    Text("Transcribing…").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
                 }
             }
-            Button { Task { await Dictations.shared.stop(store, draft: draft) } } label: {
-                Image(systemName: "checkmark").font(.system(size: 14, weight: .bold)).foregroundStyle(Theme.onPrimary)
-                    .frame(width: 32, height: 32).background(Theme.primary, in: Circle())
-            }
-            .buttonStyle(RowButtonStyle())
-            .disabled(state != .recording)
-            .opacity(state == .recording ? 1 : 0.35)
-            .accessibilityLabel("Done")
-            .accessibilityIdentifier("dictationDone")
-        }
-        // The level, sampled as the orb used to read it.
-        .task(id: state == .recording) {
-            guard state == .recording else { return }
-            while !Task.isCancelled {
-                levels = Array(levels.dropFirst()) + [Dictations.shared.level(draft)]
-                try? await Task.sleep(for: .milliseconds(70))
-            }
-        }
-    }
-}
-
-/// The last moments of the microphone's level as bars, newest at the trailing end.
-private struct LevelMeter: View {
-    let levels: [Float]
-
-    var body: some View {
-        HStack(spacing: 3) {
-            ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
-                // The meter's linear peak sits low for speech, so it is lifted before it is drawn.
-                let h = 3 + 17 * CGFloat(min(1, sqrt(max(0, level)) * 1.4))
-                Capsule().fill(level > 0.02 ? Theme.text : Theme.tertiary).frame(width: 2.5, height: h)
+            HStack(spacing: Theme.Space.m) {
+                Button {
+                    Dictations.shared.cancel(draft)
+                    Haptic.tap()
+                } label: {
+                    Image(systemName: "xmark").font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.text)
+                        .frame(width: 32, height: 32).background(Theme.raised, in: Circle())
+                }
+                .buttonStyle(RowButtonStyle())
+                .accessibilityLabel("Cancel")
+                Spacer(minLength: 0)
+                if !reading {
+                    TimelineView(.periodic(from: Dictations.shared.since[draft] ?? .now, by: 1)) { context in
+                        let s = Dictations.shared.since[draft].map { max(0, Int(context.date.timeIntervalSince($0))) } ?? 0
+                        Text(String(format: "%d:%02d", s / 60, s % 60))
+                            .font(Theme.Font.footnote.font.monospacedDigit()).foregroundStyle(Theme.secondary)
+                    }
+                }
+                Button { Task { await Dictations.shared.stop(store, draft: draft) } } label: {
+                    Image(systemName: "checkmark").font(.system(size: 14, weight: .bold)).foregroundStyle(Theme.onPrimary)
+                        .frame(width: 32, height: 32).background(Theme.primary, in: Circle())
+                }
+                .buttonStyle(RowButtonStyle())
+                .disabled(state != .recording)
+                .opacity(state == .recording ? 1 : 0.35)
+                .accessibilityLabel("Done")
+                .accessibilityIdentifier("dictationDone")
             }
         }
-        .frame(height: 20)
-        .animation(.linear(duration: 0.07), value: levels)
-        .accessibilityLabel("Listening")
+        .onChange(of: listening) { _, on in
+            // The strip mounts already listening, so this also catches the
+            // starting edge in the same pass; mounting is the other edge.
+            if on {
+                starts += 1
+                if reduceMotion { grown = true } else { withAnimation(Theme.motion) { grown = true } }
+            }
+        }
+        .onAppear {
+            guard listening || state == .transcribing else { return }
+            if listening { starts += 1 }
+            if reduceMotion { grown = true } else { withAnimation(Theme.motion) { grown = true } }
+        }
     }
 }
 

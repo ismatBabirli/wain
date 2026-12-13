@@ -2,8 +2,15 @@ package com.wainhq.wain.ui
 
 import android.graphics.RuntimeShader
 import android.os.Build
+import android.provider.Settings
 import androidx.annotation.RequiresApi
-import androidx.compose.foundation.border
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -16,10 +23,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ShaderBrush
@@ -34,6 +44,9 @@ import androidx.compose.ui.unit.dp
 import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.voice.Dictation
 import com.wainhq.wain.voice.Dictations
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.exp
@@ -44,11 +57,57 @@ import kotlin.math.min
  * with a white filament through it. A wave flows along the band, swelling with the voice;
  * transcribing curls the band into an arc that orbits the rim, and stopping brings the arc home
  * before it uncurls. The Island's VoiceOrb.swift and its `prism` shader, as AGSL; a phone before
- * Android 13 has no runtime shaders and runs the same math on the CPU. Only the debug build's
- * `OrbDemoActivity` draws it since the composer replaced the docks.
+ * Android 13 has no runtime shaders and runs the same math on the CPU. The composer's
+ * [DockOrb] draws it while dictation runs; the debug build's `OrbDemoActivity` draws it alone.
+ */
+/**
+ * The composer's orb: at rest 76dp, open 120dp. Starting to listen, the light turns once about
+ * the ball's own axis as it rises, easing out; grown here rather than by the caller's
+ * animateContentSize, which clipped the full-size circle to its growing bounds and drew a
+ * square corner for the first frames. With Remove animations on: no turn and no grow — the orb
+ * is simply there at 120dp, faded in over 150ms. Cancelling closes the strip at once, turn or no turn.
  */
 @Composable
-fun VoiceOrb(size: Dp, state: Dictation, cpu: Boolean = false, level: () -> Float) {
+fun DockOrb(draft: SessionKey, size: Dp, tap: () -> Unit, modifier: Modifier = Modifier) {
+    val state = Dictations.state(draft)
+    val context = LocalContext.current
+    val reduced = remember {
+        runCatching { Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) }.getOrDefault(1f) == 0f
+    }
+    val listening by rememberUpdatedState(state == Dictation.Starting || state == Dictation.Recording)
+    val turn = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        if (reduced) return@LaunchedEffect
+        snapshotFlow { listening }.drop(1).filter { it }.collectLatest {
+            turn.snapTo(0f)
+            turn.animateTo(-2 * PI.toFloat(), tween(1200, easing = CubicBezierEasing(0.2f, 0.9f, 0.3f, 1f)))
+            turn.snapTo(0f)
+        }
+    }
+    val shown by animateDpAsState(
+        if (reduced) 120.dp else size,
+        if (reduced) tween(150) else spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = Dp.VisibilityThreshold),
+    )
+    val fade = remember { Animatable(if (reduced) 0f else 1f) }
+    LaunchedEffect(reduced) { if (reduced) fade.animateTo(1f, tween(150)) }
+    Box(
+        modifier
+            .size(shown)
+            .alpha(fade.value)
+            .shadow(if (size > 76.dp) 20.dp else 14.dp, CircleShape, ambientColor = Color.Black, spotColor = Color.Black)
+            .clip(CircleShape)
+            .clickable(remember { MutableInteractionSource() }, indication = null, role = Role.Button, onClick = tap)
+            .semantics {
+                contentDescription = "Voice"
+                stateDescription = if (state == Dictation.Recording) "Recording" else ""
+            },
+    ) {
+        VoiceOrb(shown, state, turn = { if (reduced) 0f else turn.value }) { if (state == Dictation.Recording) Dictations.level(draft) else 0f }
+    }
+}
+
+@Composable
+fun VoiceOrb(size: Dp, state: Dictation, cpu: Boolean = false, turn: () -> Float = { 0f }, level: () -> Float) {
     var frame by remember { mutableStateOf(OrbFrame()) }
     val voice by rememberUpdatedState(level)
     val current by rememberUpdatedState(state)
@@ -66,19 +125,18 @@ fun VoiceOrb(size: Dp, state: Dictation, cpu: Boolean = false, level: () -> Floa
             if (idleFor > 3) break
         }
     }
-    val sizePx = size
-    Box(
-        Modifier.size(size).drawWithCache {
-            if (Build.VERSION.SDK_INT >= 33 && !cpu) {
-                val shader = RuntimeShader(PRISM)
-                val brush = ShaderBrush(shader)
-                onDrawBehind { drawPrism(shader, brush, frame, sizePx.value) }
-            } else {
-                val cpu = CpuPrism()
-                onDrawBehind { cpu.draw(this, frame, sizePx.value) }
-            }
-        },
-    )
+    // Held across sizes, so an orb growing frame by frame never compiles its shader again.
+    val paint: DrawScope.(OrbFrame, Float, Float) -> Unit = remember(cpu) {
+        if (Build.VERSION.SDK_INT >= 33 && !cpu) {
+            val shader = RuntimeShader(PRISM)
+            val brush = ShaderBrush(shader)
+            { f, dp, t -> drawPrism(shader, brush, f, dp, t) }
+        } else {
+            val prism = CpuPrism()
+            { f, dp, t -> prism.draw(this, f, dp, t) }
+        }
+    }
+    Box(Modifier.size(size).drawBehind { paint(frame, size.value, turn()) })
 }
 
 /** One frame of an orb, every input already eased, so whatever draws it holds no state of its own. */
@@ -124,7 +182,7 @@ data class OrbFrame(
 }
 
 @RequiresApi(33)
-private fun DrawScope.drawPrism(shader: RuntimeShader, brush: ShaderBrush, f: OrbFrame, dp: Float) {
+private fun DrawScope.drawPrism(shader: RuntimeShader, brush: ShaderBrush, f: OrbFrame, dp: Float, turn: Float) {
     shader.setFloatUniform("size", this.size.width, this.size.height)
     shader.setFloatUniform("dp", dp)
     shader.setFloatUniform("t", f.t.toFloat())
@@ -133,6 +191,7 @@ private fun DrawScope.drawPrism(shader: RuntimeShader, brush: ShaderBrush, f: Or
     shader.setFloatUniform("rec", f.rec.toFloat())
     shader.setFloatUniform("spin", f.spin.toFloat())
     shader.setFloatUniform("curl", f.curl.toFloat())
+    shader.setFloatUniform("turn", turn)
     drawRect(brush)
 }
 
@@ -144,13 +203,13 @@ private class CpuPrism {
     private var bitmap: android.graphics.Bitmap? = null
     private var pixels = IntArray(0)
 
-    fun draw(scope: DrawScope, f: OrbFrame, dp: Float) {
+    fun draw(scope: DrawScope, f: OrbFrame, dp: Float, turn: Float) {
         val n = 72
         val b = bitmap ?: android.graphics.Bitmap.createBitmap(n, n, android.graphics.Bitmap.Config.ARGB_8888).also {
             bitmap = it
             pixels = IntArray(n * n)
         }
-        val u = Prism(n.toFloat(), dp, f)
+        val u = Prism(n.toFloat(), dp, f, turn)
         for (y in 0 until n) for (x in 0 until n) pixels[y * n + x] = u.pixel(x + 0.5f, y + 0.5f)
         b.setPixels(pixels, 0, n, 0, 0, n, n)
         scope.drawContext.canvas.nativeCanvas.drawBitmap(b, null,
@@ -159,7 +218,7 @@ private class CpuPrism {
 }
 
 /** `PRISM` below, line for line in Kotlin. Change one, change the other. */
-private class Prism(val side: Float, val dp: Float, val f: OrbFrame) {
+private class Prism(val side: Float, val dp: Float, val f: OrbFrame, val turn: Float) {
     private val t = f.t.toFloat()
     private val level = f.level.toFloat()
     private val energy = f.energy.toFloat()
@@ -223,10 +282,15 @@ private class Prism(val side: Float, val dp: Float, val f: OrbFrame) {
         val glint = kotlin.math.exp(-(gx * gx + gy * gy) / 0.018f) * 0.7f * small
         br += glint; bg += glint; bb += glint
 
+        var tx = ux
+        if (turn != 0f) {
+            val lat = kotlin.math.sqrt(maxOf(big * big - uy * uy, 1e-4f))
+            tx = lat * kotlin.math.sin(kotlin.math.asin((ux / lat).coerceIn(-1f, 1f)) + turn)
+        }
         val cs = kotlin.math.cos(-spin)
         val sn = kotlin.math.sin(-spin)
-        val qx = cs * ux - sn * uy
-        val qy = sn * ux + cs * uy
+        val qx = cs * tx - sn * uy
+        val qy = sn * tx + cs * uy
         val ring = 0.78f
         val mid = mix(0.06f, ring, bend)
         var x = qx
@@ -288,6 +352,7 @@ uniform float energy;
 uniform float rec;
 uniform float spin;
 uniform float curl;
+uniform float turn;
 
 float sat(float x) { return clamp(x, 0.0, 1.0); }
 float3 sat3(float3 x) { return clamp(x, 0.0, 1.0); }
@@ -337,7 +402,14 @@ half4 main(float2 pos) {
 
     float bend = smoothstep(0.0, 1.0, curl);
     float ring = 0.78;
-    float2 p = rot(uv, -spin);
+    // `turn` spins the light about the ball's vertical axis, the glass and its rim staying put:
+    // each point reads the band from where its longitude has turned to, foreshortened at the limb.
+    float2 tq = uv;
+    if (turn != 0.0) {
+        float lat = sqrt(max(R * R - uv.y * uv.y, 1e-4));
+        tq.x = lat * sin(asin(clamp(uv.x / lat, -1.0, 1.0)) + turn);
+    }
+    float2 p = rot(tq, -spin);
     float mid = mix(0.06, ring, bend);
     float x = p.x;
     float d = p.y - mid;
