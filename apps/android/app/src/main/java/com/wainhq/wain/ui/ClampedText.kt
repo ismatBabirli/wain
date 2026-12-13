@@ -18,6 +18,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -26,10 +28,10 @@ import androidx.compose.ui.unit.dp
 val LocalChatList = staticCompositionLocalOf<LazyListState?> { null }
 
 /**
- * Desktop's twenty lines measured about half a phone screen, a third is what twelve take. Still
- * longer than a prompt typed on a phone runs, so only a paste is ever collapsed.
+ * Desktop's three: the reader already knows what they wrote, so three lines are enough to say
+ * which message it was, and a long prompt no longer buries the answer it asked for.
  */
-private const val CLAMP_LINES = 12
+private const val CLAMP_LINES = 3
 
 /**
  * How long the bubble is held after its last move. `TurnView`'s 280ms `animateContentSize` grows
@@ -82,7 +84,10 @@ fun ClampedText(text: String, style: TextStyle, modifier: Modifier = Modifier) {
             // reads as a control and not as a last line the reader wrote.
             Text(
                 if (open) "Show less" else "Show more",
-                Modifier.padding(top = 4.dp).clickable(remember { MutableInteractionSource() }, null) {
+                // TalkBack announces the disclosure state; the same node toggles, so focus stays on it.
+                Modifier.padding(top = 4.dp)
+                    .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+                    .clickable(remember { MutableInteractionSource() }, null) {
                     // Opening only. Closing, the reversed list already keeps the bubble's foot
                     // where it was, so the collapsed bubble ends under the finger that tapped.
                     if (!open) {

@@ -2,12 +2,12 @@ import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "@/lib/utils";
 
-/// A user bubble's text, stopped at twenty lines with a "Show more" under it.
+/// A user bubble's text, stopped at three lines with a "Show more" under it.
 ///
-/// A pasted wall — a stack trace, a whole file — otherwise fills the transcript
-/// and buries the answer it asked for. Twenty is long enough that a typed
-/// prompt is never collapsed and only a paste is. Nothing is truncated: the
-/// reader's own words stay reachable, a prompt being the one thing in the
+/// A long prompt or a pasted wall otherwise fills the transcript and buries
+/// the answer it asked for, and the reader already knows what they wrote, so
+/// three lines is enough to say which message it was. Nothing is truncated:
+/// the reader's own words stay reachable, a prompt being the one thing in the
 /// transcript they wrote.
 ///
 /// Shared by the delivered bubble and the queued one, which is not tidiness: a
@@ -34,9 +34,9 @@ export default function ClampedBody({
   const body = useRef<HTMLSpanElement>(null);
   const [clipped, setClipped] = useState(false);
 
-  // Measured rather than counted off the string: whether twenty lines hold a
+  // Measured rather than counted off the string: whether three lines hold a
   // prompt depends on how wide the column is, and a "Show more" expanding to
-  // the same twenty lines is a control that does nothing. Read only while
+  // the same three lines is a control that does nothing. Read only while
   // collapsed — expanded, the element is its own full height and reports no
   // overflow, which would retire the button that collapses it again.
   useLayoutEffect(() => {
@@ -55,8 +55,8 @@ export default function ClampedBody({
     <>
       <span
         ref={body}
-        className={cn("whitespace-pre-wrap wrap-anywhere", className, !open && "line-clamp-20")}
-        // A file link or an issue tag clipped past the twentieth line is hidden
+        className={cn("whitespace-pre-wrap wrap-anywhere", className, !open && "line-clamp-3")}
+        // A file link or an issue tag clipped past the third line is hidden
         // but still in the tab order, so tabbing reaches a control nobody can
         // see. Opening on focus is the cure that costs no accessibility:
         // `inert` would take the visible text off the accessibility tree along
@@ -85,6 +85,9 @@ export default function ClampedBody({
       {(clipped || open) && (
         <button
           type="button"
+          // Announced collapsed/expanded, and the same button either way, so
+          // toggling keeps focus on the disclosure.
+          aria-expanded={open}
           onClick={() => setOpen((prev) => !prev)}
           // Held back by opacity off the bubble's own ink, never by a page
           // token. `--muted-foreground` is a mid grey picked against the
