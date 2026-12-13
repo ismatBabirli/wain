@@ -45,7 +45,6 @@ import com.wainhq.wain.model.SessionKey
 import com.wainhq.wain.voice.Dictation
 import com.wainhq.wain.voice.Dictations
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlin.math.PI
 import kotlin.math.ceil
@@ -76,16 +75,20 @@ fun DockOrb(draft: SessionKey, size: Dp, tap: () -> Unit, modifier: Modifier = M
     }
     val listening by rememberUpdatedState(state == Dictation.Starting || state == Dictation.Recording)
     val turn = remember { Animatable(0f) }
+    // The strip mounts already starting, so mount itself is the edge: grow
+    // and turn from here rather than waiting for a change that never comes.
+    var grown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
+        grown = true
         if (reduced) return@LaunchedEffect
-        snapshotFlow { listening }.drop(1).filter { it }.collectLatest {
+        snapshotFlow { listening }.filter { it }.collectLatest {
             turn.snapTo(0f)
             turn.animateTo(-2 * PI.toFloat(), tween(1200, easing = CubicBezierEasing(0.2f, 0.9f, 0.3f, 1f)))
             turn.snapTo(0f)
         }
     }
     val shown by animateDpAsState(
-        if (reduced) 120.dp else size,
+        if (reduced) 120.dp else if (grown) size else 76.dp,
         if (reduced) tween(150) else spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = Dp.VisibilityThreshold),
     )
     val fade = remember { Animatable(if (reduced) 0f else 1f) }

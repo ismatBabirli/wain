@@ -82,8 +82,12 @@ export default function BotTranscript({
   const events = segments.at(-1)?.events;
   // "From" rows, a task's reports, draw folded to one line each
   // (`FoldedMessage` in `TalkLine`): the bot's reply still carries what came
-  // in, and the report opens in place where the reader wants it.
-  const rows = useMemo(() => botRows(items), [items]);
+  // in, and the report opens in place where the reader wants it. A routine
+  // run's report with no prompt stays hidden, as the phones keep it out.
+  const rows = useMemo(
+    () => botRows(items.filter((i) => !(i.kind === "report" && i.event.payload.type === "user_message" && i.event.payload.from?.routine))),
+    [items],
+  );
   const context = useMemo(() => (focus ? taskContext(items, focus.sessionId) : null), [items, focus]);
   const [lit, setLit] = useState(false);
   // The divider sits above the first row past the saved mark, and the mark never
