@@ -2319,7 +2319,7 @@ const setSessionFlags = async (
         pinned: flags.pinned ?? null,
         hidden: flags.hidden ?? null,
         aside: flags.aside ?? null,
-        stopAnyTurn: flags.stopAnyTurn ?? null,
+        stopAnyTurn: flags.stopAnyTurn ?? false,
       });
     };
     const updated = await write().finally(() => countFlagWrite(machine, -1));
