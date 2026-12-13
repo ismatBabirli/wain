@@ -7,9 +7,22 @@ struct PrGlyph: View {
     var size: CGFloat = 14
 
     var body: some View {
-        Canvas { ctx, box in
-            ctx.scaleBy(x: box.width / 24, y: box.height / 24)
-            ctx.stroke(path, with: .color(tone), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+        ZStack(alignment: .topTrailing) {
+            Canvas { ctx, box in
+                ctx.scaleBy(x: box.width / 24, y: box.height / 24)
+                ctx.stroke(path, with: .color(tone), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+            }
+            .frame(width: size, height: size)
+            // Conflicts: a 6pt destructive dot on the glyph's top-right, cut
+            // out of the surface it sits on; decorative — the label carries it.
+            if conflict {
+                Circle()
+                    .fill(Theme.destructive)
+                    .frame(width: 6, height: 6)
+                    .overlay { Circle().stroke(Theme.page, lineWidth: 2) }
+                    .offset(x: 2, y: -2)
+                    .accessibilityHidden(true)
+            }
         }
         .frame(width: size, height: size)
         .accessibilityElement()
@@ -18,12 +31,14 @@ struct PrGlyph: View {
 
     private var merged: Bool { mark.state == "MERGED" }
     private var failing: Bool { !merged && mark.checksState == "FAILING" }
+    private var conflict: Bool { mark.mergeable == "CONFLICTING" || mark.mergeStateStatus == "DIRTY" }
 
     private var tone: Color {
         failing ? .red : merged ? .purple : mark.isDraft ? .secondary : .green
     }
 
     private var label: String {
+        if conflict { return "Pull request has conflicts" }
         let state = merged ? "Merged" : mark.isDraft ? "Draft" : "Open"
         return "Pull request #\(mark.number), \(state.lowercased())\(failing ? ", checks failing" : "")"
     }

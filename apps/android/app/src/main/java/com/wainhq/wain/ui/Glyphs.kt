@@ -2,7 +2,12 @@ package com.wainhq.wain.ui
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Icon
@@ -34,6 +39,7 @@ import java.util.concurrent.ConcurrentHashMap
 fun PrGlyph(mark: PrMark, size: Dp = 15.dp) {
     val merged = mark.state == "MERGED"
     val failing = !merged && mark.checksState == "FAILING"
+    val conflict = mark.mergeable == "CONFLICTING" || mark.mergeStateStatus == "DIRTY"
     val tone = when {
         failing -> Wain.destructive
         merged -> Wain.merged
@@ -41,7 +47,8 @@ fun PrGlyph(mark: PrMark, size: Dp = 15.dp) {
         else -> Wain.add
     }
     val state = if (merged) "merged" else if (mark.isDraft) "draft" else "open"
-    Canvas(Modifier.size(size).semantics { contentDescription = "Pull request #${mark.number}, $state${if (failing) ", checks failing" else ""}" }) {
+    Box(Modifier.size(size)) {
+    Canvas(Modifier.size(size).semantics { contentDescription = if (conflict) "Pull request has conflicts" else "Pull request #${mark.number}, $state${if (failing) ", checks failing" else ""}" }) {
         val p = Path().apply {
             addOval(Rect(15f, 15f, 21f, 21f))
             addOval(Rect(3f, 3f, 9f, 9f))
@@ -66,6 +73,20 @@ fun PrGlyph(mark: PrMark, size: Dp = 15.dp) {
         scale(this.size.width / 24f, pivot = Offset.Zero) {
             drawPath(p, tone, style = Stroke(1.5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
+    }
+    // Conflicts: a 6dp destructive dot on the glyph's top-right, cut out of
+    // the surface it sits on; decorative — the label above carries it.
+    if (conflict) {
+        Box(
+            Modifier
+                .align(androidx.compose.ui.Alignment.TopEnd)
+                .offset(x = 1.dp, y = (-1).dp)
+                .size(6.dp)
+                .clip(androidx.compose.foundation.shape.CircleShape)
+                .background(Wain.destructive)
+                .border(2.dp, Wain.page, androidx.compose.foundation.shape.CircleShape),
+        )
+    }
     }
 }
 
