@@ -687,14 +687,15 @@ impl crate::session::SessionManager {
             reading.last.map(|t| t.to_rfc3339()).unwrap_or_default()
         );
         mark_reason(session_id, REASON_BEFORE_SENDING);
-        // Noted before the kickoff goes out: the epoch this turn was opened
-        // from. The wait ends when it moves, and only ever interrupts while
-        // it has not.
-        let epoch_before = self.turn_epoch(session_id).await;
         if let Err(e) = crate::orchestration::send_review(session_id.to_string(), COMPACT.to_string(), app.clone()).await {
             eprintln!("[compact first {session_id}] compaction did not start: {e:#}");
             return;
         }
+        // Noted now, with the kickoff delivered: the epoch of the compaction
+        // turn itself (its send already moved the tracker past the idle
+        // epoch). The wait ends when it moves again — that turn closed —
+        // and only ever interrupts while it has not.
+        let epoch_before = self.turn_epoch(session_id).await;
         self.wait_for_compaction(session_id, app, epoch_before).await;
     }
 
