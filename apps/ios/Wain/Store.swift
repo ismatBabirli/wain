@@ -2138,7 +2138,7 @@ final class Store {
 
     /// A decline is held like any answer, its card closed here; a value first wakes a machine
     /// this phone can wake (a Cloud machine, or a Boat sandbox through This Mac).
-    private func answerSecretCard(_ key: SessionKey, _ cmd: String, _ args: [String: JSON], _ requestIds: [String],
+    func answerSecretCard(_ key: SessionKey, _ cmd: String, _ args: [String: JSON], _ requestIds: [String],
                                   declined: Bool) async throws {
         if declined {
             try await answerCard(key, cmd, args, requestIds)

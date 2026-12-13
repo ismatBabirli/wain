@@ -32,7 +32,7 @@ class HeldAnswersTest {
         assertEquals(listOf("respond_permission", "answer_questions"), sent)
         assertFalse(answers.has("r1"))
         assertFalse(answers.has("r2"))
-        assertTrue(answers.has("r3"), "another server's answers are not this flush's to send")
+        assertTrue("another server's answers are not this flush's to send", answers.has("r3"))
     }
 
     @Test fun a_flush_that_loses_its_server_keeps_the_rest() = runBlocking {

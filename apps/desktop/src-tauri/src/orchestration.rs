@@ -1832,6 +1832,12 @@ pub async fn answer_host(cmd: &str, args: serde_json::Value) -> Result<serde_jso
             crate::servers::reload().await;
             Ok(serde_json::Value::Null)
         }
+        // A server process asking the app to wake a stopped Boat sandbox, so
+        // a relayed secret value can reach its task machine.
+        "resume_boat" => {
+            let id = args["id"].as_str().ok_or("resume_boat wants an id")?.to_string();
+            crate::servers::resume_boat(id).await.map(|()| serde_json::Value::Null)
+        }
         "reopen_owner_call" => {
             let call = serde_json::from_value(args).map_err(|e| e.to_string())?;
             serde_json::to_value(crate::servers::reopen_owner_call(call).await).map_err(|e| e.to_string())

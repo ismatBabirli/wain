@@ -298,11 +298,13 @@ func secretLifeLine(keeps: Bool?, task: SecretTask?) -> String {
 
 extension Store {
     /// Answers a grouped card whole: the server checks every answer before writing any
-    /// file, then tells the agent of them all in one prompt.
+    /// file, then tells the agent of them all in one prompt. A decline is held while
+    /// the task's server is down, like the single card's; a value wakes first.
     func answerSecrets(_ key: SessionKey, _ answers: [[String: JSON]]) async throws {
-        _ = try await call(key.server, "answer_secret_requests", [
+        let ids = answers.compactMap { a -> String? in if case .string(let id)? = a["requestId"] { id } else { nil } }
+        try await answerSecretCard(key, "answer_secret_requests", [
             "sessionId": .string(key.id), "answers": .array(answers.map(JSON.object)),
-        ], as: JSON.self)
+        ], ids, declined: answers.allSatisfy { $0.count == 1 })
     }
 
     /// The open asks the card at `request` draws (`secretGroup`).

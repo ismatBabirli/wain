@@ -1332,24 +1332,18 @@ async fn send_to_machine(saved: &crate::machines::Saved, session_id: &str, mut d
     send_once(saved, command, args, wake).await
 }
 
-/// Wakes a stopped task machine where this build can: the app's connection
-/// wake on desktop, the sandbox/cloud resume on a headless server.
+/// Wakes a stopped task machine. This runs in a server process, whose own
+/// connection list is the app's to fill, so a Boat sandbox is woken by the
+/// open app (`resume_boat` host call) and a Cloud machine by the control
+/// plane path both builds share.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn wake_machine(saved: &crate::machines::Saved) -> bool {
-    #[cfg(feature = "desktop")]
-    {
-        crate::servers::resume_boat(saved.id.clone()).await.is_ok()
-    }
-    #[cfg(not(feature = "desktop"))]
-    {
-        if saved.boat.is_some() {
-            // No connection wake headless: ask the app that is open, if any.
-            matches!(crate::serve::host_call("resume_boat", serde_json::json!({ "id": saved.id })).await, Some(Ok(_)))
-        } else if let Some(sandbox) = saved.cloud.as_deref().or(saved.cloud_machine.as_deref()) {
-            crate::cloud_tasks::wake(sandbox.to_string()).await.is_ok()
-        } else {
-            false
-        }
+    if saved.boat.is_some() {
+        matches!(crate::serve::host_call("resume_boat", serde_json::json!({ "id": saved.id })).await, Some(Ok(_)))
+    } else if let Some(sandbox) = saved.cloud.as_deref().or(saved.cloud_machine.as_deref()) {
+        crate::cloud_tasks::wake(sandbox.to_string()).await.is_ok()
+    } else {
+        false
     }
 }
 
