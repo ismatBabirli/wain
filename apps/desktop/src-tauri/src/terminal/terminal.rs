@@ -80,6 +80,10 @@ static SINK: OnceLock<Sink> = OnceLock::new();
 static TERMS: LazyLock<Mutex<HashMap<String, Arc<Term>>>> = LazyLock::new(Default::default);
 /// The terminal each session's agent last used, which a verb naming none means.
 static LAST_USED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+/// Highest number the idle sweep has freed in each session (#425): a swept
+/// number is never handed out again in this run, so a stale numeric target
+/// cannot land in whichever terminal opens next.
+static SWEPT_MAX: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Default::default);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1933,10 +1937,18 @@ pub(crate) fn has_private_terminal() -> bool {
     })
 }
 
+/// The next free terminal number in a session, never at or below a number
+/// the sweep has closed there: replies name a terminal by number, and a
+/// reused number would put the agent's next command in a different shell.
+fn next_number(session_id: &str, taken: &[u32]) -> u32 {
+    let floor = lock(&SWEPT_MAX).get(session_id).copied().unwrap_or(0);
+    (floor + 1..).find(|n| !taken.contains(n)).unwrap_or(floor + 1)
+}
+
 /// Registers a spawned pty as a terminal and starts its loops.
 fn launch(session_id: &str, by: Who, name: Option<String>, cwd: String, (cols, rows): (u16, u16), spawned: pty::Spawned, private: bool, background: bool) -> Arc<Term> {
     let taken: Vec<u32> = of_session(session_id).iter().map(|t| lock(&t.inner).meta.number).collect();
-    let number = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
+    let number = next_number(session_id, &taken);
     let id = uuid::Uuid::now_v7().to_string();
     let meta = Meta {
         id: id.clone(),
@@ -2166,6 +2178,7 @@ pub async fn end_session(session_id: &str) -> usize {
         let _ = end(&term.id).await;
     }
     lock(&LAST_USED).remove(session_id);
+    lock(&SWEPT_MAX).remove(session_id);
     ended
 }
 
@@ -2276,6 +2289,14 @@ async fn sweep_idle() {
             let mut inner = lock(&term.inner);
             if inner.idle_to_close() && inner.meta.background {
                 inner.ending = true;
+                // Retire its number with it: the next terminal opened in
+                // this session must not take a number the agent may still
+                // address by (`read 2`), swept or not.
+                let number = inner.meta.number;
+                drop(inner);
+                let mut swept = lock(&SWEPT_MAX);
+                let floor = swept.entry(term.session_id.clone()).or_insert(0);
+                *floor = (*floor).max(number);
                 true
             } else {
                 false

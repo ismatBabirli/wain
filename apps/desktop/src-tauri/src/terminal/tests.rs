@@ -297,6 +297,19 @@ fn a_gone_last_used_terminal_is_not_replaced_by_a_guess() {
     assert_eq!(find(&session, None).unwrap().id, users.id);
 }
 
+/// A number the sweep freed is never handed out again in that session, so
+/// a stale numeric target cannot land in a different shell.
+#[test]
+fn a_swept_number_is_not_handed_out_again() {
+    let session = uuid::Uuid::now_v7().to_string();
+    assert_eq!(next_number(&session, &[1]), 2);
+    lock(&SWEPT_MAX).insert(session.clone(), 2);
+    assert_eq!(next_number(&session, &[1]), 3, "2 was swept");
+    assert_eq!(next_number(&session, &[1, 3]), 4);
+    let fresh = uuid::Uuid::now_v7().to_string();
+    assert_eq!(next_number(&fresh, &[2]), 1, "another session keeps its own numbers");
+}
+
 #[test]
 fn ls_says_what_runs_and_who_started_it() {
     let term = term();
