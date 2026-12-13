@@ -458,7 +458,8 @@ private fun FoldedMessage(
     showLess: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    var open by remember { mutableStateOf(false) }
+    // Saveable so an opened pill stays open when its lazy row leaves composition and returns.
+    var open by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
         if (!open) {
             Row(
