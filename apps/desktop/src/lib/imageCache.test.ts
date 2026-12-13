@@ -100,6 +100,25 @@ describe("imageCache", () => {
     expect(revoked).toEqual([first]);
   });
 
+  it("revokes an older retired blob when the file is retaken again, and counts the one kept", async () => {
+    const h = hold("/tmp/shot.png", "visible");
+    await settle();
+    const first = await readImage("/tmp/shot.png", async () => dataUrl([1, 2, 3]));
+    const second = await readImage("/tmp/shot.png", async () => dataUrl([4, 5, 6]));
+    const third = await readImage("/tmp/shot.png", async () => dataUrl([7, 8, 9]));
+    // The second retake revokes the first blob at once, while still mounted:
+    // only the latest retired URL survives, so retakes cannot grow past it.
+    expect(revoked).toEqual([first]);
+    expect(isLiveImage("/tmp/shot.png", first!)).toBe(false);
+    expect(isLiveImage("/tmp/shot.png", second!)).toBe(true);
+    expect(isLiveImage("/tmp/shot.png", third!)).toBe(true);
+    // Drawn pixels (UNKNOWN_COST until a size is known) plus the live blob
+    // plus the retired one: every byte held is counted.
+    expect(cachedBytes()).toBeGreaterThan(3);
+    h.release();
+    expect(revoked).toEqual([first, second]);
+  });
+
   it("keeps a picture past its unmount only if it was in view", async () => {
     const shown = hold("/shown.png", "visible");
     const scrolled = hold("/scrolled.png", "near");

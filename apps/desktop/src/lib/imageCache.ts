@@ -85,8 +85,12 @@ const holds = new Map<string, Set<HoldRec>>();
 const kept = new Map<string, number>();
 const drawn = new Set<string>();
 const warm = new Set<string>();
-/// `blob:` URLs replaced while their picture was mounted, revoked once it is not.
-const retired = new Map<string, string[]>();
+/// `blob:` URLs replaced while their picture was mounted, revoked once it is
+/// not. At most one per key: a further rewrite revokes the older one at once,
+/// since its watchers re-render onto the new URL in the same flush — so a
+/// file retaken under one name while a copy stays mounted cannot keep every
+/// version alive outside the budget.
+const retired = new Map<string, { src: string; bytes: number }[]>();
 const reads = new Map<string, Promise<string | null>>();
 const expiries = new Map<string, ReturnType<typeof setTimeout>>();
 let refusedPaths: Set<string> | null = null;
@@ -122,7 +126,7 @@ export function cachedImage(key: string): Cached | null {
 /// True while `src` is still a URL this cache answers for `key`: a `blob:` it
 /// let go of is revoked, and a copy of it held elsewhere would draw nothing.
 export function isLiveImage(key: string, src: string): boolean {
-  return entries.get(key)?.src === src || (retired.get(key)?.includes(src) ?? false);
+  return entries.get(key)?.src === src || (retired.get(key)?.some((r) => r.src === src) ?? false);
 }
 
 /// True while `key` should draw its real picture rather than a placeholder.
@@ -207,7 +211,7 @@ export function holdImage(key: string): Hold {
         expire(key);
       }
       if (!holds.has(key)) {
-        for (const url of retired.get(key) ?? []) URL.revokeObjectURL(url);
+        for (const r of retired.get(key) ?? []) URL.revokeObjectURL(r.src);
         retired.delete(key);
         const entry = entries.get(key);
         if (entry && !kept.has(key)) drop(key, entry, false);
@@ -298,8 +302,8 @@ export function forgetImage(key: string): void {
   if (entry) drop(key, entry, false);
 }
 
-/// What the budget counts now: drawn pictures' pixels, kept pins' and every
-/// held blob, for tests and the demo's meter.
+/// What the budget counts now: drawn pictures' pixels, kept pins', every
+/// held blob and every retired one, for tests and the demo's meter.
 export function cachedBytes(): number {
   let total = 0;
   for (const key of drawn) total += pixels(key);
@@ -307,6 +311,7 @@ export function cachedBytes(): number {
     total += entry.blob;
     if (entry.pin && !drawn.has(key)) total += pixels(key);
   }
+  for (const list of retired.values()) for (const r of list) total += r.bytes;
   return total;
 }
 
@@ -326,6 +331,7 @@ export function clearImageCache(cap = IMAGE_BUDGET_BYTES): void {
   kept.clear();
   drawn.clear();
   warm.clear();
+  for (const list of retired.values()) for (const r of list) URL.revokeObjectURL(r.src);
   retired.clear();
   refusedPaths = null;
   listeners.clear();
@@ -411,6 +417,7 @@ function plan() {
   const warmNow = warmKeys();
   let reserved = 0;
   for (const key of warmNow) reserved += entries.get(key)?.blob ?? 0;
+  for (const list of retired.values()) for (const r of list) reserved += r.bytes;
   const next = rankDrawn(candidates(warmNow), budget - reserved);
   const changed = new Set<string>();
   for (const key of [...drawn]) {
@@ -507,8 +514,13 @@ function drop(key: string, entry: Entry, retire: boolean) {
   unpin(entry);
   if (entries.get(key) === entry) entries.delete(key);
   if (entry.print === null) return;
-  if (retire && holds.has(key)) retired.set(key, [...(retired.get(key) ?? []), entry.src]);
-  else URL.revokeObjectURL(entry.src);
+  if (retire && holds.has(key)) {
+    // One retired blob per key: the one it replaces is revoked now, not when
+    // the last copy unmounts, or retakes under one name grow without bound
+    // while any copy stays mounted. Watchers move to the new URL on notify.
+    for (const r of retired.get(key) ?? []) URL.revokeObjectURL(r.src);
+    retired.set(key, [{ src: entry.src, bytes: entry.blob }]);
+  } else URL.revokeObjectURL(entry.src);
 }
 
 /// An off-screen image on a kept picture's URL, so the webview keeps the
