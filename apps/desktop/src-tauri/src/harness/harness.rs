@@ -533,14 +533,17 @@ mod install_tests {
                 harness
             );
             // PowerShell on Windows, and nothing where the vendor publishes no
-            // installer there; the docs link below is the cure then.
+            // installer there (fx alone); the docs link below is the cure then.
+            // OpenCode's is the one long script wain_proto carries, not an
+            // `irm … | iex` line.
             #[cfg(windows)]
             assert!(
-                matches!(harness, Harness::Fx | Harness::OpenCode)
-                    == harness.install_command().is_empty()
+                matches!(harness, Harness::Fx) == harness.install_command().is_empty()
                     && (harness.install_command().is_empty()
-                        || harness.install_command().starts_with("irm https://")
-                            && harness.install_command().ends_with(".ps1 | iex")),
+                        || (harness == Harness::OpenCode
+                            && harness.install_command() == wain_proto::OPENCODE_WINDOWS_INSTALL)
+                        || (harness.install_command().starts_with("irm https://")
+                            && harness.install_command().ends_with(".ps1 | iex"))),
                 "{:?} has the wrong Windows install command",
                 harness
             );
@@ -1051,8 +1054,8 @@ impl Harness {
 
     /// On Windows, the PowerShell installer each vendor publishes beside its
     /// `install.sh`, which Git Bash cannot stand in for: Claude Code's refuses
-    /// MINGW. fx and OpenCode publish none (both 404), so they answer empty and
-    /// the reader is sent to [`docs_url`](Self::docs_url) instead.
+    /// MINGW. fx runs on macOS and Linux alone (its docs, and no Windows build
+    /// on releases.fx.sh), so it answers empty.
     #[cfg(windows)]
     pub fn install_command(self) -> &'static str {
         match self {
@@ -1060,16 +1063,24 @@ impl Harness {
             Harness::Codex => "irm https://chatgpt.com/codex/install.ps1 | iex",
             Harness::Pi => "irm https://pi.dev/install.ps1 | iex",
             Harness::Grok => "irm https://x.ai/cli/install.ps1 | iex",
-            Harness::Fx | Harness::OpenCode | Harness::Other(_) => "",
+            Harness::OpenCode => wain_proto::OPENCODE_WINDOWS_INSTALL,
+            Harness::Fx | Harness::Other(_) => "",
         }
     }
 
+    /// Whether the CLI runs on this OS at all: fx has no Windows build.
+    pub fn runs_here(self) -> bool {
+        !(cfg!(windows) && self == Harness::Fx)
+    }
+
     /// "Install it with `…`", or the vendor's page where there is no command
-    /// to give, for a sentence that goes on to say what to do next.
+    /// to give, for a sentence that goes on to say what to do next. A command
+    /// too long to read in a sentence, OpenCode's on Windows, gives the page.
     pub fn install_advice(self) -> String {
         match (self.install_command(), self.docs_url()) {
             ("", "") => format!("Wain can't install {}", self.label()),
             ("", docs) => format!("Install it from {docs}"),
+            (command, docs) if command.len() > 100 && !docs.is_empty() => format!("Install it from {docs}"),
             (command, _) => format!("Install it with `{command}`"),
         }
     }

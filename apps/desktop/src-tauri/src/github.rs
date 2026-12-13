@@ -1050,38 +1050,50 @@ pub async fn recheck_gh() -> bool {
     binpath::gh().await.is_some()
 }
 
-/// Installs `gh` with Homebrew, for onboarding. `Err("no-brew")` where there is
-/// no Homebrew, which the caller answers by opening GitHub's install page; any
-/// other `Err` is brew's own last line.
+/// Installs `gh` for onboarding ([`crate::tool_install`]), then looks for it
+/// again so the running app sees it. `Ok(false)` is an install that ran and
+/// left no `gh` Wain can find. `Err` is one of `tool_install`'s sentinels, or
+/// `"no-brew"` on a Mac, which the caller answers by opening GitHub's page or
+/// a terminal; anything else is the installer's own last line.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn install_gh() -> Result<bool, String> {
     if binpath::gh().await.is_some() {
         return Ok(true);
     }
-    let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
-        .into_iter()
-        .map(Path::new)
-        .find(|p| p.exists())
-        .ok_or("no-brew")?;
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(600),
-        Command::new(brew)
-            .args(["install", "gh"])
-            // Its own update first can take minutes and changes nothing gh needs.
-            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| "GitHub CLI install took too long".to_string())?
-    .map_err(|err| format!("could not run brew: {err}"))?;
-    if !output.status.success() {
-        let text = String::from_utf8_lossy(&output.stderr);
-        let said = text.lines().map(str::trim).filter(|line| !line.is_empty()).last();
-        return Err(said.unwrap_or("GitHub CLI install failed").to_string());
+    let ran = crate::tool_install::install_gh().await;
+    // Found wins over the exit code: winget answers non-zero for a package it
+    // already has, apt for an unrelated repo that failed to refresh.
+    if recheck_gh().await {
+        return Ok(true);
     }
-    Ok(recheck_gh().await)
+    ran.map(|()| false)
+}
+
+/// The same install in a terminal the reader can watch and type a password
+/// into: Linux's `sudo`, Windows' winget in PowerShell. `Err("no-installer")`
+/// where there is none, which the caller answers with GitHub's page.
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn install_gh_in_terminal() -> Result<(), String> {
+    let line = crate::tool_install::gh_terminal_line().ok_or(crate::tool_install::NO_INSTALLER)?;
+    #[cfg(windows)]
+    return crate::apps::run_in_powershell(&line).await;
+    #[cfg(not(windows))]
+    crate::apps::run_in_terminal(&line, "").await
+}
+
+/// A device code as `gh` draws it: two groups of four to six capitals and
+/// digits around a dash. gh 2.107 brackets it — "One-time code (9497-68A4)
+/// copied to clipboard" — so brackets split like whitespace and colons do.
+/// Our sign-in runs in a real terminal, where `gh` prints the code itself;
+/// this is the parse an in-app sign-in would use, kept tested so the
+/// bracketed form cannot regress unread.
+#[allow(dead_code)]
+pub(crate) fn device_code(text: &str) -> Option<String> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')')).find_map(|word| {
+        let (a, b) = word.split_once('-')?;
+        let part = |p: &str| (4..=6).contains(&p.len()) && p.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+        (part(a) && part(b)).then(|| word.to_string())
+    })
 }
 
 /// Maps a raw `gh` failure onto the reason the panel branches on. Split out so
@@ -1902,6 +1914,18 @@ fn read_pr_detail(out: &str) -> Result<PrDetail, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As gh 2.107.0 draws it, the code in brackets, the clipboard named; and
+    /// the older colon form it replaced.
+    #[test]
+    fn reads_a_bracketed_or_colon_device_code() {
+        assert_eq!(
+            device_code("! One-time code (9497-68A4) copied to clipboard\r\n").as_deref(),
+            Some("9497-68A4")
+        );
+        assert_eq!(device_code("One-time code: 9497-68A4\n").as_deref(), Some("9497-68A4"));
+        assert_eq!(device_code("no code here\n"), None);
+    }
 
     /// A real capture: `gh api graphql` against a PR carrying a Vercel status
     /// context, two app-owned check runs, two bot comments, a review with a
