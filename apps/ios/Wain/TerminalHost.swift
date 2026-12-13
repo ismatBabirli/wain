@@ -314,6 +314,7 @@ struct TerminalHost: UIViewRepresentable {
         let c = context.coordinator
         guard let view = c.view else { return }
         c.live = live
+        c.show = show
         c.openLink = openLink
         view.onPaste = { text in paste(text) }
         view.onAddToChat = addToChat
@@ -376,7 +377,9 @@ struct TerminalHost: UIViewRepresentable {
         let server: UUID
         let id: String
         let model: TerminalHostModel
-        let show: Bool
+        /// Starts as the view's `show`; follows it, so Take over on screen
+        /// hands this phone the size again.
+        var show: Bool
         weak var view: WainTerminalView?
         weak var gutter: MarkGutter?
         var live = true

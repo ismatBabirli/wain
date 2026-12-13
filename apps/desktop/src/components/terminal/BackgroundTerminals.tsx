@@ -5,7 +5,7 @@ import Spinner from "@/components/ui/spinner";
 import { backgroundFailed, backgroundRowStatus, backgroundSummary, backgroundTerminals } from "@/lib/backgroundTerminals";
 import { existingScreen } from "@/lib/terminalScreen";
 import { termTitle, useSessionTerminals, type Term } from "@/lib/terminals";
-import { placeOf, setBackgroundSection, useBackgroundSection, usePlaces } from "@/lib/terminalUi";
+import { placeOf, setBackgroundSection, useBackgroundSection, useDrawer, usePlaces } from "@/lib/terminalUi";
 import { cn } from "@/lib/utils";
 
 /// The right panel's foot (#425): the agent's routine runs, collapsed to a
@@ -27,15 +27,18 @@ export default function BackgroundTerminals({
   const terms = useSessionTerminals(sessionId);
   usePlaces();
   const { open, lit: litId } = useBackgroundSection(sessionId);
+  const drawer = useDrawer(sessionId);
   if (terms.length === 0) return null;
   // Needs you first, then running, then the rest — the list's own order.
-  // Only tab-place runs list here: a drawer-place run that needs the reader
-  // is the drawer's entry, and one screen mounted in both places blanks one
-  // pane. The header count still covers every background run.
+  // Every run lists here whatever its place; the pane below mounts only
+  // while the drawer is not already showing that run, since one screen
+  // mounted in both places blanks one pane.
   const rank = (t: Term) => (t.needsYou ? 0 : t.command && !t.ended ? 1 : 2);
-  const runs = backgroundTerminals(terms)
-    .filter((t) => placeOf(t.id) === "tab")
-    .sort((a, b) => rank(a) - rank(b) || a.number - b.number);
+  const runs = backgroundTerminals(terms).sort((a, b) => rank(a) - rank(b) || a.number - b.number);
+  // The drawer shows its lit terminal (the first of its list when none is picked).
+  const drawerHere = terms.filter((t) => !t.kept && placeOf(t.id) === "drawer" && (!t.background || t.needsYou));
+  const drawerLit = drawerHere.find((t) => t.id === drawer.lit) ?? drawerHere[0];
+  const inDrawer = (t: Term) => t.background && drawer.open && drawerLit?.id === t.id;
   const summary = backgroundSummary(terms);
   const lit = runs.find((t) => t.id === litId) ?? null;
 
@@ -76,7 +79,7 @@ export default function BackgroundTerminals({
                   if (t.needsYou) requestAnimationFrame(() => requestAnimationFrame(() => existingScreen(t.id)?.focus()));
                 }}
               />
-              {t.id === lit?.id && active && (
+              {t.id === lit?.id && active && !inDrawer(t) && (
                 <div
                   className={cn(
                     "mt-1.5 mb-1 flex h-[320px] shrink-0 flex-col overflow-hidden rounded-xl border",
