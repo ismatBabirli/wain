@@ -3,7 +3,9 @@ import Foundation
 import Network
 import Observation
 import Security
+#if canImport(UIKit)
 import UIKit
+#endif
 
 struct Server: Codable, Identifiable, Hashable {
     let id: UUID
@@ -2008,7 +2010,8 @@ final class Store {
                 cloud.saveReply(key, reply)
             }
             // Watched from here (#515): a cold chat compacts before this
-            // prompt goes out, and `apply` narrates that wait.
+            // prompt goes out and the server waits that out on this call, so
+            // it gets 180s — a retry after a 60s timeout would send twice.
             if !isNew, messageId == nil { compactSends[to] = CompactSend() }
             let outcome: SendOutcome = try await c.call("send_msg", picks.merging([
                 "sessionId": .string(to.id),
@@ -2023,7 +2026,7 @@ final class Store {
                 "device": .string(sendingDevice),
                 "sentAt": sentAt(),
                 "messageId": JSON(messageId),
-            ]) { $1 })
+            ]) { $1 }, timeout: .seconds(180))
             if let snapshot = outcome.snapshot { created(key.server, snapshot) }
             // The send wrote its picks to the index and announced nothing, and the dock falls back to
             // this entry once its own pick clears: held as read before the send, it showed the old model.
@@ -2426,7 +2429,9 @@ final class Store {
         if let watched = compactSends[key] {
             let (next, announcement) = CompactSend.step(watched, e.payload, now: Date())
             if let announcement {
+                #if canImport(UIKit)
                 UIAccessibility.post(notification: .announcement, argument: announcement.announcement)
+                #endif
             }
             if let next {
                 compactSends[key] = next

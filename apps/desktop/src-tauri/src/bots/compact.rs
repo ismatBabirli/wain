@@ -442,7 +442,12 @@ fn due_timer(
         None => lifetime.compact_at(),
     };
     let (Some(at), Some(quiet)) = (at, quiet_for(reading, now)) else { return false };
-    quiet >= at && qualifies(reading.used, reading.max, tokens)
+    // Only while the cache is still warm: past the lapse a timer compaction
+    // pays full price for a chat the reader may never reopen, and the cold
+    // send's compact-first already covers the return. A test override of the
+    // idle time lifts the bound, as it lifts the timer itself.
+    let warm = idle.is_some() || quiet < lifetime.cold_after();
+    quiet >= at && warm && qualifies(reading.used, reading.max, tokens)
 }
 
 /// Whether a send into this chat should compact first: it qualifies, this
@@ -806,7 +811,9 @@ mod tests {
         assert!(due_cold(Harness::Codex, "gpt-5.6", &reading, at("2026-11-29T10:31:00Z"), None, None));
         assert!(due_cold(Harness::Pi, "anthropic/claude-sonnet-5", &reading, after_five, None, None));
         assert!(due_cold(Harness::OpenCode, "anthropic/claude-sonnet-5", &reading, after_five, None, None));
-        assert!(due_timer(Harness::Codex, "gpt-5.6", &reading, timer_at, None, None));
+        // Past the cold line the timer stands down: compacting cold on a
+        // timer spends the full-price summary on chats nobody may reopen.
+        assert!(!due_timer(Harness::Codex, "gpt-5.6", &reading, timer_at, None, None));
         // Under the threshold nothing is due on either path.
         let small = read(&chat(50_000, 1_000_000));
         assert!(!due_timer(Harness::Codex, "gpt-5.6", &small, timer_at, None, None));

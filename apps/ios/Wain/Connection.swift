@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// The server protocol version this build speaks; `serve.rs`'s `PROTOCOL`.
-let serveProtocol = 2
+let serveProtocol = 1
 
 /// One WebSocket to one `wain-serve`, reconnecting on its own.
 @MainActor

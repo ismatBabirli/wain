@@ -12,13 +12,20 @@ import { invoke } from "@/lib/transport";
 /// switches; disabled until the first read lands.
 export default function IdleCompactionSettings() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  // A server from before the switch answers `unknown command`: there is no
+  // switch to draw there, rather than a dead one.
+  const [unsupported, setUnsupported] = useState(false);
   const id = useId();
 
   useEffect(() => {
     invoke<boolean>("idle_compaction_enabled")
       .then(setEnabled)
-      .catch((e) => console.error("[idle compaction read]", e));
+      .catch((e) => {
+        if (String(e).includes("unknown command")) setUnsupported(true);
+        else console.error("[idle compaction read]", e);
+      });
   }, []);
+  if (unsupported) return null;
 
   const save = async (on: boolean) => {
     try {

@@ -1059,6 +1059,9 @@ private struct KindSwitch: View {
 private struct IdleCompactionGroup: View {
     @Environment(Store.self) private var store
     @State private var on: Bool?
+    /// A server from before the switch refuses the read: no row there,
+    /// rather than a dead one.
+    @State private var failed = false
 
     private var server: UUID? {
         store.live.first { store.connection($0.id) != nil }?.id
@@ -1066,7 +1069,7 @@ private struct IdleCompactionGroup: View {
 
     var body: some View {
         Group {
-            if server != nil {
+            if server != nil, !failed {
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
                     GroupLabel("Chats")
                     RowGroup {
@@ -1080,7 +1083,11 @@ private struct IdleCompactionGroup: View {
         }
         .task(id: server) {
             guard let server, on == nil else { return }
-            on = try? await store.call(server, "idle_compaction_enabled", as: Bool.self)
+            do {
+                on = try await store.call(server, "idle_compaction_enabled", as: Bool.self)
+            } catch {
+                failed = true
+            }
         }
     }
 

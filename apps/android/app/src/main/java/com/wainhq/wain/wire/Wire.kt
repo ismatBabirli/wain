@@ -11,7 +11,7 @@ import java.time.OffsetDateTime
 import java.util.concurrent.ConcurrentHashMap
 
 /** The server protocol version this build speaks; `serve.rs`'s `PROTOCOL`. */
-const val SERVE_PROTOCOL = 2
+const val SERVE_PROTOCOL = 1
 
 private val parsedDates = ConcurrentHashMap<String, Long>()
 

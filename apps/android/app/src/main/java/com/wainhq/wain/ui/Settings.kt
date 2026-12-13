@@ -570,9 +570,17 @@ private fun IdleCompactionGroup() {
     val scope = rememberCoroutineScope()
     val server = store.live.firstOrNull { store.connection(it.id) != null }?.id ?: return
     var on by remember { mutableStateOf<Boolean?>(null) }
+    // A server from before the switch refuses the read: no row there,
+    // rather than a dead one.
+    var failed by remember { mutableStateOf(false) }
     LaunchedEffect(server) {
-        if (on == null) on = runCatching { store.call(server, "idle_compaction_enabled").bool }.getOrNull()
+        if (on == null) {
+            runCatching { store.call(server, "idle_compaction_enabled").bool }
+                .onSuccess { on = it }
+                .onFailure { failed = true }
+        }
     }
+    if (failed) return
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         GroupLabel("Chats")
         RowGroup {

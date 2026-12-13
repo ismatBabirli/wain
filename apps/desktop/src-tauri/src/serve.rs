@@ -64,10 +64,7 @@ use tokio_tungstenite::tungstenite::{
 /// is read. Bump it when a change would leave the other side doing the wrong
 /// thing without saying so — the rule `wain_proto::PROTOCOL_VERSION` follows.
 /// The frontend states it again in `transport.ts`.
-/// v2 (#515): `ContextCompacted.reason` and the idle-compaction settings
-/// commands — a v1 client would draw an automatic compaction with no reason
-/// and could not flip the switch, which is the wrong thing said silently.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 1;
 
 /// Frames shorter than this go out as text even to a client that asked for
 /// deflate: an event or a short reply saves too little to be worth the CPU.

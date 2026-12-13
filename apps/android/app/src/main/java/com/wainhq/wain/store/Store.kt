@@ -1555,6 +1555,10 @@ class Store(private val context: Context) {
                     "messageId" to messageId,
                     *sentFrom(),
                 ),
+                // A cold send may compact first, which the server waits out on
+                // this call: 180s keeps the phone from timing out mid-wait and
+                // retrying a message the server is about to deliver.
+                180_000,
             ).ok
             decodeOrNull<SessionItem>(reply["snapshot"])?.let { setItem(SessionKey(key.server, it.sessionId), it) }
             // What `send_msg` wrote to the index, for a server too old to say so in `session_changed`:
