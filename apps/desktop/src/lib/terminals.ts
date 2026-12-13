@@ -165,7 +165,19 @@ export async function takeoverTerminal(id: string) {
     terms.set(id, { ...t, background: false });
     publish();
   }
-  await invoke("terminal_takeover", { id }, serverOf(id));
+  try {
+    await invoke("terminal_takeover", { id }, serverOf(id));
+  } catch (e) {
+    // Rolled back: a failed Take over (an older server, a dropped link) must
+    // not leave the run shown as the reader's and swept as idle.
+    took.delete(id);
+    const now = terms.get(id);
+    if (now && !now.background && t?.background) {
+      terms.set(id, { ...now, background: true });
+      publish();
+    }
+    throw e;
+  }
 }
 
 // ── what a row says ───────────────────────────────────────────────────────────

@@ -237,6 +237,9 @@ export function setTerminalReporter(next: (message: string) => void) {
   report = next;
 }
 
+/// Says why a terminal action failed, through the same reporter `newTerminal` uses.
+export const reportTerminalError = (message: string) => report(message);
+
 /// Opens a terminal in the session's folder and puts it on screen: in a tab
 /// or the drawer as `place` says, else as Settings says. Answers its id, or
 /// null once the refusal is reported.

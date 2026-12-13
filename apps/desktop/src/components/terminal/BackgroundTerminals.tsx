@@ -5,7 +5,7 @@ import Spinner from "@/components/ui/spinner";
 import { backgroundFailed, backgroundRowStatus, backgroundSummary, backgroundTerminals } from "@/lib/backgroundTerminals";
 import { existingScreen } from "@/lib/terminalScreen";
 import { termTitle, useSessionTerminals, type Term } from "@/lib/terminals";
-import { setBackgroundSection, useBackgroundSection } from "@/lib/terminalUi";
+import { placeOf, setBackgroundSection, useBackgroundSection, usePlaces } from "@/lib/terminalUi";
 import { cn } from "@/lib/utils";
 
 /// The right panel's foot (#425): the agent's routine runs, collapsed to a
@@ -25,11 +25,17 @@ export default function BackgroundTerminals({
   active: boolean;
 }) {
   const terms = useSessionTerminals(sessionId);
+  usePlaces();
   const { open, lit: litId } = useBackgroundSection(sessionId);
   if (terms.length === 0) return null;
   // Needs you first, then running, then the rest — the list's own order.
+  // Only tab-place runs list here: a drawer-place run that needs the reader
+  // is the drawer's entry, and one screen mounted in both places blanks one
+  // pane. The header count still covers every background run.
   const rank = (t: Term) => (t.needsYou ? 0 : t.command && !t.ended ? 1 : 2);
-  const runs = backgroundTerminals(terms).sort((a, b) => rank(a) - rank(b) || a.number - b.number);
+  const runs = backgroundTerminals(terms)
+    .filter((t) => placeOf(t.id) === "tab")
+    .sort((a, b) => rank(a) - rank(b) || a.number - b.number);
   const summary = backgroundSummary(terms);
   const lit = runs.find((t) => t.id === litId) ?? null;
 

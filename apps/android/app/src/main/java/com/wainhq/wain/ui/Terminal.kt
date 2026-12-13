@@ -614,8 +614,9 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
         onDispose { store.detachTerminal(key.server, id, feed) }
     }
     // The server keeps this phone's size for when it drives, and applies it only while it does.
+    // A background view sends none (#425): looking resizes nothing.
     LaunchedEffect(attached, natural) {
-        if (attached && natural != null) store.resizeTerminal(key.server, id, natural.first, natural.second)
+        if (attached && natural != null && info?.background != true) store.resizeTerminal(key.server, id, natural.first, natural.second)
     }
 
     LaunchedEffect(Unit) { Analytics.terminalOpened() }

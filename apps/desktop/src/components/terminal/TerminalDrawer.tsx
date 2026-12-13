@@ -10,6 +10,7 @@ import { takeoverTerminal, termTitle, useSessionTerminals } from "@/lib/terminal
 import {
   newTerminal,
   placeOf,
+  reportTerminalError,
   setDrawer,
   setDrawerHeight,
   setPlace,
@@ -112,7 +113,7 @@ export default function TerminalDrawer({ sessionId, agent, active }: { sessionId
             onClick={() =>
               void takeoverTerminal(lit.id)
                 .then(() => showTerminal(sessionId, lit.id))
-                .catch(() => {})
+                .catch((e) => reportTerminalError(String(e)))
             }
           >
             Take over

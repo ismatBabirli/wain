@@ -20,7 +20,7 @@ import { askPaste } from "@/lib/terminalAsk";
 import { closed, disposeScreen, screenFor, type ScreenHost } from "@/lib/terminalScreen";
 import { stripFor, type StripContext } from "@/lib/terminalStrip";
 import { CLIENT, openTerminal, stopTerminal, takeoverTerminal, tookOver, useTerminal, type Term } from "@/lib/terminals";
-import { markSeen, quoteToChat, screenPrefs, showTerminal, useTerminalSettings } from "@/lib/terminalUi";
+import { markSeen, quoteToChat, reportTerminalError, screenPrefs, showTerminal, useTerminalSettings } from "@/lib/terminalUi";
 import { invoke, LOCAL } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 
@@ -168,7 +168,7 @@ function OpenPane({ id, active, agent, className, context = "tab" }: PaneProps) 
             onClick={() =>
               void takeoverTerminal(id)
                 .then(() => showTerminal(t.sessionId, id))
-                .catch(() => {})
+                .catch((e) => reportTerminalError(String(e)))
             }
           >
             Take over

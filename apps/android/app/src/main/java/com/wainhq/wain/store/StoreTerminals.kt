@@ -199,8 +199,16 @@ suspend fun Store.stopTerminal(server: String, id: String) {
  */
 suspend fun Store.takeoverTerminal(server: String, id: String) {
     val c = connection(server) ?: throw WainError("Not connected")
+    val wasBackground = terminals.info(server, id)?.background == true
     terminals.info(server, id)?.takeIf { it.background }?.let { terminals.put(server, it.copy(background = false)) }
-    c.call("terminal_takeover", jsonOf("id" to id))
+    try {
+        c.call("terminal_takeover", jsonOf("id" to id))
+    } catch (e: Exception) {
+        // Rolled back: a failed Take over must not leave the run shown as
+        // the reader's and swept as idle.
+        if (wasBackground) terminals.info(server, id)?.let { terminals.put(server, it.copy(background = true)) }
+        throw e
+    }
 }
 
 /** Ends it for every device; one already ended closes for good. */

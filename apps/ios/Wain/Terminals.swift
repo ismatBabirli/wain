@@ -609,11 +609,22 @@ final class TerminalHub {
     /// the server's `terminal_changed` says the same.
     func takeover(_ server: UUID, _ id: String) async throws {
         guard let c = store?.connection(server) else { throw WainError("Not connected") }
+        let wasBackground = infos[server]?[id]?.background == true
         if var t = infos[server]?[id], t.background {
             t.background = false
             infos[server]?[id] = t
         }
-        let _: JSON = try await c.call("terminal_takeover", ["id": .string(id)])
+        do {
+            let _: JSON = try await c.call("terminal_takeover", ["id": .string(id)])
+        } catch {
+            // Rolled back: a failed Take over must not leave the run shown
+            // as the reader's and swept as idle.
+            if wasBackground, var t = infos[server]?[id] {
+                t.background = true
+                infos[server]?[id] = t
+            }
+            throw error
+        }
     }
 
     /// What the desktop's strip says while this phone sets the size: "Typing on iPhone".

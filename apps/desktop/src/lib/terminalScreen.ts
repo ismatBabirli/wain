@@ -191,13 +191,15 @@ export class Screen {
     }
   }
 
-  /// On screen or not: a shown screen takes the terminal's size.
+  /// On screen or not: a shown screen takes the terminal's size. A
+  /// background view (#425) never claims it: looking resizes nothing, and
+  /// the xterm fits locally like a foreign driver's screen does.
   show(shown: boolean) {
     const was = this.shown;
     this.shown = shown;
     if (shown && !was) {
       this.fitNow();
-      void resize(this.id, this.term.cols, this.term.rows, true);
+      if (!this.backgroundView) void resize(this.id, this.term.cols, this.term.rows, true);
     }
   }
 
@@ -218,7 +220,7 @@ export class Screen {
     const { cols, rows } = this.term;
     if (cols !== this.lastSize.cols || rows !== this.lastSize.rows) {
       this.lastSize = { cols, rows };
-      if (this.live) void resize(this.id, cols, rows);
+      if (this.live && !this.backgroundView) void resize(this.id, cols, rows);
     }
   }
 

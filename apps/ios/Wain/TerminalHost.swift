@@ -416,7 +416,9 @@ struct TerminalHost: UIViewRepresentable {
 
         /// The server keeps it for when this phone drives; it applies it only while it does.
         func sendSize() {
-            guard started, let size = natural, sent.map({ $0 != (size.cols, size.rows) }) ?? true else { return }
+            // A background view's size is its own fit only (#425): looking
+            // resizes nothing on the server.
+            guard show, started, let size = natural, sent.map({ $0 != (size.cols, size.rows) }) ?? true else { return }
             sent = (size.cols, size.rows)
             hub.resize(server, id, cols: size.cols, rows: size.rows)
         }
