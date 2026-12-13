@@ -36,6 +36,8 @@ data class TerminalInfo(
     val end: Long = 0,
     /** A Cloud task's sign-in (#257): the agent's own login, shown to the reader alone and never added to a chat. */
     @SerialName("private") val isPrivate: Boolean = false,
+    /** Routine agent work (#425): opened by the agent without `--visible` and never taken over here. Drawn like any other terminal today; the classification a later visibility change hides behind. Absent from an older server: shown. */
+    val background: Boolean = false,
 ) {
     @Serializable data class Ended(val reason: String = "exit", val code: Int? = null)
     @Serializable data class Running(val text: String = "", val by: String = "user", val since: String = "")

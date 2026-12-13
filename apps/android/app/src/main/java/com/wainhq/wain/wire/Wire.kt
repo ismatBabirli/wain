@@ -45,6 +45,8 @@ data class Welcome(
     val dev: Boolean? = null,
     /** A hash of the server's token, so one machine reached two ways is one (`serverId`). */
     val identity: String? = null,
+    /** The public address the server currently serves at, where Remote access has attached one (#423). */
+    val remoteAddress: String? = null,
     /** Wain.app's own server, not a `wain-serve`. Absent before #137, when `dictation` alone said so. */
     val app: Boolean? = null,
     /** Its sessions' browsers can be watched and driven (#168); absent from a server to update. */
@@ -174,6 +176,52 @@ data class SessionItem(
 ) {
     val busy: Boolean get() = status == "in_progress"
     val project: String get() = projectPath.trimEnd('/').substringAfterLast('/')
+}
+
+/**
+ * One Set aside or Archive held by a server for a session whose own server is
+ * down (#1050), as `held_session_flags` spells it. The holder's machine id
+ * names its servers in its own listing, a namespace this phone cannot compare
+ * against its own ids, so the scope is the session and its generation, read
+ * off a paired connection only.
+ */
+@Serializable
+data class HeldFlag(
+    val machine: String = "",
+    val sessionId: String = "",
+    val created: String? = null,
+    val aside: Boolean? = null,
+    val pinned: Boolean? = null,
+    val archived: Boolean? = null,
+    val removeWorktree: Boolean? = null,
+    val end: HeldEnd? = null,
+    val at: String = "",
+) {
+    @Serializable
+    data class HeldEnd(val created: String = "", val delete: Boolean = false)
+
+    /** The session generation this flag can change, when the holder knew it. */
+    val generation: String? get() = end?.created ?: created
+}
+
+/**
+ * This row with a queued flag drawn over it, or null where the flag deletes
+ * the row. A flag naming no generation settles nothing: only a flag for this
+ * generation, or a generationless set-aside, draws.
+ */
+fun SessionItem.overlayingHeld(flags: List<HeldFlag>): SessionItem? {
+    val mine = flags.filter { it.sessionId == sessionId }
+    val held = mine.firstOrNull { it.generation == created }
+        ?: mine.firstOrNull { it.generation == null && it.archived == null && it.removeWorktree != true }
+        ?: return this
+    if (held.end?.delete == true) return null
+    return copy(
+        aside = held.aside ?: aside,
+        pinned = held.pinned ?: pinned,
+        archived = held.archived ?: archived,
+        // Bringing back restarts the reader's clock, which the server does with `modified`.
+        modified = if (held.aside == false && held.at > modified) held.at else modified,
+    )
 }
 
 /** An issue on a session's index entry, the server's `IssueRef`. */

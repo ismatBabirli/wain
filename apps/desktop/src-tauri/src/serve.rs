@@ -177,7 +177,7 @@ pub async fn run(port: u16) -> Result<()> {
     // Remote access fronts this listener rather than binding one of its own.
     crate::remote_access::fronts(listener.local_addr()?.port());
     tokio::spawn(crate::remote_access::start(sink.clone()));
-    tokio::spawn(crate::tunnel::warm(crate::tunnel::SHARE));
+    tokio::spawn(crate::share::warm());
 
     eprintln!(
         "wain-serve listening on ws://{}, token in {}",
@@ -1890,6 +1890,11 @@ async fn connection(
         // It holds built-in terminals (`terminal_*`, #270), so a phone shows
         // its terminal button (#271). An older one answers `unknown command`.
         "terminals": 1,
+        // The public address this server currently serves at, where Remote
+        // access has attached one: a client admitted by any route (SSH,
+        // tailnet, the derived relay name) moves its saved address here in
+        // place, keeping its token (#423).
+        "remoteAddress": crate::remote_access::get_remote_access().address,
     });
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
@@ -2706,7 +2711,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         stop_leftover_server(pid: u32, port: u16, process: String, cwd: Option<String>, born: Option<String>) => crate::local_servers::stop_leftover_server(pid, port, process, cwd, born).await;
         share_port(session_id: String, port: u16) => crate::share::share_port(session_id, port).await;
         stop_share(session_id: String, port: u16) => ok(crate::share::stop_share(session_id, port));
-        share_ready() => ok(crate::share::share_ready().await);
+        share_ready(session_id: Option<String>, port: Option<u16>) => ok(crate::share::share_ready(session_id, port).await);
         read_attachments(paths: Vec<String>) => ok(crate::attachments::read_attachments(paths).await);
         snapshot_cloud_attachment(path: String, snapshot_id: uuid::Uuid) => crate::attachments::snapshot_cloud_attachment(path, snapshot_id).await;
         release_cloud_attachments(snapshot_ids: Vec<uuid::Uuid>) => crate::attachments::release_cloud_attachments(snapshot_ids).await;

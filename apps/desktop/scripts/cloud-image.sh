@@ -203,10 +203,11 @@ seal() {
   # What the server wrote for this build machine alone: its token, port, lock,
   # exit notes and log. `bin` is the server's gh shim, and a gh login made
   # here would ride every machine; a machine reaches GitHub through its own
-  # token. `opentunnel` is the server's tunnel key: kept, every machine would
-  # share one public address and the key behind it.
+  # token. `relay` and `share-links` hold the server's relay keys: kept, every
+  # machine would share one public address, and its share links, and the keys
+  # behind them.
   rm -rf "$STATE/sessions" "$STATE"/serve-* "$STATE/serve.lock" "$STATE/cloud.json" "$STATE/cloud-machine" "$STATE/wain.sock" \
-    "$STATE/tunnel-url" "$STATE"/*.log "$STATE/bin" "$STATE/opentunnel" "$HOME/.config/gh/hosts.yml" \
+    "$STATE/tunnel-url" "$STATE"/*.log "$STATE/bin" "$STATE/relay" "$STATE/share-links" "$HOME/.config/gh/hosts.yml" \
     "$HOME/.cache/wain-image" "$HOME"/.*_history "$HOME/.lesshst" "$HOME/.claude/backups"
   # Claude Code's install ids, kept, would make every machine one install to
   # Anthropic; it mints them again at its first run. Its backups carry them too.
@@ -226,7 +227,7 @@ audit() {
     .local/share/opencode/auth.json .config/opencode/auth.json .config/gh/hosts.yml .git-credentials \
     .config/git/credentials .netrc .docker/config.json .wain/account.json .wain/org-link.json \
     .wain/credentials.json .wain/mcp.json .wain/push.json .wain/serve-token .wain/cloud.json .wain/cloud-machine \
-    .wain/opentunnel .wain/bin .wain/browser/logins; do
+    .wain/relay .wain/share-links .wain/bin .wain/browser/logins; do
     [ -e "$HOME/$f" ] && { echo "found: ~/$f"; bad=1; }
   done
   # Made empty by the installers and the server; anything in them means an

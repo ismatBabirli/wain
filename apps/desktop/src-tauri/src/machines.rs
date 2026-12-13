@@ -301,7 +301,7 @@ pub type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTls
 /// The server's first frame once admitted: its core version, the CLI release
 /// it shipped in, and whether an update already landed on disk that it is not
 /// running yet. A server from before sends none of them.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Welcome {
     #[serde(default)]
     pub version: Option<String>,
@@ -355,6 +355,10 @@ pub struct Welcome {
     /// through a relay as reached directly.
     #[serde(default)]
     pub identity: Option<String>,
+    /// The public address this server currently serves at (`wss://…`), where
+    /// Remote access has attached one (#423). Absent from an older server.
+    #[serde(default, rename = "remoteAddress")]
+    pub remote_address: Option<String>,
 }
 
 impl Welcome {

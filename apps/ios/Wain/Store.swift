@@ -69,6 +69,10 @@ final class Store {
     private(set) var servers: [Server] = []
     private(set) var serverState: [UUID: Connection.State] = [:]
     private(set) var items: [SessionKey: SessionItem] = [:] { didSet { keepList() } }
+    /// Set asides and Archives queued on each server for sessions whose own
+    /// server is down, drawn over the rows those servers last sent.
+    @ObservationIgnored private var heldFlags: [UUID: [HeldFlag]] = [:]
+    private var allHeld: [HeldFlag] { heldFlags.values.flatMap { $0 } }
     private(set) var transcripts: [SessionKey: Transcript] = [:]
     private(set) var asks: [SessionKey: [AgentEvent]] = [:] { didSet { asksChanged() } }
     private(set) var queued: [SessionKey: [Queued]] = [:]
@@ -440,6 +444,10 @@ final class Store {
         bots[id] = nil
         usage[id] = nil
         notify[id] = nil
+        // Its queued flags drew over other servers' rows; redraw them raw.
+        if heldFlags.removeValue(forKey: id)?.isEmpty == false {
+            Task { for s in connections.keys { await loadIndex(s) } }
+        }
         loadErrors[id] = nil
         listed.remove(id)
         botsRead.remove(id)
@@ -447,6 +455,10 @@ final class Store {
         awaitingShares.remove(id)
         lost.remove(id)
         downSince[id] = nil
+        // Its queued flags drew over other servers' rows; reload those rows raw.
+        if heldFlags.removeValue(forKey: id)?.isEmpty == false {
+            Task { for s in connections.keys { await loadIndex(s) } }
+        }
     }
 
     /// The Island's machines beyond This Mac, as Wain's window last listed them:
@@ -670,6 +682,14 @@ final class Store {
             if state == .connected { Task { await self.connected(s.id) } }
         }
         c.onEvent = { [weak self] name, data in self?.handle(s.id, name, data) }
+        // A proved new public address (#423) replaces the saved one in
+        // place: same row, same token, so a relaunched app dials it first.
+        c.onAddress = { [weak self] moved in
+            guard let self, s.via == nil, let i = servers.firstIndex(where: { $0.id == s.id }),
+                  address(servers[i].url) != address(moved) else { return }
+            servers[i].url = moved
+            save()
+        }
         c.onFrame = { [weak self, weak c] data in self?.browsers.frame(s.id, data, connection: c) }
         connections[s.id] = c
         if s.via == nil { awaitingShares.insert(s.id) }
@@ -1132,17 +1152,39 @@ final class Store {
         return mark.flatMap { m in (item.dismissedPrs ?? []).contains { $0.url == m.url } ? nil : m }
     }
 
+    /// One server's held flags, read whole. Best effort: an older server
+    /// refuses the command and holds nothing for this phone to draw.
+    private func loadHeld(_ server: UUID) async {
+        guard let c = connections[server] else { return }
+        guard let flags: [HeldFlag] = try? await c.call("held_session_flags", [:], as: [HeldFlag].self) else { return }
+        let dropped = Set(heldFlags[server] ?? []).subtracting(flags)
+        heldFlags[server] = flags
+        reoverlayHeld()
+        // A flag that went away without its owner writing leaves no event to restore the row.
+        if !dropped.isEmpty { for s in connections.keys { await loadIndex(s) } }
+    }
+
+    /// Every row redrawn with each server's queued flags over it. A row a
+    /// queued delete ends goes; a flush's own `session_changed` restores
+    /// what the flag then writes for real.
+    private func reoverlayHeld() {
+        let flags = heldFlags.values.flatMap { $0 }
+        guard !flags.isEmpty else { return }
+        items = items.compactMapValues { $0.overlayingHeld(flags) }
+    }
+
     private func loadIndex(_ server: UUID) async {
         guard let c = connections[server] else { return }
         let epoch = dismissalEpoch
         do {
             let list: [SessionItem] = try await c.call("list_session_index_items", ["archived": false])
+            await loadHeld(server)
             // Settled rows are the settled view's to replace; this read never holds them.
             // Built apart and written once, so the list redraws once rather than per row.
             var next = items.filter { $0.key.server != server || $0.value.archived == true }
             for item in list {
                 let key = SessionKey(server: server, id: item.sessionId)
-                if !deleted.contains(key) { next[key] = merged(key, item, epoch: epoch) }
+                if !deleted.contains(key) { next[key] = merged(key, item, epoch: epoch).overlayingHeld(allHeld) }
             }
             items = next
             loadErrors[server] = nil
@@ -1174,7 +1216,14 @@ final class Store {
         for (key, modified) in held where !listed.contains(key.id) {
             if let now = items[key], now.archived == true, now.modified == modified { items[key] = nil }
         }
-        for item in list { store(SessionKey(server: server, id: item.sessionId), item, epoch: epoch) }
+        for item in list {
+            let key = SessionKey(server: server, id: item.sessionId)
+            if let overlaid = item.overlayingHeld(allHeld) {
+                store(key, overlaid, epoch: epoch)
+            } else {
+                items[key] = nil
+            }
+        }
     }
 
     /// Writes an entry read off the index. A status event that arrived while
@@ -2127,6 +2176,9 @@ final class Store {
             guard server == home,
                   let frame = try? decoder.decode(EventFrame<BoatAlerts>.self, from: data).payload else { return }
             boatAlerts = frame.alerts
+        case "held_flags_changed":
+            // A Set aside or Archive queued or landed on this server: redraw its rows.
+            Task { await loadHeld(server) }
         case "queue_changed":
             // Every client's sends, the desktop's and the CLI's included; `send_msg` answers only its caller.
             guard let q = try? decoder.decode(EventFrame<QueueChanged>.self, from: data).payload else { return }
@@ -2195,7 +2247,7 @@ final class Store {
                 dismissalEpoch += 1
                 dismissalEpochs[liveKey] = dismissalEpoch
             }
-            items[liveKey] = item
+            items[liveKey] = item.overlayingHeld(allHeld)
             Task { await loadMarks(server, force: false, only: [item.projectPath]) }
             // `bots_changed` comes from the CLI alone, and a bot the app made is first seen as its chat.
             if name == "session_created", !(bots[server] ?? []).contains(where: { $0.path == item.cwd }) {

@@ -591,13 +591,24 @@ function MoveTo({ menu }: { menu: OrgMenu }) {
   );
 }
 
-type Way = "relay" | "tailscale";
+type Way = "relay" | "tailscale" | "opentunnel";
 // Tailscale first: the row's order, Cancel then Tailscale then Wain relay.
-const WAYS: { value: Way; label: string; Icon: (props: SVGProps<SVGSVGElement>) => React.JSX.Element }[] = [
+// `opentunnel` is no pick of its own: only a server still on the old
+// provider reports it, and the row then says so rather than Wain relay.
+const WAYS: { value: Exclude<Way, "opentunnel">; label: string; Icon: (props: SVGProps<SVGSVGElement>) => React.JSX.Element }[] = [
   { value: "tailscale", label: "Tailscale", Icon: TailscaleIcon },
   { value: "relay", label: "Wain relay", Icon: RemoteIcon },
 ];
-const wayLabel = (way: Way) => WAYS.find((w) => w.value === way)!.label;
+const wayLabel = (way: Way) => (way === "opentunnel" ? "OpenTunnel" : WAYS.find((w) => w.value === way)!.label);
+
+/// The way a server's Remote access actually serves, where it says so —
+/// else off its address's host, for one from before it said.
+const wayOf = (remote: RemoteAccess): Way => {
+  const transport = (remote as { transport?: string }).transport;
+  if (transport === "tailscale" || transport === "relay" || transport === "opentunnel") return transport;
+  if (remote.tailscale) return "tailscale";
+  return remote.address?.includes(".opentunnel.xyz") ? "opentunnel" : "relay";
+};
 
 /// Remote and Connect a device: the same two controls on This Mac and on
 /// every server that answers Remote access. Turning Remote on asks which way
@@ -626,7 +637,7 @@ function useRemoteControls({
   const [switching, setSwitching] = useState<Way | null>(null);
   if (!connected || !remote) return { controls: null, takeover: null, line: null };
   // While off, the way last served on: the server keeps it for the next on.
-  const way: Way = remote.tailscale ? "tailscale" : "relay";
+  const way: Way = wayOf(remote);
   // A server from before Tailscale sends no `tailscale` and drops it from a
   // switch, so picking Tailscale there would start the relay instead.
   const speaksTailscale = (remote as Partial<RemoteAccess>).tailscale !== undefined;
@@ -779,7 +790,7 @@ function SwitchConfirm({
 /// its address, for the end of a row's line.
 function useRemoteVia(server: ServerId, connected: boolean): string | null {
   const [remote] = useRemoteAccess(server, connected);
-  return connected && remote?.on && remote.address ? `Remote over ${wayLabel(remote.tailscale ? "tailscale" : "relay")}` : null;
+  return connected && remote?.on && remote.address ? `Remote over ${wayLabel(wayOf(remote))}` : null;
 }
 
 /// What Remote access is doing, while it is worth a line under the row:
@@ -1461,7 +1472,7 @@ function NewAddressField({ onSave }: { onSave: (url: string) => Promise<void> })
         <Input
           value={url}
           onChange={(e) => setUrl(e.target.value)}
-          placeholder="wss://…opentunnel.xyz"
+          placeholder="wss://….relay.wainhq.com"
           aria-label="New address"
           spellCheck={false}
           autoCapitalize="off"
@@ -1631,7 +1642,7 @@ function AddServerDialog({
                     setUrl(pasted.url);
                     if (pasted.token) setToken(pasted.token);
                   }}
-                  placeholder="wss://…opentunnel.xyz"
+                  placeholder="wss://….relay.wainhq.com"
                   autoFocus
                   required
                   spellCheck={false}

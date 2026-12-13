@@ -1426,6 +1426,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "data-encoding",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

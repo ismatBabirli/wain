@@ -689,6 +689,7 @@ stay in your own shell tool.
 wain terminal ls                                   # number, name, what runs, ports, who opened it
 wain terminal run "npm test"                       # in the one you used last, or a fresh one
 wain terminal run --new --name "dev server" --wait-for "ready on" "npm run dev"
+wain terminal run --visible --new "npm run dev"            # the user asked to try it themselves
 wain terminal run --wait-exit "cargo build"        # waits for it to end; --timeout 600 at most
 wain terminal read --new                           # what came since you last read
 wain terminal read 2 --lines 40                    # the last 40 lines of Terminal 2
@@ -712,10 +713,17 @@ and the user is asked to type it there; wait for it rather than working around
 it. **Leave the user's own commands and terminals alone**: stopping or ending
 one they started takes `--user-asked`, which means they asked you to.
 
+`--visible` on `new` and `run` marks work the user explicitly asked to watch or
+use — running the app for them to try — as theirs to see. Without it, a terminal
+you opened is routine background: it stays readable with `read`, and once you
+have read its output and it has sat idle half a minute, Wain closes it so short
+commands do not pile up. A terminal the user opens, takes over or renames is
+never closed that way, and nothing running under one is stopped by the close.
+
 ## Sharing a dev server
 
 ```bash
-wain share start 5173    # prints a public https://….opentunnel.xyz link
+wain share start 5173    # prints a public https://….relay.wainhq.com link
 wain share ls            # this project's live links; --all, --json
 wain share stop 5173
 ```
@@ -733,7 +741,7 @@ Sharing the same port from the same session again gives the same link.
 ```bash
 wain machine add vps root@203.0.113.7                   # or ssh -p 2222 …, or an ~/.ssh/config alias
 wain machine add --token-file t vps ws://127.0.0.1:7417  # a token from stdin works too
-wain machine add --token-file t mac wss://….opentunnel.xyz   # a Mac, by its Remote access address
+wain machine add --token-file t mac wss://….relay.wainhq.com   # a Mac, by its Remote access address
 wain machine ls                                          # name, address, connected or not; --json
 wain machine rename vps box                              # '' puts back the host
 wain machine disconnect vps                              # stays listed; requests to it are refused

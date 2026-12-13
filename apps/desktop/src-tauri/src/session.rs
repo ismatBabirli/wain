@@ -3545,7 +3545,7 @@ impl SessionManager {
         {
             terminals = crate::terminal::end_session(session_id).await;
         }
-        crate::share::close_session(session_id);
+        crate::share::close_session(session_id).await;
 
         if agent_stopped || desk_stopped {
             stopped.push("Stopped the agent and what it started".into());
@@ -3735,7 +3735,7 @@ impl SessionManager {
         }
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::headless::close_session(session_id);
-        crate::share::close_session(session_id);
+        crate::share::close_session(session_id).await;
         // Settled is done with, so the profile goes too: an unsettled session's
         // browser starts signed out. Both, whichever browser made one.
         #[cfg(feature = "cef")]
