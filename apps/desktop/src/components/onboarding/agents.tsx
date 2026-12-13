@@ -106,7 +106,12 @@ export function useAgentSetup(): AgentSetup {
       await invoke<boolean>("ensure_git", {}, LOCAL);
       return true;
     } catch (err) {
-      mark(harness, "failed", `${AGENT_LABELS[harness]}${NEEDS_GIT}${err}`);
+      // No winget to install Git with (LTSC, Server, older Windows 10): the
+      // download page is the way out, not this step again and again.
+      if (String(err) === "no-installer") {
+        void openUrl("https://git-scm.com/downloads/win");
+        mark(harness, "failed", `${AGENT_LABELS[harness]}${NEEDS_GIT}install it from git-scm.com`);
+      } else mark(harness, "failed", `${AGENT_LABELS[harness]}${NEEDS_GIT}${err}`);
       return false;
     }
   };
