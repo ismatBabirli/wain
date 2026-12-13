@@ -43,7 +43,7 @@ struct SettingsView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: 28) {
-                    ServerCards(limit: 5)
+                    ServerCards(limit: 3)
 
                     RowGroup {
                         if cloud {
