@@ -269,7 +269,7 @@ pub async fn install_agent_in_terminal(harness: Harness) -> Result<(), String> {
         }
     }
     #[cfg(not(windows))]
-    crate::apps::run_in_terminal(harness.install_command(), "").await
+    crate::apps::run_in_terminal(&without_curl(harness.install_command(), has_tool("curl"), has_tool("wget")), "").await
 }
 
 /// Looks for the agent again rather than answering from the cache, for one the
