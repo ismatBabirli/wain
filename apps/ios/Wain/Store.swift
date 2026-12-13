@@ -1141,7 +1141,7 @@ final class Store {
     private func loadHeld(_ server: UUID) async {
         guard let c = connections[server] else { return }
         guard let flags: [HeldFlag] = try? await c.call("held_session_flags", [:], as: [HeldFlag].self) else { return }
-        let dropped = Set((heldFlags[server] ?? []).map(\.sessionId)).subtracting(flags.map(\.sessionId))
+        let dropped = Set(heldFlags[server] ?? []).subtracting(flags)
         heldFlags[server] = flags
         reoverlayHeld()
         // A flag that went away without its owner writing leaves no event to restore the row.
