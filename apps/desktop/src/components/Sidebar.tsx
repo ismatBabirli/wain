@@ -32,6 +32,7 @@ import { MoveToSpace } from "@/components/BotSpacePicker";
 import { TypingDots } from "@/components/chat/BotTranscript";
 import {
   botAt,
+  botBadge,
   greetingOf,
   moveBot,
   previewLine,
@@ -2593,8 +2594,8 @@ function BotRow({
 }) {
   const digit = useJumpDigit(sessionId ?? "");
   const [hovered, setHovered] = useState(false);
-  const badge = asking ? "asking" : unread ? "unread" : null;
-  const count = badge === "unread" ? preview?.replies || 1 : 0;
+  const badge = botBadge(asking, unread, preview?.replies);
+  const count = badge?.kind === "count" ? badge.replies : 0;
   const previousCount = useRef(count);
   const tint = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -2604,7 +2605,7 @@ function BotRow({
     }
     previousCount.current = count;
   }, [compact, count]);
-  const mask = badge === "asking" ? DOT_CUTOUT : badge === "unread" ? COUNT_CUTOUT : undefined;
+  const mask = !badge ? undefined : badge.kind === "count" ? COUNT_CUTOUT : DOT_CUTOUT;
   // Before its first chat, Wain Bot's greeting is what its chat opens on.
   // A server that words the line sends it plain: cleaning it again would eat
   // the reader's own `*`. An older one sends the raw reply.
@@ -2637,7 +2638,7 @@ function BotRow({
           }}
           data-bot-slot
           style={transform ? { transform } : undefined}
-          aria-label={iconOnly ? [bot.name, asking ? "Waiting for you" : unread ? `${preview?.replies || 1} unread` : null, working ? "Working" : null].filter(Boolean).join(", ") : undefined}
+          aria-label={iconOnly ? [bot.name, badge?.kind === "asking" ? "Waiting for you" : badge?.kind === "count" ? `${badge.replies} unread` : badge?.kind === "unread" ? "Unread" : null, working ? "Working" : null].filter(Boolean).join(", ") : undefined}
           className={cn(
             // WebKit can select a word before dispatching the context menu event.
             "group relative flex w-full cursor-pointer touch-none items-center gap-2 rounded-md text-left select-none",
@@ -2669,22 +2670,25 @@ function BotRow({
             >
               <BotAvatar seed={bot.id} avatar={bot.avatar} follow={hovered && !compact} className="block size-8 scale-[1.18]" />
             </span>
-            {badge === "asking" && (
+            {badge?.kind === "asking" && (
               <span
                 role="img"
                 aria-label="Waiting for you"
                 className="absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full bg-accent-command"
               />
             )}
-            {badge === "unread" && (
+            {(badge?.kind === "count" || badge?.kind === "unread") && (
               <span
                 role="img"
-                aria-label={`${preview?.replies || 1} unread`}
+                aria-label={badge.kind === "count" ? `${badge.replies} unread` : "Unread"}
                 // One colour for every bot: in the face's own hue it read as part of the face.
                 // Wain theme: green in light; red in dark, deeper than its own red, which is too pale under white text.
-                className="absolute -right-0.5 -bottom-0.5 flex size-4 items-center justify-center rounded-full bg-foreground text-[10px] leading-none font-semibold text-background tabular-nums [[data-theme=default][data-mode=light]_&]:bg-accent-add [[data-theme=default][data-mode=dark]_&]:bg-[oklch(0.55_0.2_25)] [[data-theme=default]_&]:text-white"
+                className={cn(
+                  "absolute -right-0.5 -bottom-0.5 flex items-center justify-center rounded-full bg-foreground text-[10px] leading-none font-semibold text-background tabular-nums [[data-theme=default][data-mode=light]_&]:bg-accent-add [[data-theme=default][data-mode=dark]_&]:bg-[oklch(0.55_0.2_25)] [[data-theme=default]_&]:text-white",
+                  badge.kind === "count" ? "size-4" : "size-2.5",
+                )}
               >
-                {preview?.replies || ""}
+                {badge.kind === "count" && badge.replies}
               </span>
             )}
             {iconOnly && digit && (
