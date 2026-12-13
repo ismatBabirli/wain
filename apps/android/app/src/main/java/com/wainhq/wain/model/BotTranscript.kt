@@ -49,6 +49,8 @@ sealed interface BotItem {
     data class Sent(override val id: String, val target: String, override val ts: String?) : BotItem
     /** A message another bot sent this one. */
     data class BotMessage(override val id: String, val botId: String, val title: String, val text: String, override val ts: String?) : BotItem
+    /** A task's report-back, folded to one line until opened. */
+    data class Report(override val id: String, val sessionId: String, val title: String, val text: String, val images: List<ImageRef>, override val ts: String?) : BotItem
     /** "Messaged" another bot, by the id `wain bot send` printed where it did. */
     data class BotSent(override val id: String, val name: String, val botId: String?, override val ts: String?) : BotItem
     /** `sessionId`: the session whose log holds it, where its undo is logged. */
@@ -103,9 +105,9 @@ sealed interface BotRow {
 }
 
 /**
- * The chat's items from one session's events. Task reports carry no row: the bot's reply already
- * says what they held. A report from a session in `routineRuns` (index entries carrying
- * `routineRun`) labels the bot's reply to it with the routine instead.
+ * The chat's items from one session's events. Task reports draw folded to one line each. A report
+ * from a session in `routineRuns` (index entries carrying `routineRun`) labels the bot's reply
+ * to it with the routine instead.
  */
 fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): List<BotItem> {
     val main = events.filter { it.isMain }
@@ -143,7 +145,11 @@ fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): L
                     p.routinePrompt != null && p.fromId != null -> {
                         if (runs.add(p.fromId)) items += BotItem.Routine(e.id, p.fromTitle?.ifEmpty { null } ?: "Routine", p.routinePrompt, e.ts)
                     }
-                    p.fromId != null -> {}
+                    p.fromId != null -> {
+                        if (p.fromId !in routineRuns) items += BotItem.Report(
+                            e.id, p.fromId, p.fromTitle ?: "", stripSender(p.text, p.fromTitle, p.fromId), p.images, e.ts,
+                        )
+                    }
                     !p.kickoff -> items += BotItem.User(e.id, p.text, p.images, reactions[e.id], e.ts)
                 }
             }

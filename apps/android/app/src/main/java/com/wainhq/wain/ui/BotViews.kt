@@ -443,6 +443,88 @@ fun BotUserBubble(text: String, images: List<ImageRef> = emptyList(), reaction: 
     }
 }
 
+/**
+ * An agent-sent message or task report folded to one line: who sent it, then the start of its
+ * text. Tapping anywhere opens its card; TalkBack reads "Message from X, collapsed. Double-tap
+ * to expand.", and a report's "Show less" reads "Collapse report".
+ */
+@Composable
+private fun FoldedMessage(
+    face: @Composable (Unit) -> Unit,
+    name: String,
+    label: String? = null,
+    preview: String,
+    ariaLabel: String,
+    showLess: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+        if (!open) {
+            Row(
+                Modifier
+                    .wrapContentWidth()
+                    .clip(CircleShape)
+                    .background(Wain.card)
+                    .border(1.dp, Wain.border, CircleShape)
+                    .clickable(role = androidx.compose.ui.semantics.Role.Button) { open = true }
+                    .semantics {
+                        contentDescription = "$ariaLabel, collapsed"
+                        stateDescription = "collapsed"
+                    }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                face(Unit)
+                Text(name, style = Wain.Font.subhead.copy(color = Wain.text), maxLines = 1)
+                Text(preview, style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Chevron(false)
+            }
+        } else {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(Wain.Radius.lg))
+                    .background(Wain.card)
+                    .border(1.dp, Wain.border, RoundedCornerShape(Wain.Radius.lg))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(role = androidx.compose.ui.semantics.Role.Button) { open = false }
+                        .semantics {
+                            contentDescription = "$ariaLabel, expanded"
+                            stateDescription = "expanded"
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    face(Unit)
+                    Text(name, style = Wain.Font.subhead.copy(color = Wain.text), maxLines = 1)
+                    if (label != null) Text(label, style = Wain.Font.footnote.copy(color = Wain.secondary))
+                    Spacer(Modifier.weight(1f))
+                    Chevron(true)
+                }
+                content()
+                if (showLess) {
+                    Text(
+                        "Show less",
+                        style = Wain.Font.footnote.copy(color = Wain.secondary),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(role = androidx.compose.ui.semantics.Role.Button) { open = false }
+                            .semantics { contentDescription = "Collapse report" }
+                            .padding(vertical = 4.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, hiddenCard: Boolean, openTask: (SessionKey) -> Unit, openSession: (SessionKey) -> Unit, openRoutines: () -> Unit) {
     val store = LocalStore.current
@@ -525,9 +607,29 @@ private fun BotRowView(key: SessionKey, row: BotRow, late: Boolean, hiddenCard: 
             }
             is BotItem.Issues -> IssueCardView(key.server, item, settled = store.items[key]?.archived == true)
             is BotItem.Task -> line("Started a new task") { taskChip(item.sessionId, item.title) }
-            is BotItem.BotMessage -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                line("Message from") { botChip(item.botId, item.title) }
-                BotUserBubble(item.text)
+            is BotItem.BotMessage -> FoldedMessage(
+                face = { sender ->
+                    val bot = store.bots[key.server]?.firstOrNull { it.id == item.botId }
+                    if (bot != null) BotFace(bot, 20.dp) else BotFace(item.botId, size = 20.dp)
+                },
+                name = item.title.ifEmpty { "Another bot" },
+                preview = item.text.lineSequence().firstOrNull()?.trim().orEmpty(),
+                ariaLabel = "Message from ${item.title.ifEmpty { "Another bot" }}",
+            ) {
+                Text(item.text, style = Wain.Font.body.copy(color = Wain.text))
+            }
+            is BotItem.Report -> FoldedMessage(
+                face = { BotFace(item.sessionId, size = 20.dp) },
+                name = item.title.ifEmpty { "Task" },
+                label = "Report",
+                preview = item.text.lineSequence().firstOrNull()?.trim().orEmpty(),
+                ariaLabel = "Report from ${item.title.ifEmpty { "Task" }}",
+                showLess = true,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MarkdownText(item.text, agent = true)
+                    if (item.images.isNotEmpty()) Thumbnails(item.images, end = true, sent = true)
+                }
             }
             is BotItem.BotSent -> line("Messaged") { botChip(item.botId, item.name) }
             is BotItem.Learned -> LearnedRow(SessionKey(key.server, item.sessionId), item)

@@ -59,6 +59,28 @@ const EVENTS: AgentEvent[] = [
     "Delivered.\nDelivered.",
   ),
   say("Nudged both on the vps."),
+  // A task's report and another bot's message (#500): each folds to one line,
+  // and opens to its card on a click.
+  event({
+    type: "user_message",
+    text: "Done. The guard sent /login back to itself once the session cookie expired, so the page reloaded forever.\n\nWhat changed:\n- The guard lets /login and /logout through without a session.\n- An expired cookie is cleared, and sign-in keeps the page you were on.",
+    images: [],
+    issues: [],
+    baseline: null,
+    queued: false,
+    cwd: null,
+    from: { sessionId: SIDEBAR, title: TASKS[SIDEBAR], machine: null },
+  }),
+  event({
+    type: "user_message",
+    text: "Copy checked. Option B reads better: \"Signed out. Sign in again to carry on where you left off.\" It says what happened and what to do next.",
+    images: [],
+    issues: [],
+    baseline: null,
+    queued: false,
+    cwd: null,
+    from: { sessionId: "designer-demo", title: "Designer", machine: null, botId: "designer-demo-bot" },
+  }),
 ];
 
 const taskOf = (id: string): BotTask | undefined => {

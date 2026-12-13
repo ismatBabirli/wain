@@ -1,5 +1,7 @@
-import { Undo2 } from "lucide-react";
-import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import { ChevronDown, ChevronUp, Undo2 } from "lucide-react";
+import { memo, useEffect, useMemo, useState, useId, type ReactNode } from "react";
+
+import BotAvatar from "@/components/BotAvatar";
 
 import AssistantMessage from "@/components/chat/AssistantMessage";
 import DiffView from "@/components/chat/DiffView";
@@ -12,7 +14,7 @@ import UserMessage from "@/components/chat/UserMessage";
 import { OrbLine } from "@/components/chat/WorkingIndicator";
 import { useStreamingBlock, useStreamingKind } from "@/hooks/useStreamingBlock";
 import { seededAvatar } from "@/lib/botAvatar";
-import { botNamed, useBots } from "@/lib/bots";
+import { botNamed, previewLine, useBots } from "@/lib/bots";
 import {
   botRows,
   chatItems,
@@ -78,10 +80,10 @@ export default function BotTranscript({
   const bots = useBots();
   const items = useMemo(() => chatItems(segments), [segments]);
   const events = segments.at(-1)?.events;
-  // "From" rows, a task's messages to the bot, are hidden for now: the bot's
-  // reply already says what came in. To draw them again, swap these back.
-  // const rows = useMemo(() => botRows(items), [items]);
-  const rows = useMemo(() => botRows(items.filter((i) => i.kind !== "report")), [items]);
+  // "From" rows, a task's reports, draw folded to one line each
+  // (`FoldedMessage` in `TalkLine`): the bot's reply still carries what came
+  // in, and the report opens in place where the reader wants it.
+  const rows = useMemo(() => botRows(items), [items]);
   const context = useMemo(() => (focus ? taskContext(items, focus.sessionId) : null), [items, focus]);
   const [lit, setLit] = useState(false);
   // The divider sits above the first row past the saved mark, and the mark never
@@ -226,25 +228,26 @@ const ChatRow = memo(function ChatRow({ item, time, tight, isNew, bots, taskOf, 
       {item.kind === "learned" ? (
         <LearnedLine sessionId={item.sessionId} commit={item.commit} file={item.file} undone={item.undone} />
       ) : item.kind === "botMessage" ? (
-        <>
-          <BotLine
-            verb={item.event.payload.type === "user_message" && item.event.payload.from?.reply ? "Reply from" : "Message from"}
-            incoming
-            bot={bots.find((b) => b.id === item.botId)}
-            fallback={{ id: item.botId, title: item.title }}
-            onOpenBot={onOpenBot}
-          />
-          {item.event.payload.type === "user_message" && (
+        item.event.payload.type === "user_message" && (
+          <FoldedMessage
+            seed={item.botId}
+            avatar={bots.find((b) => b.id === item.botId)?.avatar ?? seededAvatar(item.botId)}
+            name={bots.find((b) => b.id === item.botId)?.name ?? item.title}
+            preview={previewLine(stripSenderPrefix(item.event.payload.text, item.event.payload.from))}
+            at={item.event.ts}
+            ariaLabel={`Message from ${bots.find((b) => b.id === item.botId)?.name ?? item.title}`}
+          >
             <UserMessage
               eventId={item.event.id}
               text={stripSenderPrefix(item.event.payload.text, item.event.payload.from)}
               images={item.event.payload.images}
               issues={item.event.payload.issues}
+              bare
               onOpenSession={onOpenSession}
               onOpenBot={onOpenBot}
             />
-          )}
-        </>
+          </FoldedMessage>
+        )
       ) : item.kind === "botSent" ? (
         <BotLine
           verb="Messaged"
@@ -298,6 +301,89 @@ function partyOf(item: TalkItem, taskOf: TaskOf | undefined): Party {
   return { id: task?.sessionId ?? item.target, title: task?.title ?? "a task" };
 }
 
+/// One agent-sent message or task report, folded to a single line: who sent
+/// it, the start of its text, then the time. The line is a button
+/// (`aria-expanded`, its label names the sender); open, it is a card whose
+/// header folds it again, and a report also ends in "Show less". Each folds
+/// on its own and stays as left while scrolling; new ones arrive folded.
+function FoldedMessage({
+  seed,
+  avatar,
+  name,
+  label,
+  preview,
+  at,
+  ariaLabel,
+  showLess = false,
+  children,
+}: {
+  seed: string;
+  avatar: ReturnType<typeof seededAvatar>;
+  name: string;
+  /// Drawn muted after the name, as a report's "Report".
+  label?: string;
+  preview: string;
+  at: string;
+  ariaLabel: string;
+  showLess?: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const bodyId = useId();
+  const face = (
+    <BotAvatar still seed={seed} avatar={avatar} className="block size-5 shrink-0 scale-[1.18]" />
+  );
+  if (!open) {
+    return (
+      <button
+        type="button"
+        aria-expanded={false}
+        aria-label={ariaLabel}
+        onClick={() => setOpen(true)}
+        className="flex max-w-[85%] items-center gap-2 self-end rounded-full border border-border bg-card px-3 py-1.5 text-left text-ui"
+      >
+        {face}
+        <span className="shrink-0 font-medium">{name}</span>
+        <span className="min-w-0 flex-1 truncate text-muted-foreground">{preview}</span>
+        <span className="shrink-0 text-muted-foreground">{chatTime(at)}</span>
+        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+      </button>
+    );
+  }
+  return (
+    <div className="flex w-full max-w-[85%] flex-col self-end rounded-2xl border border-border bg-card px-4 py-3">
+      <button
+        type="button"
+        aria-expanded={true}
+        aria-controls={bodyId}
+        aria-label={ariaLabel}
+        onClick={() => setOpen(false)}
+        className="flex items-center gap-2 text-left text-ui"
+      >
+        {face}
+        <span className="font-medium">{name}</span>
+        {label && <span className="text-muted-foreground">{label}</span>}
+        <span className="ml-auto shrink-0 text-muted-foreground">{chatTime(at)}</span>
+        <ChevronUp className="size-3.5 shrink-0 text-muted-foreground" />
+      </button>
+      <div id={bodyId} className="pt-2">
+        {children}
+      </div>
+      {showLess && (
+        <button
+          type="button"
+          aria-label="Collapse report"
+          onClick={() => setOpen(false)}
+          className="flex items-center gap-1 pt-2 text-ui text-muted-foreground"
+        >
+          Show less
+          <ChevronUp className="size-3.5" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 /// A run of messages between the bot and its tasks, folded to one line naming
 /// who and which way: "Messaged", "From", or "4 messages with" for a run
 /// going both ways. The messages open beneath it on a click; folded, the
@@ -319,6 +405,34 @@ function TalkLine({
   onOpenBot?: (bot: Bot) => void;
 }) {
   const [open, setOpen] = useState(false);
+  // A lone report folds to its own pill and card, naming the task; a run of
+  // messages keeps the one line naming who and which way.
+  const lone = items.length === 1 ? items[0] : undefined;
+  if (lone?.kind === "report" && lone.event.payload.type === "user_message") {
+    const title = taskOf?.(lone.sessionId)?.title ?? lone.title;
+    return (
+      <FoldedMessage
+        seed={lone.sessionId}
+        avatar={seededAvatar(lone.sessionId)}
+        name={title}
+        label="Report"
+        preview={previewLine(stripSenderPrefix(lone.event.payload.text, lone.event.payload.from))}
+        at={lone.event.ts}
+        ariaLabel={`Report from ${title}`}
+        showLess
+      >
+        <UserMessage
+          eventId={lone.event.id}
+          text={stripSenderPrefix(lone.event.payload.text, lone.event.payload.from)}
+          images={lone.event.payload.images}
+          issues={lone.event.payload.issues}
+          bare
+          onOpenSession={onOpenSession}
+          onOpenBot={onOpenBot}
+        />
+      </FoldedMessage>
+    );
+  }
   const parties = [...new Map(items.map((i) => partyOf(i, taskOf)).map((p) => [p.id, p])).values()];
   const from = items.filter((i) => i.kind === "report").length;
   const verb = from === 0 ? "Messaged" : from < items.length ? `${items.length} messages with` : "From";

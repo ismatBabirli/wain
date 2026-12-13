@@ -401,6 +401,88 @@ func chatTime(_ date: Date, now: Date = .now) -> String {
     return "\(day) \(clock)"
 }
 
+/// One line of a preview: the first line, trimmed, as the desktop's `previewLine`.
+private func oneLine(_ text: String) -> String {
+    text.split(separator: "\n", maxSplits: 1).first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+}
+
+/// An agent-sent message or task report folded to one line: who sent it, the
+/// start of its text, then the time. Tapping anywhere opens its card;
+/// VoiceOver reads "Message from X, collapsed. Double-tap to expand."
+private struct FoldedMessage<Content: View>: View {
+    let seed: String
+    var avatar: BotAvatar? = nil
+    let name: String
+    var label: String? = nil
+    let preview: String
+    let ts: String?
+    let ariaLabel: String
+    var showLess = false
+    @ViewBuilder let content: () -> Content
+    @State private var open = false
+
+    var body: some View {
+        if open {
+            VStack(alignment: .leading, spacing: Theme.Space.s) {
+                Button { withAnimation(Theme.motion) { open = false } } label: { header }
+                    .buttonStyle(.plain)
+                content()
+                if showLess {
+                    Button { withAnimation(Theme.motion) { open = false } } label: {
+                        HStack(spacing: 4) {
+                            Text("Show less")
+                            Image(systemName: "chevron.up").font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Collapse report")
+                }
+            }
+            .padding(Theme.Space.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.card, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).stroke(Theme.border, lineWidth: 1) }
+            .accessibilityElement(children: .contain)
+        } else {
+            Button { withAnimation(Theme.motion) { open = true } } label: {
+                HStack(spacing: Theme.Space.s) {
+                    BotFace(seed: seed, avatar: avatar, size: 20)
+                    Text(name).font(Theme.Font.subhead).fontWeight(.medium).foregroundStyle(Theme.text).lineLimit(1)
+                    Text(preview).font(Theme.Font.footnote).foregroundStyle(Theme.secondary).lineLimit(1)
+                    Spacer(minLength: Theme.Space.xs)
+                    if let time { Text(time).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary) }
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.tertiary)
+                }
+                .padding(.horizontal, Theme.Space.m)
+                .padding(.vertical, Theme.Space.s)
+                .background(Theme.card, in: .capsule)
+                .overlay { Capsule().stroke(Theme.border, lineWidth: 1) }
+            }
+            .buttonStyle(RowButtonStyle())
+            .accessibilityLabel("\(ariaLabel), collapsed")
+            .accessibilityHint("Double-tap to expand")
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: Theme.Space.s) {
+            BotFace(seed: seed, avatar: avatar, size: 20)
+            Text(name).font(Theme.Font.subhead).fontWeight(.medium).foregroundStyle(Theme.text).lineLimit(1)
+            if let label { Text(label).font(Theme.Font.footnote).foregroundStyle(Theme.secondary) }
+            Spacer(minLength: Theme.Space.xs)
+            if let time { Text(time).font(Theme.Font.footnote).foregroundStyle(Theme.tertiary) }
+            Image(systemName: "chevron.up").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.tertiary)
+        }
+        .contentShape(.rect)
+        .accessibilityLabel("\(ariaLabel), expanded")
+        .accessibilityHint("Double-tap to collapse")
+    }
+
+    private var time: String? { ts.flatMap(parseDate)?.formatted(date: .omitted, time: .shortened) }
+}
+
 private struct BotRowView: View {
     @Environment(Store.self) private var store
     @Environment(Nav.self) private var nav
@@ -463,12 +545,23 @@ private struct BotRowView: View {
                 RoutinePromptRow(name: name, prompt: prompt)
             case .line(_, let kind, let text, _):
                 CloudBotLineRow(kind: kind ?? "info", text: text)
-            case .botMessage(_, let botId, let title, let text, _):
-                VStack(alignment: .trailing, spacing: Theme.Space.xs) {
-                    line("Message from") { botChip(id: botId, name: title) }
-                    UserBubble(text: text, from: nil)
+            case .botMessage(_, let botId, let title, let text, let ts):
+                let sender = store.bots[key.server]?.first { $0.id == botId }
+                FoldedMessage(seed: sender?.id ?? botId, avatar: sender?.avatar,
+                              name: sender?.name ?? (title.isEmpty ? "Another bot" : title),
+                              preview: oneLine(text), ts: ts,
+                              ariaLabel: "Message from \(sender?.name ?? (title.isEmpty ? "Another bot" : title))") {
+                    Text(text).font(Theme.Font.body).foregroundStyle(Theme.text)
                 }
-                .frame(maxWidth: .infinity, alignment: .trailing)
+            case .report(_, let sessionId, let title, let text, let images, let ts):
+                FoldedMessage(seed: sessionId, name: title.isEmpty ? "Task" : title,
+                              label: "Report", preview: oneLine(text), ts: ts, ariaLabel: "Report from \(title.isEmpty ? "Task" : title)",
+                              showLess: true) {
+                    VStack(alignment: .leading, spacing: Theme.Space.s) {
+                        MarkdownText(text: text, issueLinks: true)
+                        if !images.isEmpty { Thumbnails(images: images) }
+                    }
+                }
             case .botSent(_, let name, let botId, _):
                 line("Messaged") { botChip(id: botId, name: name) }
             case .learned(_, let lesson, let commit, let sessionId, let undone, _):
