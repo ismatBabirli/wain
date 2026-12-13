@@ -133,10 +133,14 @@ fun VoiceOrb(size: Dp, state: Dictation, cpu: Boolean = false, turn: () -> Float
         if (Build.VERSION.SDK_INT >= 33 && !cpu) {
             val shader = RuntimeShader(PRISM)
             val brush = ShaderBrush(shader)
-            { f, dp, t -> drawPrism(shader, brush, f, dp, t) }
+            val shaderPaint: DrawScope.(OrbFrame, Float, Float) -> Unit =
+                { f, dp, t -> drawPrism(shader, brush, f, dp, t) }
+            shaderPaint
         } else {
             val prism = CpuPrism()
-            { f, dp, t -> prism.draw(this, f, dp, t) }
+            val cpuPaint: DrawScope.(OrbFrame, Float, Float) -> Unit =
+                { f, dp, t -> prism.draw(this, f, dp, t) }
+            cpuPaint
         }
     }
     Box(Modifier.size(size).drawBehind { paint(frame, size.value, turn()) })
