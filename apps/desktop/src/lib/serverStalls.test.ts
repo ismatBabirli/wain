@@ -47,12 +47,20 @@ describe("serverCard", () => {
     expect(s.offline).toBeUndefined();
   });
 
-  it("leaves out a subtask an older server still sends, held here or not", () => {
-    const sub = stall("sub", { item: item("sub", { parentSessionId: "a" }) });
+  it("leaves out a subtask's ready row an older server still sends, held here or not", () => {
+    const sub = stall("sub", { kind: "ready", item: item("sub", { parentSessionId: "a" }) });
     const far = stall("far", { item: item("far", { parentSessionId: "a" }) });
     const rows = [crew("a"), crew("sub", {}, { parentSessionId: "a" })];
+    // The waiting row stays here (the card draws it only with a need line).
     const shown = serverCard(card([stall("a"), sub, far]), rows, "local", NOW);
-    expect(shown.map((s) => s.row.item.sessionId)).toEqual(["a"]);
+    expect(shown.map((s) => s.row.item.sessionId)).toEqual(["a", "far"]);
+  });
+
+  it("keeps a subtask's waiting row carrying a need, as the server's judge does", () => {
+    const ask = stall("ask", { need: "Choose a device", item: item("ask", { parentSessionId: "a" }) });
+    const rows = [crew("a")];
+    const shown = serverCard(card([stall("a"), ask]), rows, "local", NOW);
+    expect(shown.map((s) => s.row.item.sessionId)).toEqual(["a", "ask"]);
   });
 
   it("leaves out a subtask whose parent the server judged but drew no row for", () => {

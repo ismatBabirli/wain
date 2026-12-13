@@ -331,10 +331,12 @@ fun Store.judgedStalls(server: String, botId: String, tasks: List<SessionKey>, n
     val known = card?.judged.orEmpty().toSet()
     val listed = tasks.map { it.id }.toSet()
     val local = stalls(tasks.filter { it.id !in known }, now, listed)
-    // A subtask waits on its task, never on the reader: what a server from before that rule still sends of one is left out.
+    // A subtask's ready row waits on its task, never on the reader: what a server from before that
+    // rule still sends of one is left out. Its waiting row carrying a need stays, as the server's
+    // own judge keeps it.
     val parents = listed + known + card?.rows.orEmpty().map { it.item.sessionId }
     val judged = card?.rows.orEmpty().mapNotNull { r ->
-        if (r.item.parentSessionId in parents) return@mapNotNull null
+        if (r.kind == "ready" && r.item.parentSessionId in parents) return@mapNotNull null
         val key = tasks.firstOrNull { it.id == r.item.sessionId } ?: items.keys.firstOrNull { it.id == r.item.sessionId }
         val own = key?.let { items[it] }
         // A PR its task put away judges as no PR, as the server now does (#451).
@@ -354,24 +356,28 @@ fun Store.judgedStalls(server: String, botId: String, tasks: List<SessionKey>, n
 
 /**
  * The phone's own judgement, for a server too old to send one. A subtask of a task in `listed`
- * waits on that task, never on the reader, so it draws no row.
+ * waits on that task: its ready row draws nothing, and its waiting row only where it carries a
+ * current need, as the desktop's judge keeps it.
  */
 fun Store.stalls(tasks: List<SessionKey>, now: Long = System.currentTimeMillis(), listed: Set<String> = tasks.map { it.id }.toSet()): List<Stall> =
     tasks.mapNotNull { key ->
         val item = items[key] ?: return@mapNotNull null
-        if (item.parentSessionId in listed) return@mapNotNull null
         if (item.busy || isAsking(key) || inBackground(key) || item.aside == true) return@mapNotNull null
         val touched = parseDate(item.modified) ?: return@mapNotNull null
         if (now - touched < STALL_AFTER_MS) return@mapNotNull null
         val pr = taskPr(key, item)
+        val isSubtask = item.parentSessionId in listed
+        val currentNeed = item.need?.let { n ->
+            n.text.isNotBlank() && parseDate(n.at)?.let { at -> at >= touched } == true
+        } == true
         // A draft's red check is stale by design, so it waits on the reader like any draft.
         val status = pr?.let { if (it.isDraft && prStatus(it) == "checksFailing") "draft" else prStatus(it) }
         when (status) {
             "unknown", "checksRunning", "merged" -> null
-            "ready" -> Stall(key, item, pr, true)
+            "ready" -> if (isSubtask) null else Stall(key, item, pr, true)
             // The task's to mend, through its bot: never the reader's card.
             "conflict", "checksFailing", "behind", "changesRequested" -> null
-            else -> Stall(key, item, pr, false)
+            else -> if (isSubtask && !currentNeed) null else Stall(key, item, pr, false)
         }
     }.sortedBy { it.item.modified }
 

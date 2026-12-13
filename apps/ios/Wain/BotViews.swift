@@ -1209,11 +1209,12 @@ extension Store {
         let known = Set(card?.judged ?? [])
         let listed = Set(tasks.map(\.id))
         let local = stalls(tasks.filter { !known.contains($0.id) }, now: now, listed: listed)
-        // A subtask waits on its task, never on the reader: what a server from
-        // before that rule still sends of one is left out.
+        // A subtask's ready row waits on its task, never on the reader: what a
+        // server from before that rule still sends of one is left out. Its
+        // waiting row carrying a need stays, as the server's own judge keeps it.
         let parents = listed.union(known).union((card?.rows ?? []).map(\.item.sessionId))
         let judged: [Stall] = (card?.rows ?? []).compactMap { r in
-            if let p = r.item.parentSessionId, parents.contains(p) { return nil }
+            if r.kind == "ready", let p = r.item.parentSessionId, parents.contains(p) { return nil }
             // `tasks` already prefers a connected copy over a cached one of the same task.
             let key = tasks.first { $0.id == r.item.sessionId } ?? items.keys.first { $0.id == r.item.sessionId }
             // A PR its task put away judges as no PR, as the server now does (#451).
@@ -1235,19 +1236,26 @@ extension Store {
     // ponytail: a ready PR's five minutes count from the task's last move, not from
     // when it turned ready as the desktop tracks; a PR that goes green late shows sooner.
     func stalls(_ tasks: [SessionKey], now: Date = .now, listed: Set<String>? = nil) -> [Stall] {
-        // A subtask of a listed task waits on that task, never on the reader.
+        // A subtask of a listed task waits on that task: its ready row draws
+        // nothing, and its waiting row only where it carries a current need.
         let listed = listed ?? Set(tasks.map(\.id))
         return tasks.compactMap { key -> Stall? in
-            guard let item = items[key], !listed.contains(item.parentSessionId ?? ""), !item.busy, !isAsking(key), !inBackground(key), item.aside != true,
+            guard let item = items[key], !item.busy, !isAsking(key), !inBackground(key), item.aside != true,
                   let touched = parseDate(item.modified), now.timeIntervalSince(touched) >= stallAfter else { return nil }
             let pr = taskPr(key, item)
+            let isSubtask = listed.contains(item.parentSessionId ?? "")
+            let currentNeed = item.need.flatMap { n -> Bool? in
+                guard !n.text.trimmingCharacters(in: .whitespaces).isEmpty,
+                      let at = parseDate(n.at), at >= touched else { return nil }
+                return true
+            } ?? false
             // A draft's red check is stale by design, so it waits on the reader like any draft.
             let status = pr.map { $0.isDraft && prStatus($0) == "checksFailing" ? "draft" : prStatus($0) }
             if let status, ["unknown", "checksRunning", "merged"].contains(status) { return nil }
-            if status == "ready" { return Stall(task: key, item: item, pr: pr, ready: true) }
+            if status == "ready" { return isSubtask ? nil : Stall(task: key, item: item, pr: pr, ready: true) }
             // The task's to mend, through its bot: never the reader's card.
             if let status, ["conflict", "checksFailing", "behind", "changesRequested"].contains(status) { return nil }
-            return Stall(task: key, item: item, pr: pr, ready: false)
+            return (isSubtask && !currentNeed) ? nil : Stall(task: key, item: item, pr: pr, ready: false)
         }
         .sorted { $0.item.modified < $1.item.modified }
     }
