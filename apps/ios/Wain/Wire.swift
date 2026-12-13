@@ -761,6 +761,9 @@ struct AgentEvent: Decodable, Identifiable {
     /// The routine a bot's chat draws as its prompt (#258): a run reporting back, or a
     /// notice of one Wain Cloud skipped. Kept off `Payload` so no pattern on it moves.
     var routine: RoutineNote? = nil
+    /// A user message from a routine run's session (`from.routine`), prompt or
+    /// none: such a report is hidden where its run is not held as a routine.
+    var fromRoutine = false
 
     /// A card's place in a list: names asked together share their group's, so the card keeps
     /// what its rows hold when its first one is answered elsewhere.
@@ -777,7 +780,9 @@ extension AgentEvent {
         harness = try c.decodeIfPresent(String.self, forKey: "harness")
         subagent = try c.decodeIfPresent(JSON.self, forKey: "subagent")
         payload = try c.decode(Payload.self, forKey: "payload")
-        routine = (try? c.decode(RoutineCarrier.self, forKey: "payload"))?.note
+        let carrier = try? c.decode(RoutineCarrier.self, forKey: "payload")
+        routine = carrier?.note
+        fromRoutine = carrier?.from?.routine == true
     }
 }
 

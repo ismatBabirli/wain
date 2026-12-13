@@ -180,7 +180,12 @@ struct IslandTranscript: View {
 /// opens a turn with no bubble, a reply the chat hides is dropped, and a turn
 /// left with nothing said draws nothing, bar the one running.
 func botTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
-    let shown = Set(botItems(events).map(\.id))
+    // Reports stay hidden here, as they were when `botItems` omitted them: the
+    // folded pill is the phone and desktop chat's to draw, not a prompt bubble.
+    let shown = Set(botItems(events).compactMap { item -> String? in
+        if case .report = item { return nil }
+        return item.id
+    })
     let kept = events.compactMap { e -> AgentEvent? in
         switch e.payload {
         case .assistantText: return shown.contains(e.id) ? e : nil

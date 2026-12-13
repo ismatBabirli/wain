@@ -528,6 +528,8 @@ sealed interface Payload {
     data class UserMessage(
         val text: String, val fromTitle: String?, val fromId: String?, val queued: Boolean,
         val images: List<ImageRef>, val kickoff: Boolean, val fromBot: String?, val routinePrompt: String? = null,
+        /// From a routine run's session (`from.routine`), prompt or none.
+        val fromRoutine: Boolean = false,
     ) : Payload
     data class AssistantText(val text: String) : Payload
     data class ToolStarted(val callId: String, val name: String, val toolType: String, val input: JsonElement, val title: String?) : Payload
@@ -607,6 +609,7 @@ sealed interface Payload {
                     queued = o["queued"].bool ?: false, images = images(o),
                     kickoff = o["kickoff"].bool ?: false, fromBot = from["botId"].str,
                     routinePrompt = from["prompt"].str?.takeIf { from["routine"].bool == true },
+                    fromRoutine = from["routine"].bool == true,
                 )
             }
             "assistant_text" -> AssistantText(o["text"].str ?: return null)

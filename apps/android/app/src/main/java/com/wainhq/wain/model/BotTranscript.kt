@@ -146,7 +146,8 @@ fun botItems(events: List<AgentEvent>, routineRuns: Set<String> = emptySet()): L
                         if (runs.add(p.fromId)) items += BotItem.Routine(e.id, p.fromTitle?.ifEmpty { null } ?: "Routine", p.routinePrompt, e.ts)
                     }
                     p.fromId != null -> {
-                        if (p.fromId !in routineRuns) items += BotItem.Report(
+                        // A routine run's report with no prompt stays hidden, as on desktop.
+                        if (p.fromId !in routineRuns && !p.fromRoutine) items += BotItem.Report(
                             e.id, p.fromId, p.fromTitle ?: "", stripSender(p.text, p.fromTitle, p.fromId), p.images, e.ts,
                         )
                     }

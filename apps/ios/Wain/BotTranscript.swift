@@ -116,7 +116,7 @@ func botItems(_ events: [AgentEvent], routines: Set<String> = []) -> [BotItem] {
             } else if let fromId {
                 if routines.contains(fromId.lowercased()) {
                     items.append(.routine(id: e.id, name: fromTitle ?? "Routine", ts: e.ts))
-                } else {
+                } else if !e.fromRoutine {
                     items.append(.report(id: e.id, sessionId: fromId, title: fromTitle ?? "",
                                          text: stripSender(text, title: fromTitle, id: fromId), images: images, ts: e.ts))
                 }
