@@ -43,7 +43,7 @@ data class IssueQuery(
 
     fun json(settled: Boolean) = jsonOf(
         "tracker" to tracker, "text" to text.ifEmpty { null }, "scope" to scope,
-        "teamId" to if (github) repo else team, "projectId" to if (github) null else project,
+        "teamId" to if (github) repo.ifEmpty { null } else team, "projectId" to if (github) null else project,
         "label" to if (github) label else null, "issueType" to if (github) issueType else null, "settled" to settled,
     )
 }
@@ -68,6 +68,8 @@ class IssuesModel(private val store: Store, private val cache: Cache) {
     val integrations = mutableStateMapOf<String, Integrations>()
     val integrationsFailed = mutableStateMapOf<String, Boolean>()
     val filters = mutableStateMapOf<String, IssueFilters>()
+    /** Servers from before GitHub issues could span repositories: they keep the pick-a-repo flow. */
+    val legacy = mutableStateMapOf<String, Boolean>()
     /** The tracker server last read through, so its answers draw before any server is up. */
     var home by mutableStateOf<String?>(null)
         private set
@@ -144,7 +146,9 @@ class IssuesModel(private val store: Store, private val cache: Cache) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            errors[q.key] = IssueUnavailable.from(e)
+            val why = IssueUnavailable.from(e)
+            if (q.github && q.repo.isEmpty() && why.olderServer) legacy[q.server] = true
+            else errors[q.key] = why
         } finally {
             loading--
         }

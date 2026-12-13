@@ -96,6 +96,14 @@ data class Integrations(
 /** Why a tracker read failed: `{"kind":…,"detail":…}`. */
 @Serializable
 data class IssueUnavailable(val kind: String, val detail: String? = null) {
+    /**
+     * A server from before GitHub issues could be read across every repository refusing a
+     * list with no repository: `involved` is a scope it cannot spell, and a missing
+     * `teamId` it answers "Pick a repository".
+     */
+    val olderServer: Boolean
+        get() = kind == "other" && detail != null && (detail == "Pick a repository" || "unknown variant `involved`" in detail)
+
     /** `issueErrorText`. */
     fun sentence(tracker: String): String {
         val linear = tracker == "linear"

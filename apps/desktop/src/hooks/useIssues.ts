@@ -454,21 +454,24 @@ export function asUnavailable(e: unknown): IssueUnavailable {
 
 /// The resting question, for whichever tracker is up.
 ///
-/// **`teamId` is the repository under GitHub**, and it is read from the
-/// reader's own stored pick rather than left null: a number is only addressable
-/// within a repository, so a null there is not "every repo" but "nothing to
-/// read", which is what the page's own empty state says.
-const defaultQuery = (tracker: IssueQuery["tracker"]): IssueQuery => ({
-  tracker,
-  text: null,
-  // The default is the useful one: what this person is meant to be working on.
-  scope: "assigned",
-  teamId: tracker === "github" ? readIssueRepo() : null,
-  projectId: null,
-  label: null,
-  issueType: null,
-  settled: false,
-});
+/// **`teamId` is the repository under GitHub**, read from the reader's stored
+/// pick; null there is every repository, one search for what involves them, as
+/// the pull requests page reads.
+const defaultQuery = (tracker: IssueQuery["tracker"]): IssueQuery => {
+  const repo = tracker === "github" ? readIssueRepo() : null;
+  return {
+    tracker,
+    text: null,
+    // What this person is meant to be working on: theirs in one repository,
+    // whatever involves them across all of GitHub.
+    scope: tracker === "github" && !repo ? "involved" : "assigned",
+    teamId: repo,
+    projectId: null,
+    label: null,
+    issueType: null,
+    settled: false,
+  };
+};
 
 /// The page's query as last set, kept past an unmount. The page hides rather
 /// than unmounts on a trip into a session, but the new-task view drops the
@@ -615,10 +618,17 @@ export function useIssues(active: boolean, tracker: IssueQuery["tracker"] = "lin
     setFilters(null);
   }
   // A GitHub issue opened from a chat moves the stored repo from outside the
-  // page, and the page follows it there.
+  // page, and the page follows it there. `involved` is only offered across all
+  // repositories, so landing in one repository takes that view's first scope.
   const storedRepo = useSyncExternalStore(subscribeIssueTracker, readIssueRepo);
   if (query.tracker === "github" && tracker === "github" && storedRepo && storedRepo !== query.teamId) {
-    heldQuery = { ...query, teamId: storedRepo, label: null, issueType: null };
+    heldQuery = {
+      ...query,
+      teamId: storedRepo,
+      label: null,
+      issueType: null,
+      scope: query.scope === "involved" ? "assigned" : query.scope,
+    };
     setQuery(heldQuery);
   }
   /// Bumped to force a read the query alone would not trigger — the refresh
