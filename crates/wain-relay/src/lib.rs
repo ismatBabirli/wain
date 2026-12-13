@@ -530,7 +530,7 @@ mod tests {
 
     /// The up half parks in a read of an app that wrote nothing, holding its
     /// credit, and the down half is done on `end`: only the handle going can
-    /// reach it (#490).
+    /// reach it.
     #[tokio::test]
     async fn a_reset_after_the_far_end_stops_a_pump_parked_on_its_socket() {
         let streams = Streams::default();

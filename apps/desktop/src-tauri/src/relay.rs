@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use wain_relay::{codes, Control, Ordered, Outbound, Streams};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
@@ -48,6 +48,29 @@ const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
 /// [`CERT_RETRY_MAX`]: the relay's DNS or Let's Encrypt may be down a while.
 const CERT_RETRY: Duration = Duration::from_secs(30);
 const CERT_RETRY_MAX: Duration = Duration::from_secs(15 * 60);
+/// A write to the relay may stall no longer than this: a relay that stopped
+/// reading must end the writer, and with it the session, rather than park it.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connecting onward to the local server, per visitor.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Closing a spent bridge socket: prompt, so the writer's reason reaches the
+/// reader at once.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The waits one bridge session lives by. Tests shorten them.
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    attach: Duration,
+    idle: Duration,
+    write: Duration,
+    heartbeat: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self { attach: wain_relay::ATTACH_TIMEOUT, idle: wain_relay::IDLE_TIMEOUT, write: WRITE_TIMEOUT, heartbeat: wain_relay::HEARTBEAT }
+    }
+}
 
 /// The relay's base URL for this home.
 pub async fn configured() -> String {
@@ -156,12 +179,14 @@ async fn token_seed() -> Option<[u8; 32]> {
 /// and answers the address once the relay has attached it and its
 /// certificate is in.
 pub async fn expose(base: String, target: String) -> Result<String> {
+    // Resolved before the lock, so nothing awaits under it but the spawn.
+    let dir = store::get_home_app_dir().await?.join("relay");
+    let seed = token_seed().await;
     let status = {
         let mut live = LIVE.lock().await;
         if live.as_ref().is_none_or(|l| l.key != (base.clone(), target.clone()) || l.bridge.task.is_finished()) {
             *live = None;
-            let dir = store::get_home_app_dir().await?.join("relay");
-            let bridge = Bridge::open(&base, target.clone(), dir, "relay".into(), token_seed().await);
+            let bridge = Bridge::open(&base, target.clone(), dir, "relay".into(), seed);
             *live = Some(Live { bridge, key: (base, target) });
         }
         live.as_ref().expect("set above").bridge.status()
@@ -253,6 +278,7 @@ pub fn log(scope: &str, what: &str) {
 
 /// The keys a home keeps: which server this is, and the TLS key no one else
 /// ever holds, with the certificate the relay got for it.
+#[derive(Clone)]
 struct Files {
     dir: PathBuf,
     /// Derives the identity on its first making, where given: Remote
@@ -363,11 +389,17 @@ enum End {
 
 async fn run(base: String, target: String, files: Files, scope: String, status: watch::Sender<Status>, kick: Arc<Kick>) {
     let log = |what: &str| log(&scope, what);
-    let prepared = (|| -> Result<_> {
-        let identity = files.identity()?;
-        let tls_key = files.tls_key()?;
+    // Key files off the async runtime: a slow filesystem must not park the
+    // reconnect loop before it starts.
+    let prep_files = files.clone();
+    let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
+        let identity = prep_files.identity()?;
+        let tls_key = prep_files.tls_key()?;
         Ok((identity, tls_key))
-    })();
+    })
+    .await
+    .map_err(|e| anyhow!("{e}"))
+    .and_then(|p| p);
     let (identity, tls_key) = match prepared {
         Ok(p) => p,
         Err(e) => {
@@ -380,12 +412,23 @@ async fn run(base: String, target: String, files: Files, scope: String, status: 
         }
     };
     let acceptor = Arc::new(RwLock::new(None));
-    let mut bridge = BridgeState { identity, tls_key, files, target, scope: scope.clone(), acceptor, cert_wait: CERT_RETRY };
+    let mut bridge = BridgeState { identity, tls_key, files, target, scope: scope.clone(), acceptor, cert_wait: CERT_RETRY, timeouts: Timeouts::default() };
     let url = bridge_url(&base);
     let mut attempt = 0u32;
     loop {
         log(&format!("connecting to {}, attempt {attempt}", redact(&url)));
-        match bridge.session(&url, &status, &kick).await {
+        // A panicked session is a dropped bridge like any other: logged and
+        // retried here, never a task that ends with no line in the log.
+        let began = Instant::now();
+        let end = match std::panic::AssertUnwindSafe(bridge.session(&url, &status, &kick)).catch_unwind().await {
+            Ok(end) => end,
+            Err(payload) => End::Retry {
+                reason: format!("bridge session panicked: {}", panic_text(payload)),
+                lasted: began.elapsed(),
+                now: false,
+            },
+        };
+        match end {
             End::Fatal(why) => {
                 log(&format!("stopped: {why}"));
                 status.send_modify(|s| {
@@ -415,6 +458,17 @@ async fn run(base: String, target: String, files: Files, scope: String, status: 
     }
 }
 
+/// What a caught panic carries, for the dropped line.
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        text.to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown".into()
+    }
+}
+
 /// Never logs the relay URL's key.
 fn redact(url: &str) -> String {
     match url.split_once('?') {
@@ -432,6 +486,7 @@ struct BridgeState {
     acceptor: Arc<RwLock<Option<TlsAcceptor>>>,
     /// The next wait after a refused certificate, kept across reconnects.
     cert_wait: Duration,
+    timeouts: Timeouts,
 }
 
 /// Never, for `None`.
@@ -451,13 +506,13 @@ impl BridgeState {
         use ring::signature::KeyPair;
         let started = Instant::now();
         let retry = |reason: String| End::Retry { reason, lasted: started.elapsed(), now: false };
-        let connect = tokio::time::timeout(wain_relay::ATTACH_TIMEOUT, tokio_tungstenite::connect_async(url)).await;
+        let connect = tokio::time::timeout(self.timeouts.attach, tokio_tungstenite::connect_async(url)).await;
         let mut ws = match connect {
             Ok(Ok((ws, _))) => ws,
             Ok(Err(e)) => return retry(format!("connect: {e}")),
             Err(_) => return retry("connect timed out".into()),
         };
-        let first = tokio::time::timeout(wain_relay::ATTACH_TIMEOUT, next_control(&mut ws)).await;
+        let first = tokio::time::timeout(self.timeouts.attach, next_control(&mut ws)).await;
         let nonce = match first {
             Ok(Some(Control::Challenge { nonce, .. })) => nonce,
             Ok(_) => return retry("no challenge".into()),
@@ -469,10 +524,12 @@ impl BridgeState {
             signature: wain_relay::encode_key(self.identity.sign(&wain_relay::attach_message(&nonce)).as_ref()),
             version: env!("CARGO_PKG_VERSION").into(),
         };
-        if let Err(e) = ws.send(text(&attach)).await {
-            return retry(format!("write: {e}"));
+        match tokio::time::timeout(self.timeouts.write, ws.send(text(&attach))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return retry(format!("write: {e}")),
+            Err(_) => return retry("write timed out".into()),
         }
-        let answer = tokio::time::timeout(wain_relay::ATTACH_TIMEOUT, next_control(&mut ws)).await;
+        let answer = tokio::time::timeout(self.timeouts.attach, next_control(&mut ws)).await;
         let (id, hostname, port, instance) = match answer {
             Ok(Some(Control::Attached { id, hostname, port, instance })) => (id, hostname, port, instance),
             Ok(Some(Control::AttachError { code, message })) if codes::is_fatal(&code) => return End::Fatal(format!("{code}: {message}")),
@@ -491,26 +548,9 @@ impl BridgeState {
         let poke = Arc::new(Notify::new());
         let ping_now = poke.clone();
         // Its own task, so a relay slow to read never stops this one reading.
+        let timeouts = self.timeouts;
         let writer = tokio::spawn(async move {
-            let mut ping = tokio::time::interval(wain_relay::HEARTBEAT);
-            ping.tick().await;
-            let why = loop {
-                let msg = tokio::select! {
-                    biased;
-                    Some(c) = control_rx.recv() => text(&c),
-                    Some(o) = data_rx.recv() => match o {
-                        Ordered::Data(conn, bytes) => Message::Binary(wain_relay::encode_data(conn, &bytes).into()),
-                        Ordered::End(conn) => text(&Control::End { conn }),
-                    },
-                    _ = ping.tick() => Message::Ping(Default::default()),
-                    _ = ping_now.notified() => Message::Ping(Default::default()),
-                    else => break "closed".to_string(),
-                };
-                if let Err(e) = sink.send(msg).await {
-                    break format!("write: {e}");
-                }
-            };
-            let _ = sink.close().await;
+            let why = write_bridge(sink, control_rx, data_rx, ping_now, timeouts).await;
             let _ = wrote_tx.send(why);
         });
         struct Abort(tokio::task::JoinHandle<()>);
@@ -533,12 +573,11 @@ impl BridgeState {
         }
         let _reset = ResetAll(streams.clone());
         // What is on disk serves until a renewal lands, even inside its last third.
-        let kept = std::fs::read(self.files.cert_path()).ok().filter(|pem| matches!(check_cert(pem, &hostname), Ok(Some(_))));
-        let loaded = kept.and_then(|pem| acceptor(&pem, self.tls_key.serialize_pem().as_bytes()).ok());
+        let (loaded, fresh) = self.load_kept(&hostname).await;
         let ready = loaded.is_some();
         *self.acceptor.write().unwrap_or_else(|e| e.into_inner()) = loaded;
         let mut certifying = false;
-        if self.needs_certificate(&hostname) {
+        if !fresh {
             certifying = self.certify(&hostname, &control_tx);
         }
         status.send_modify(|s| {
@@ -552,7 +591,7 @@ impl BridgeState {
         renew.tick().await;
         let mut cert_retry: Option<tokio::time::Instant> = None;
         let end = loop {
-            let probe_at = probe.unwrap_or_else(|| heard + wain_relay::IDLE_TIMEOUT);
+            let probe_at = probe.unwrap_or_else(|| heard + self.timeouts.idle);
             tokio::select! {
                 msg = stream.next() => {
                     heard = tokio::time::Instant::now();
@@ -572,12 +611,19 @@ impl BridgeState {
                             Ok(Control::Certificate { chain }) => {
                                 certifying = false;
                                 self.cert_wait = CERT_RETRY;
-                                match self.install(&chain) {
-                                    Ok(expiry) => {
+                                match tokio::time::timeout(self.timeouts.write, self.install(&chain)).await {
+                                    Ok(Ok(expiry)) => {
                                         self.log(&format!("certificate installed, expires {expiry}"));
                                         status.send_modify(|s| s.url = Some(address.clone()));
                                     }
-                                    Err(e) => self.log(&format!("certificate refused: {e:#}")),
+                                    Ok(Err(e)) => self.log(&format!("certificate refused: {e:#}")),
+                                    Err(_) => {
+                                        self.log("certificate install timed out");
+                                        // The blocking install may still land it and serve
+                                        // visitors; look again soon and publish the
+                                        // address then, rather than at the renew tick.
+                                        cert_retry = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                                    }
                                 }
                             }
                             Ok(Control::CertificateError { reason }) => {
@@ -600,7 +646,7 @@ impl BridgeState {
                 _ = tokio::time::sleep_until(probe_at) => break retry(if probe.is_some() {
                     format!("no answer {}s after the network changed", PROBE.as_secs())
                 } else {
-                    format!("relay silent {}s", wain_relay::IDLE_TIMEOUT.as_secs())
+                    format!("relay silent {}s", self.timeouts.idle.as_secs())
                 }),
                 why = &mut wrote_rx => break retry(why.unwrap_or_else(|_| "writer ended".into())),
                 change = kick.recv() => {
@@ -610,30 +656,58 @@ impl BridgeState {
                     probe = Some(tokio::time::Instant::now() + PROBE);
                     poke.notify_one();
                 }
-                _ = renew.tick() => if !certifying && self.needs_certificate(&hostname) {
+                _ = renew.tick() => if !certifying && self.needs_certificate(&hostname).await {
                     certifying = self.certify(&hostname, &control_tx);
                 },
                 _ = sleep_until_some(cert_retry) => {
                     cert_retry = None;
-                    if !certifying && self.needs_certificate(&hostname) {
+                    if !certifying && self.needs_certificate(&hostname).await {
                         certifying = self.certify(&hostname, &control_tx);
+                    } else if status.borrow().url.is_none() && !self.needs_certificate(&hostname).await {
+                        // A timed-out install that landed late: visitors are
+                        // served again, so the address goes out now.
+                        status.send_modify(|s| s.url = Some(address.clone()));
                     }
                 }
             }
         };
-        streams.reset_all();
         end
     }
 
     /// Whether the kept certificate is missing, for another name, or into
     /// the last third of its life. One on disk that would not load, its key
-    /// remade or its chain broken, is as good as missing.
-    fn needs_certificate(&self, hostname: &str) -> bool {
+    /// remade or its chain broken, is as good as missing. Off the async
+    /// runtime: the bridge reader awaits this, and a synchronous read or
+    /// parse there would park its idle watchdog with it.
+    async fn needs_certificate(&self, hostname: &str) -> bool {
         if self.acceptor.read().unwrap_or_else(|e| e.into_inner()).is_none() {
             return true;
         }
-        let Ok(pem) = std::fs::read(self.files.cert_path()) else { return true };
-        !matches!(check_cert(&pem, hostname), Ok(Some(true)))
+        let Ok(pem) = tokio::fs::read(self.files.cert_path()).await else { return true };
+        let host = hostname.to_string();
+        let fresh = tokio::task::spawn_blocking(move || check_cert(&pem, &host)).await;
+        !matches!(fresh, Ok(Ok(Some(true))))
+    }
+
+    /// The kept certificate loaded to serve with, and whether it is fresh.
+    /// Off the async runtime, like [`Self::needs_certificate`].
+    async fn load_kept(&self, hostname: &str) -> (Option<TlsAcceptor>, bool) {
+        let path = self.files.cert_path();
+        let host = hostname.to_string();
+        let key = self.tls_key.serialize_pem();
+        tokio::task::spawn_blocking(move || {
+            let Some(pem) = std::fs::read(&path).ok().filter(|pem| matches!(check_cert(pem, &host), Ok(Some(_)))) else {
+                return (None, false);
+            };
+            let fresh = matches!(check_cert(&pem, &host), Ok(Some(true)));
+            let loaded = acceptor(&pem, key.as_bytes()).ok();
+            // Fresh on disk but not loaded serves nobody, so it is asked for
+            // again at once, as `needs_certificate` has always said.
+            let serving = loaded.is_some();
+            (loaded, fresh && serving)
+        })
+        .await
+        .unwrap_or((None, false))
     }
 
     fn certify(&self, hostname: &str, out: &mpsc::UnboundedSender<Control>) -> bool {
@@ -659,13 +733,23 @@ impl BridgeState {
     }
 
     /// Saves `chain` and serves new visitors with it. Answers its expiry.
-    fn install(&self, chain: &str) -> Result<String> {
-        let acceptor = acceptor(chain.as_bytes(), self.tls_key.serialize_pem().as_bytes())?;
-        let (_, pem) = x509_parser::pem::parse_x509_pem(chain.as_bytes())?;
-        let expiry = pem.parse_x509()?.validity().not_after.to_string();
-        store::write_private_atomic(&self.files.cert_path(), chain.as_bytes())?;
-        *self.acceptor.write().unwrap_or_else(|e| e.into_inner()) = Some(acceptor);
-        Ok(expiry)
+    /// Off the async runtime, like [`Self::needs_certificate`]: the bridge
+    /// reader awaits this and must stay able to notice a dead relay.
+    async fn install(&self, chain: &str) -> Result<String> {
+        let chain = chain.to_string();
+        let key = self.tls_key.serialize_pem();
+        let path = self.files.cert_path();
+        let shared = self.acceptor.clone();
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let acceptor = acceptor(chain.as_bytes(), key.as_bytes())?;
+            let (_, pem) = x509_parser::pem::parse_x509_pem(chain.as_bytes())?;
+            let expiry = pem.parse_x509()?.validity().not_after.to_string();
+            store::write_private_atomic(&path, chain.as_bytes())?;
+            *shared.write().unwrap_or_else(|e| e.into_inner()) = Some(acceptor);
+            Ok(expiry)
+        })
+        .await
+        .map_err(|e| anyhow!("certificate install task: {e}"))?
     }
 
     fn open(&self, conn: u32, peer: &str, sni: &str, hostname: &str, streams: &Streams, out: &Outbound) {
@@ -691,7 +775,10 @@ impl BridgeState {
                     .context("TLS handshake")?;
                 let kex = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
                 log(&scope, &format!("visitor {conn} key exchange {kex:?}"));
-                let mut upstream = tokio::net::TcpStream::connect(&target).await.with_context(|| format!("connect {target}"))?;
+                let mut upstream = tokio::time::timeout(UPSTREAM_TIMEOUT, tokio::net::TcpStream::connect(&target))
+                    .await
+                    .map_err(|_| anyhow!("connect {target} timed out"))?
+                    .with_context(|| format!("connect {target}"))?;
                 let _ = upstream.set_nodelay(true);
                 let mut tls = tls;
                 match tokio::io::copy_bidirectional(&mut tls, &mut upstream).await {
@@ -749,6 +836,45 @@ fn acceptor(chain_pem: &[u8], key_pem: &[u8]) -> Result<TlsAcceptor> {
         .with_single_cert(certs, key)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Writes bridge frames until the queues close, a send fails, or a send
+/// stalls past `timeouts.write` — a relay that stopped reading must end the
+/// session through the reader's `wrote_rx`, not park this task forever.
+/// Answers why it ended, for the reader's dropped line.
+async fn write_bridge<S>(
+    mut sink: S,
+    mut control_rx: mpsc::UnboundedReceiver<Control>,
+    mut data_rx: mpsc::Receiver<Ordered>,
+    ping_now: Arc<Notify>,
+    timeouts: Timeouts,
+) -> String
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    let mut ping = tokio::time::interval(timeouts.heartbeat);
+    ping.tick().await;
+    let why = loop {
+        let msg = tokio::select! {
+            biased;
+            Some(c) = control_rx.recv() => text(&c),
+            Some(o) = data_rx.recv() => match o {
+                Ordered::Data(conn, bytes) => Message::Binary(wain_relay::encode_data(conn, &bytes).into()),
+                Ordered::End(conn) => text(&Control::End { conn }),
+            },
+            _ = ping.tick() => Message::Ping(Default::default()),
+            _ = ping_now.notified() => Message::Ping(Default::default()),
+            else => break "closed".to_string(),
+        };
+        match tokio::time::timeout(timeouts.write, sink.send(msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => break format!("write: {e}"),
+            Err(_) => break format!("write timed out after {}s", timeouts.write.as_secs()),
+        }
+    };
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await;
+    why
 }
 
 async fn next_control<S>(ws: &mut S) -> Option<Control>
@@ -847,8 +973,8 @@ mod tests {
         assert!(acceptor(fresh.as_bytes(), key.serialize_pem().as_bytes()).is_ok());
     }
 
-    #[test]
-    fn a_fresh_certificate_that_will_not_load_is_asked_for_again() {
+    #[tokio::test]
+    async fn a_fresh_certificate_that_will_not_load_is_asked_for_again() {
         let dir = std::env::temp_dir().join(format!("wain-relay-files-{}", std::process::id()));
         let files = Files::at(dir.clone(), None);
         let host = "abc.relay.localhost";
@@ -870,11 +996,14 @@ mod tests {
             scope: "test".into(),
             acceptor: Arc::new(RwLock::new(None)),
             cert_wait: CERT_RETRY,
+            timeouts: Timeouts::default(),
         };
-        assert!(bridge.needs_certificate(host), "fresh on disk, but nothing serves it");
+        assert!(bridge.needs_certificate(host).await, "fresh on disk, but nothing serves it");
+        let (loaded, fresh) = bridge.load_kept(host).await;
+        assert!(loaded.is_none() && !fresh, "and the session-start load asks again at once");
         let loaded = acceptor(cert.as_bytes(), other.serialize_pem().as_bytes()).unwrap();
         *bridge.acceptor.write().unwrap() = Some(loaded);
-        assert!(!bridge.needs_certificate(host), "loaded and fresh");
+        assert!(!bridge.needs_certificate(host).await, "loaded and fresh");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -933,5 +1062,133 @@ mod tests {
         assert!(files.identity().is_err());
         assert!(dir.join("identity.pk8").is_dir(), "left as it was");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// How a test relay misbehaves once the bridge attaches, or before it.
+    #[derive(Clone, Copy)]
+    enum RelayBehaviour {
+        /// Drops the socket with no close frame and no TLS close_notify.
+        CloseNow,
+        /// Attaches, then never sends or answers again.
+        Silent,
+        /// Accepts the socket, then never sends the challenge.
+        SilentAttach,
+    }
+
+    /// A relay on loopback doing one bad thing. Answers the bridge URL.
+    async fn fake_relay(behaviour: RelayBehaviour) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if matches!(behaviour, RelayBehaviour::SilentAttach) {
+                std::future::pending::<()>().await;
+                return;
+            }
+            let challenge = Control::Challenge { protocol: wain_relay::PROTOCOL, nonce: "test".into() };
+            ws.send(text(&challenge)).await.unwrap();
+            ws.next().await;
+            let attached = Control::Attached { id: "testid".into(), hostname: "testid.relay.localhost".into(), port: 443, instance: "test".into() };
+            ws.send(text(&attached)).await.unwrap();
+            match behaviour {
+                RelayBehaviour::CloseNow => drop(ws),
+                RelayBehaviour::Silent | RelayBehaviour::SilentAttach => std::future::pending::<()>().await,
+            }
+        });
+        (format!("ws://{addr}"), handle)
+    }
+
+    fn test_bridge(dir: PathBuf, timeouts: Timeouts) -> BridgeState {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        BridgeState {
+            identity: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(),
+            tls_key: rcgen::KeyPair::generate().unwrap(),
+            files: Files::at(dir, None),
+            target: "127.0.0.1:1".into(),
+            scope: "test".into(),
+            acceptor: Arc::new(RwLock::new(None)),
+            cert_wait: CERT_RETRY,
+            timeouts,
+        }
+    }
+
+    fn test_timeouts() -> Timeouts {
+        Timeouts { attach: Duration::from_millis(300), idle: Duration::from_millis(200), write: Duration::from_millis(300), heartbeat: Duration::from_millis(50) }
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("wain-relay-{name}-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()))
+    }
+
+    /// One bad relay against one bridge session: the session must end in a
+    /// retry, with a reason, inside the test's patience.
+    async fn session_against(behaviour: RelayBehaviour) -> String {
+        let (url, relay) = fake_relay(behaviour).await;
+        let dir = test_dir("session");
+        let mut bridge = test_bridge(dir.clone(), test_timeouts());
+        let (tx, _rx) = watch::channel(Status { state: State::Connecting, url: None, last_error: None });
+        let end = tokio::time::timeout(Duration::from_secs(5), bridge.session(&url, &tx, &Kick::default()))
+            .await
+            .expect("the session notices and ends");
+        relay.abort();
+        let _ = std::fs::remove_dir_all(dir);
+        match end {
+            End::Retry { reason, .. } => reason,
+            End::Fatal(why) => panic!("a bad relay is retried, not fatal: {why}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_closing_tcp_without_close_notify_drops_the_bridge() {
+        let reason = session_against(RelayBehaviour::CloseNow).await;
+        assert!(reason.contains("read:") || reason.contains("eof") || reason.contains("closed"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_going_silent_after_attach_drops_the_bridge() {
+        let reason = session_against(RelayBehaviour::Silent).await;
+        assert!(reason.contains("silent"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_never_answering_the_challenge_drops_the_bridge() {
+        let reason = session_against(RelayBehaviour::SilentAttach).await;
+        assert!(reason.contains("timed out"), "{reason}");
+    }
+
+    /// A sink that never takes a frame: the relay that stopped reading.
+    struct StallSink;
+
+    impl futures_util::Sink<Message> for StallSink {
+        type Error = tokio_tungstenite::tungstenite::Error;
+
+        fn poll_ready(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: Message) -> std::result::Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_whose_relay_stopped_reading_gives_up() {
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (_data_tx, data_rx) = mpsc::channel(1);
+        let timeouts = Timeouts { write: Duration::from_millis(100), heartbeat: Duration::from_secs(3600), ..test_timeouts() };
+        let writer = tokio::spawn(write_bridge(StallSink, control_rx, data_rx, Arc::new(Notify::new()), timeouts));
+        control_tx.send(Control::Window { conn: 1, bytes: 8 }).unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(2), writer).await.expect("the writer gives up").unwrap();
+        assert!(why.contains("timed out"), "{why}");
     }
 }
