@@ -691,22 +691,25 @@ impl crate::session::SessionManager {
             eprintln!("[compact first {session_id}] compaction did not start: {e:#}");
             return;
         }
-        // Noted now, with the kickoff delivered: the epoch of the compaction
-        // turn itself (its send already moved the tracker past the idle
-        // epoch). The wait ends when it moves again — that turn closed —
-        // and only ever interrupts while it has not.
-        let epoch_before = self.turn_epoch(session_id).await;
-        self.wait_for_compaction(session_id, app, epoch_before).await;
+        self.wait_for_compaction(session_id, app).await;
     }
 
     /// Waits out the compaction just started, bounded by [`COMPACT_TIMEOUT`]
     /// and the start grace, polling the turn tracker and the log. pi reports
     /// no turn while it compacts (its send closes a turn the compaction then
     /// publishes over), so its own flag is polled beside the tracker.
-    async fn wait_for_compaction(&self, session_id: &str, app: &Sink, epoch_before: Option<u64>) {
+    async fn wait_for_compaction(&self, session_id: &str, app: &Sink) {
         let started = std::time::Instant::now();
         let mut observed = false;
         let mut ended_polls = 0u32;
+        // The compaction turn's epoch, marked once it holds still for two
+        // polls with a turn in flight: the epoch moves when a turn opens
+        // (`TurnStarted`) as well as when it closes, so a single read at
+        // kickoff or first sight names the opening, not the turn. From the
+        // stable mark, the next move is that turn closing — whatever opens
+        // after it is not this wait's to judge or interrupt.
+        let mut epoch_mark: Option<u64> = None;
+        let mut prev_epoch: Option<u64> = None;
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let reading = crate::store::find_newest(session_id, |page| Some(read(page))).await.ok().flatten();
@@ -718,14 +721,12 @@ impl crate::session::SessionManager {
             } else {
                 ended_polls += 1;
             }
-            // The compaction's own turn closed once the epoch moved past the
-            // one noted at kickoff — whatever turn opened after it is not
-            // this wait's to judge or interrupt. No live child at kickoff
-            // (the compaction spawned one) leaves this to the other signals.
-            let turn_closed = match (epoch_before, self.turn_epoch(session_id).await) {
-                (Some(before), Some(now)) => now != before,
-                _ => false,
-            };
+            let epoch_now = self.turn_epoch(session_id).await;
+            if epoch_mark.is_none() && in_flight && prev_epoch.is_some() && epoch_now == prev_epoch {
+                epoch_mark = epoch_now;
+            }
+            let turn_closed = epoch_mark.is_some() && epoch_now != epoch_mark;
+            prev_epoch = epoch_now;
             let pi_compacting = crate::harness::pi::desk::find(session_id)
                 .is_some_and(|desk| desk.compacting());
             match wait_verdict(compacted, in_flight, pi_compacting, observed, ended_polls, started.elapsed(), turn_closed) {
