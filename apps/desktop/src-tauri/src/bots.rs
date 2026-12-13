@@ -2029,7 +2029,8 @@ pub async fn delete_bot(id: String, sink: Sink) -> Result<(), Fail> {
     let bot = bots.remove(at);
     save_list(&bots).await?;
     for session_id in open {
-        if let Err(e) = crate::set_session_flags(&session_id, Some(true), None, None, None, sink.clone()).await {
+        // MidTurn::Stop: deleting a bot settles over a running turn.
+        if let Err(e) = crate::write_session_flags(&session_id, Some(true), None, None, None, sink.clone(), None, None, None, crate::MidTurn::Stop).await.map(|_| ()) {
             // Back on the list, so the delete can be tried again.
             bots.insert(at, bot);
             save_list(&bots).await?;

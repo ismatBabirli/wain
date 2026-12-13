@@ -171,6 +171,7 @@ pub mod star;
 pub mod store;
 pub mod task_pr;
 pub mod thin;
+pub mod cheap_model;
 pub mod title;
 #[cfg(any(feature = "serve", feature = "desktop"))]
 #[path = "transcription/transcription.rs"]
@@ -1035,7 +1036,18 @@ async fn rename_session(session_id: String, title: String, sink: Sink) -> Result
     Ok(())
 }
 
+/// What a settle does about a turn running in the session it settles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MidTurn {
+    /// Refused, for the reader's settle and `wain session settle`.
+    Refuse,
+    /// Stopped, for a settle that must land whatever runs: a bot deleted.
+    Stop,
+}
+
 /// Writes the flags, then closes processes and tabs for sessions that settled.
+/// A settle mid-turn is refused: the sidebar's own check reads a status that
+/// can be a send behind.
 #[cfg_attr(feature = "desktop", tauri::command)]
 async fn set_session_flags(
     session_id: &str,
@@ -1049,7 +1061,7 @@ async fn set_session_flags(
         Some(_) => Some((session_processes::CASCADE.lock().await, session_processes::lock(session_id).await)),
         None => None,
     };
-    let item = write_session_flags(session_id, archived, pinned, hidden, aside, sink.clone(), locks, None, None).await?
+    let item = write_session_flags(session_id, archived, pinned, hidden, aside, sink.clone(), locks, None, None, MidTurn::Refuse).await?
         .map(|(item, _)| item);
     if archived == Some(true) && item.is_some() {
         announce_archive_verified(session_id, &sink);
@@ -1070,7 +1082,7 @@ async fn reopen_session_fenced(
 ) -> Result<Option<held_flags::Reopened>, Fail> {
     let locks = (session_processes::CASCADE.lock().await, session_processes::lock(session_id).await);
     Ok(write_session_flags(session_id, Some(false), pinned, hidden, aside, sink, Some(locks), None,
-        Some(reopen)).await?.map(|(item, targets)| held_flags::Reopened { item, targets }))
+        Some(reopen), MidTurn::Refuse).await?.map(|(item, targets)| held_flags::Reopened { item, targets }))
 }
 
 /// Applies a generation-scoped held flag under the owner lifecycle lock.
@@ -1101,7 +1113,14 @@ async fn write_session_flags(
     locks: Option<(tokio::sync::MutexGuard<'static, ()>, tokio::sync::OwnedMutexGuard<()>)>,
     request: Option<store::ArchiveRequest<'_>>,
     reopen: Option<store::ReopenRequest<'_>>,
+    mid_turn: MidTurn,
 ) -> Result<Option<(SessionIndexItem, Vec<store::ArchiveTarget>)>, Fail> {
+    // Held across the flag write alone: a send waits on it, then finds the
+    // session settled. Dropped before anything below takes the lock again.
+    let idle = match (archived, mid_turn) {
+        (Some(true), MidTurn::Refuse) => Some(manager().lock_idle(session_id).await?),
+        _ => None,
+    };
     let Some(previous) = store::get_session_index_item(session_id).await? else {
         return Ok(None);
     };
@@ -1133,6 +1152,7 @@ async fn write_session_flags(
     let Some(write) = store::write_session_flags(session_id, archived, pinned, hidden, aside, cascade, request, reopen).await? else {
         return Ok(None);
     };
+    drop(idle);
     drop(locks);
     let mut changed = write.adopted;
     changed.extend(write.targets.iter().chain(&write.detached).map(|target| target.id.clone()));
@@ -1379,7 +1399,7 @@ async fn finish_session_end(
             bots::reader_did(
                 session_id, Some(bots::Act::Settled), &sink.clone(),
                 write_session_flags(session_id, Some(true), pinned, hidden, aside, sink.clone(),
-                    Some((cascade, lifecycle)), Some(store::ArchiveRequest { id: request, remove_worktree }), None),
+                    Some((cascade, lifecycle)), Some(store::ArchiveRequest { id: request, remove_worktree }), None, MidTurn::Refuse),
             ).await.map(|result| result.map(|(item, _)| item))
         }
     };

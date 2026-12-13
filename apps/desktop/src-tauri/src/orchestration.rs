@@ -2149,6 +2149,8 @@ async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<Settle
             bail!("cannot settle session {id}: cannot verify caller lineage. Try again when the ancestor's server is reachable");
         }
     }
+    // A turn running is refused again inside, under the lock a send holds:
+    // this read alone can be a send behind.
     if settle.settled && manager().turn_in_flight(id).await {
         bail!("session {id} is mid-turn — settle it once the turn finishes, or stop it first");
     }
@@ -2163,7 +2165,7 @@ async fn settle_session(settle: wain_proto::SettleSession, ancestors: Vec<Settle
         let locks = (crate::session_processes::CASCADE.lock().await, crate::session_processes::lock(id).await);
         anyhow::ensure!(store::get_session_index_item(id).await?.is_some_and(|row| row.created == item.created),
             "The session changed before it could be archived.");
-        let (archived, _) = crate::write_session_flags(id, Some(true), None, None, None, app.clone(), Some(locks), None, None)
+        let (archived, _) = crate::write_session_flags(id, Some(true), None, None, None, app.clone(), Some(locks), None, None, crate::MidTurn::Refuse)
             .await?.context("Could not confirm the Archive.")?;
         crate::announce_archive_verified(id, app);
         return Ok(Response::Session { session: summarize(archived) });
@@ -2414,7 +2416,7 @@ pub(crate) async fn archive_for_settlement(id: &str, created: &str, request: &st
     }
     anyhow::ensure!(!manager().turn_in_flight(id).await, "The task is mid-turn. Settle it once the turn finishes.");
     let written = crate::write_session_flags(id, Some(true), None, None, None, app.clone(), Some(locks),
-        Some(store::ArchiveRequest { id: request, remove_worktree: false }), None).await?;
+        Some(store::ArchiveRequest { id: request, remove_worktree: false }), None, crate::MidTurn::Refuse).await?;
     anyhow::ensure!(written.is_some(), "Could not confirm the Archive.");
     Ok(Some(if row.worktree_name.is_none() || row.worktree_removed { SettledCheckout::None } else { SettledCheckout::Kept }))
 }
