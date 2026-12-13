@@ -786,8 +786,9 @@ struct UserBubble: View {
     }
 }
 
-/// A bubble's text stopped at twelve lines, with Show more under it inside the bubble: the
-/// desktop's `ClampedBody`. A paste otherwise fills the transcript and buries its answer.
+/// A bubble's text stopped at three lines, with Show more under it inside the bubble: the
+/// desktop's `ClampedBody`. A long prompt otherwise fills the transcript and buries its answer,
+/// and the reader already knows what they wrote, so three lines say which message it was.
 struct ClampedText: View {
     let text: String
     @State private var open = false
@@ -797,22 +798,23 @@ struct ClampedText: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             Text(text)
-                .lineLimit(open ? nil : 12)
+                .lineLimit(open ? nil : 3)
                 .textSelection(.enabled)
                 .onGeometryChange(for: CGFloat.self, of: \.size.height) { shown = $0 }
-                // Measured rather than counted off newlines: whether twelve lines hold it depends
-                // on the width, and a Show more opening onto the same lines does nothing. Twelve, not
-                // the desktop's twenty, which took half a phone screen (Android's too, #1597).
+                // Measured rather than counted off newlines: whether three lines hold it depends
+                // on the width, and a Show more opening onto the same lines does nothing.
                 .background(alignment: .top) {
                     Text(text).fixedSize(horizontal: false, vertical: true).hidden()
                         .onGeometryChange(for: CGFloat.self, of: \.size.height) { full = $0 }
                 }
             // Drawn while open too, or the bubble opens with no way back.
             if open || full > shown + 1 {
+                // VoiceOver announces the state; the same button either way, so focus stays on it.
                 Button(open ? "Show less" : "Show more") { open.toggle() }
                     .buttonStyle(.plain)
                     .font(Theme.Font.footnote)
                     .opacity(0.7)
+                    .accessibilityValue(open ? "Expanded" : "Collapsed")
             }
         }
     }

@@ -554,6 +554,14 @@ sealed interface Payload {
     data class SubagentProgress(val agentId: String, val description: String?) : Payload
     data class SubagentCompleted(val agentId: String) : Payload
     data class Error(val message: String) : Payload
+    /**
+     * A compaction finished (#515). `reason` is Wain's own: `idle` for the
+     * cache-expiry timer, `before_sending` for compact-first on a cold send;
+     * absent on a manual `/compact` and in logs predating it.
+     */
+    data class ContextCompacted(val preTokens: Long?, val postTokens: Long?, val reason: String?) : Payload {
+        val saved: Long? get() = if (preTokens != null && postTokens != null) preTokens - postTokens else null
+    }
     /** A sentence for the transcript; on a bot on Cloud, a line its machine posts, with the routine it skipped (#258). */
     data class Notice(val text: String, val routine: RoutineNote? = null) : Payload
     /** `wain session merge-card`'s card in a bot's chat. */
@@ -652,6 +660,7 @@ sealed interface Payload {
             "subagent_completed" -> SubagentCompleted(o["agentId"].str ?: "")
             "error" -> Error(o["message"].str ?: return null)
             "notice" -> Notice(o["text"].str ?: return null, decodeOrNull<RoutineNote>(o["routine"]))
+            "context_compacted" -> ContextCompacted(o["preTokens"].long, o["postTokens"].long, o["reason"].str)
             "merge_card" -> MergeCardPosted(wireJson.decodeFromJsonElement(MergeCard.serializer(), o))
             "issue_card" -> IssueCardPosted(wireJson.decodeFromJsonElement(IssueCard.serializer(), o))
             "issue_approved" -> IssueApproved(o["cardId"].str ?: return null, o["number"].int ?: return null)

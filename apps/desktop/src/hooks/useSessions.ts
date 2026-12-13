@@ -7,6 +7,12 @@ import { networkOffline, offlineFailure, subscribeNetwork } from "@/lib/network"
 import { indexRow, keptRow, loadServerCaches, saveServerCache, unreachable, withKept } from "@/lib/serverCache";
 import { loginOf, seedLogin, useMergeAccess } from "@/lib/mergeAccess";
 import { lastTurnStats, type LiveUsage, type TurnStats } from "@/lib/turnStats";
+import {
+  COMPACT_ANNOUNCEMENTS,
+  compactPhaseStep,
+  type CompactPhase,
+  type CompactSend,
+} from "@/lib/compactPhase";
 import { keptPrMark, prMarksChanged } from "@/hooks/usePrMarks";
 import { boatAsleepById, holdThroughResume, resumeBoat } from "@/lib/boat";
 import {
@@ -540,6 +546,18 @@ export function useSessions() {
     // keeps one model/effort pair, so a level set on a model the reader then
     // switched away from would otherwise be gone on the way back.
     const unsentPicks = useRef(new Map<string, UnsentPick>());
+    // Compact-first sends in flight (#515): marked before the invoke, walked
+    // by the event listener, cleared when the reader's own message lands or
+    // the send fails. The phase state draws the dock line; the announcement
+    // is what a screen reader hears, keyed so a repeat still speaks.
+    const compactSends = useRef(new Map<string, CompactSend>());
+    const [compactPhaseBySession, setCompactPhaseBySession] = useState<Record<string, CompactPhase>>({});
+    const [compactAnnouncement, setCompactAnnouncement] = useState<{ id: number; text: string } | null>(null);
+    const compactAnnouncementId = useRef(0);
+    const announceCompact = (phase: CompactPhase) => {
+      compactAnnouncementId.current += 1;
+      setCompactAnnouncement({ id: compactAnnouncementId.current, text: COMPACT_ANNOUNCEMENTS[phase] });
+    };
     // The stance the latest send carried, per session. A stance event whose
     // unsent entry still names that stance is the send's own answer (apply
     // it — even after an earlier event in the same send replaced the entry
@@ -1468,6 +1486,12 @@ const handleSendMsg = async (
       cloudReply.stage(harness === "opencode" ? "dispatching" : "sending", true);
       attempted = true;
     }
+    // Watched from here (#515): a cold chat compacts before this prompt goes
+    // out, and the listener below narrates that wait. Only an existing
+    // session can be cold; a new one has nothing to compact.
+    if (!receipt && !isNewSession && !cloudReply) {
+      compactSends.current.set(sessionId, { phase: null, kickoffAt: null });
+    }
     const outcome = receipt ?? await dispatchTaskPrompt<SendOutcome>({
       sessionId,
       prompt: message,
@@ -1602,6 +1626,12 @@ const handleSendMsg = async (
     applySentIssues();
     return true;
   } catch (e) {
+    compactSends.current.delete(sessionId);
+    setCompactPhaseBySession((prev) => {
+      if (!prev[sessionId]) return prev;
+      const { [sessionId]: _gone, ...rest } = prev;
+      return rest;
+    });
     // A rejected invoke means the turn never started, so nothing will arrive to
     // clear the status — release it here rather than leaving the composer stuck.
     // Unless a turn was already running: that one is untouched by this prompt
@@ -1646,6 +1676,11 @@ const handleSendMsg = async (
     else fail(e);
     return false;
   } finally {
+    // A warm send never showed a phase: its watch ends here. One that showed
+    // `compacting` keeps its marker until the listener sees the reader's own
+    // message land, which is the acceptance the phase line waits for.
+    const watched = compactSends.current.get(sessionId);
+    if (watched && watched.phase === null) compactSends.current.delete(sessionId);
     letGo?.();
   }
 };
@@ -3293,6 +3328,36 @@ useEffect(() => {
                 carryImages(imagesOf(cur[0].attachments), agentEvent);
                 return { ...prev, [agentEvent.sessionId]: cur.slice(1) };
               });
+            }
+
+            // Compact-first (#515): walk a send of the reader's own through
+            // its compaction. The marker is set only around that send's
+            // invoke, so a timer compaction nobody is waiting on never
+            // enters here. Each transition announces once; focus is not
+            // touched — the line and the live region only speak.
+            {
+              const watched = compactSends.current.get(agentEvent.sessionId);
+              if (watched) {
+                const { next, announcement } = compactPhaseStep(watched, agentEvent.payload, Date.now());
+                if (announcement) announceCompact(announcement);
+                if (next === null) {
+                  compactSends.current.delete(agentEvent.sessionId);
+                  setCompactPhaseBySession((prev) => {
+                    if (!prev[agentEvent.sessionId]) return prev;
+                    const { [agentEvent.sessionId]: _gone, ...rest } = prev;
+                    return rest;
+                  });
+                } else {
+                  if (next !== watched) compactSends.current.set(agentEvent.sessionId, next);
+                  if (next.phase) {
+                    setCompactPhaseBySession((prev) =>
+                      prev[agentEvent.sessionId] === next.phase
+                        ? prev
+                        : { ...prev, [agentEvent.sessionId]: next.phase! },
+                    );
+                  }
+                }
+              }
             }
 
             // The CLI announces a model request within 30ms of every tool
@@ -5073,6 +5138,6 @@ const turnStatsView = turnLive
     ? { settled: settledStats }
     : null;
 
-return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, localRunningKnown, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, renameProjectGroup, setProjectCollapsedGroup, moveProjectGroup, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, sleepSession, wakeSession, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
+return {harness, setHarness, sessions, selectedSessionId, selectedSession, sessionIndexItems: shownIndexItems, dismissedById, askDismissed, statusBySession, localRunningKnown, unreadWorking, askingSessions, archivedShown, archivedRequested: showArchived, setShowArchived, models, refreshModels, reloadModels, seedFxModels, loadingModels, modelId, effort, fast, setFast, fastNote, permissionMode, newCodexReview, hostApproval, probeCodex, setCodexReview, projects: orderedProjects, projectPath, branches, branch, useWorktree, worktreeBranch, setWorktreeBranch, refreshBranches, busy, backgroundTasks, liveTaskIds, tasksBySession, servingBySession, contextUsage, turnStatsView, error, setError, handleModelChange, setPermissionMode, handleAttachProject, handleSelectProject, handleRemoveProject, setProjectSpace, moveProject, renameProjectGroup, setProjectCollapsedGroup, moveProjectGroup, retagSpace, canAnnounce, handleSelectBranch, pendingBranch, setPendingBranch, runCheckout, setUseWorktree, handleSendMsg, retryCloudStart, compactPhaseBySession, compactAnnouncement, handleInterrupt, handleStopTask, queuedMessages, handleCancelQueued, handleRespondPermission, handleAnswerQuestions, handleSelectSessionIndexItem, handleNewSession, handleNewBotSession, restoreDraftControls, markSessionUnread, setSessionFlags, sleepSession, wakeSession, forkSession, unlinkIssue, dismissPr, restorePr, detachSession, attachSession, deleteSession, removeWorktree, reportWorktreeFailure, ensureLoaded, prefetchTranscript, setNeighbours, dropNeighbours, setOnScreen, setCrewSeen, paneState, indexSide, navGen, activeServer, botServer, setBotServer};
 
 }

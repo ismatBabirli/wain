@@ -100,7 +100,7 @@ struct RootView: View {
         let shown = nav.shownIds(store)
         let waiting = store.waitingCount(shown, dismissed: StallDismissals.parse(dismissedStalls))
         let unread = store.unreadBots(shown)
-        tabs(waiting: waiting, unread: unread)
+        rootContent(waiting: waiting, unread: unread)
             .onAppear {
                 guard let launch else { return }
                 nav.tab = .bots
@@ -183,6 +183,19 @@ struct RootView: View {
             .onChange(of: phase) { if phase == .background { autoOpen = false } }
             // ponytail: a server that takes longer than this to answer never opens its bot; a read-progress signal if that bites.
             .task { try? await Task.sleep(for: .seconds(10)); autoOpen = false }
+    }
+
+    @ViewBuilder private func rootContent(waiting: Int, unread: Int) -> some View {
+        #if DEBUG
+        // The idle-compaction surfaces demo (#515): simulator screenshots only.
+        if ProcessInfo.processInfo.environment["IDLE_COMPACTION_DEMO"] != nil {
+            IdleCompactionDemoView()
+        } else {
+            tabs(waiting: waiting, unread: unread)
+        }
+        #else
+        tabs(waiting: waiting, unread: unread)
+        #endif
     }
 
     @ViewBuilder private func tabs(waiting: Int, unread: Int) -> some View {

@@ -1,8 +1,66 @@
+diff --git a/dist/orb-core.d.ts b/dist/orb-core.d.ts
+index 1a63e2253222aedf9ef871475099c1c18c448173..ef128c7022e1a54e842bd256f83f9c5aff9512d9 100644
+--- a/dist/orb-core.d.ts
++++ b/dist/orb-core.d.ts
+@@ -109,6 +109,8 @@ export type OrbOptions = OrbLook & {
+ export declare function mountOrb(svg: SVGSVGElement, { state: asked, variant, size, speed, label, shape, render, density, dotSize, tilt, direction }?: OrbOptions): {
+     pause: () => void;
+     play: () => void;
++    /** Milliseconds until the orb next moves, 0 while it moves: a caller drawing frame by frame may sleep this long. */
++    rest(): number;
+     destroy(): void;
+ };
+ export {};
 diff --git a/dist/orb-core.js b/dist/orb-core.js
-index 06e5dbd9383aaa278caae583cbe876710a24eebd..ca316f91648fd1ec09a05a554c69369c240c769e 100644
+index 06e5dbd9383aaa278caae583cbe876710a24eebd..6a6af49ccaa913d02c29dd5f4ae2e9de91baa226 100644
 --- a/dist/orb-core.js
 +++ b/dist/orb-core.js
-@@ -373,6 +373,9 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
+@@ -76,13 +76,18 @@ const PERIOD = {
+  * on instead of jumping.
+  */
+ const clocks = new Map();
+-function tick(look, now, speed) {
++function tick(look, now, speed, rests) {
+     let c = clocks.get(look);
+     if (!c)
+         clocks.set(look, (c = { t: 0, last: now }));
+     // A frame's timestamp can predate the performance.now() that started the clock, so never step back.
+     if (now > c.last) {
+-        c.t += Math.min(now - c.last, 100) * speed;
++        const next = rests?.(c.t);
++        // A still look's wait is skipped whole and no further: capped it would drift, past it a blink would start partway.
++        if (next == null)
++            c.t += Math.min(now - c.last, 100) * speed;
++        else
++            c.t = Math.min(c.t + (now - c.last) * speed, next);
+         c.last = now;
+     }
+     return c.t;
+@@ -131,6 +136,9 @@ function yawOf(state, t) {
+     // Snap turns for most of each beat and stops dead for the rest, as the frame is caught.
+     if (state === "using-snap")
+         return ((Math.floor(t / BEAT) * SPIN + Math.min(t % BEAT, SPIN)) / PERIOD[state]) * TAU;
++    // Blink only blinks, so between blinks there is nothing to draw.
++    if (state === "idle-blink")
++        return 0;
+     return (t / PERIOD[state]) * TAU;
+ }
+ /** Working's ring axis in view space: tipped 30° toward you, then rolled 10° so its right end rides higher. */
+@@ -217,7 +225,12 @@ function snapAt(t) {
+ }
+ function blinkAt(t) {
+     const u = t % BEAT;
+-    return u < 120 ? 1.2 * (1 - ease(u / 120)) : u < 180 ? 0 : u < 430 ? 1.2 * ease((u - 180) / 250) : 1.2;
++    return u < 120 ? 1.2 * (1 - ease(u / 120)) : u < 180 ? 0 : u < BLINK ? 1.2 * ease((u - 180) / 250) : 1.2;
++}
++const BLINK = 430;
++/** Blink's still stretch: null mid-blink, else the time the next blink starts. */
++function blinkFrom(t) {
++    return t % BEAT < BLINK ? null : (Math.floor(t / BEAT) + 1) * BEAT;
+ }
+ /** Record: a recording light's pulse, from 0 (dim and small) to 1 and back every REC ms in straight lines, never resting at either end. */
+ const REC = 1200;
+@@ -373,6 +386,9 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
      let hops = 0;
      // Scroll's whole flicks so far when it pans, so each frame stacks only the new ones.
      let panned = { k: 0, m: [1, 0, 0, 0, 1, 0, 0, 0, 1] };
@@ -12,7 +70,7 @@ index 06e5dbd9383aaa278caae583cbe876710a24eebd..ca316f91648fd1ec09a05a554c69369c
      const draw = (t) => {
          const period = PERIOD[state], yaw = yawOf(state, t);
          const scroll = state === "using-scroll" ? scrollAt(t) : null;
-@@ -399,8 +402,7 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
+@@ -399,8 +415,7 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
          // How far a dot faces you right now, which the walk steers by.
          const facing = (k) => pts[k][1] * st + (-pts[k][0] * sy + pts[k][2] * cy) * ct;
          // Reasoning: how lit each dot on the walk's tail is, the head brightest.
@@ -22,7 +80,7 @@ index 06e5dbd9383aaa278caae583cbe876710a24eebd..ca316f91648fd1ec09a05a554c69369c
              const s = t / HOP, n = Math.floor(s), f = s - n;
              if (!walks[0].length) {
                  // The first walker starts at the dot facing you most; a second, at a front dot well away from it.
-@@ -412,14 +414,14 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
+@@ -412,14 +427,14 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
              for (; hops < n; hops++) {
                  walks.forEach((walk, w) => {
                      // Hop to the neighbour that faces you most, with a little chance mixed in so it wanders.
@@ -39,7 +97,7 @@ index 06e5dbd9383aaa278caae583cbe876710a24eebd..ca316f91648fd1ec09a05a554c69369c
                              score = sc;
                              best = k;
                          }
-@@ -430,15 +432,20 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
+@@ -430,15 +445,20 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
                          walk.shift();
                  });
              }
@@ -65,7 +123,7 @@ index 06e5dbd9383aaa278caae583cbe876710a24eebd..ca316f91648fd1ec09a05a554c69369c
          // It fades in and out over the first and last ~10% of each descent, so the jump back to the top doesn't show.
          const glow = Math.min(1, 3 * Math.sin(Math.PI * ((t % 6000) / 6000)));
          // The lens lives in view space, so it searches the face you see while the sphere turns under it.
-@@ -479,14 +486,19 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
+@@ -479,14 +499,19 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
          pts.forEach(([x, y, z], i) => {
              // Twist turns each dot by an angle that grows with its height: top and bottom opposite ways.
              const turn = yaw + TWIST * tw * y;
@@ -88,7 +146,7 @@ index 06e5dbd9383aaa278caae583cbe876710a24eebd..ca316f91648fd1ec09a05a554c69369c
              const d = (vz + 1) / 2;
              let r = (0.5 + 1.4 * d) * rs;
              // Opacity ramps from 0 just behind the rim to 1 at the front, so the back fades instead of leaving a haze.
-@@ -553,9 +565,9 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
+@@ -553,9 +578,9 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
                  r *= 1 + 0.6 * g;
                  a += (1 - a) * g;
              }
@@ -100,7 +158,7 @@ index 06e5dbd9383aaa278caae583cbe876710a24eebd..ca316f91648fd1ec09a05a554c69369c
                  a *= 0.5;
                  if (spark) {
                      r *= 1 + 0.8 * spark;
-@@ -637,8 +649,11 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
+@@ -637,14 +662,17 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
                  vy *= 0.92 + 0.08 * rec;
                  a *= 0.3 + 0.7 * rec;
              }
@@ -114,3 +172,31 @@ index 06e5dbd9383aaa278caae583cbe876710a24eebd..ca316f91648fd1ec09a05a554c69369c
              drawer.dot(i, c + vx * R, c - vy * R, r, a, sx, -sy2);
          });
          drawer.frame?.();
+     };
+-    const look = `${state}@${speed}`;
+-    draw(tick(look, performance.now(), speed));
++    const look = `${state}@${speed}`, rests = state === "idle-blink" ? blinkFrom : undefined;
++    draw(tick(look, performance.now(), speed, rests));
+     const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+     // Only orbs on screen redraw, and only they move their look's clock on. So an orb starts from its
+     // first frame when it first comes into view, rather than partway through, and picks up where it
+@@ -654,7 +682,7 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
+     io.observe(svg);
+     function frame(now) {
+         if (visible)
+-            draw(tick(look, now, speed));
++            draw(tick(look, now, speed, rests));
+         raf = requestAnimationFrame(frame);
+     }
+     // Paused, it stops ticking too: alone it picks up where it stopped, and beside others of its look it rejoins them in step.
+@@ -670,6 +698,10 @@ export function mountOrb(svg, { state: asked, variant, size = 20, speed = 1, lab
+     return {
+         pause,
+         play,
++        rest() {
++            const t = clocks.get(look).t, next = rests?.(t);
++            return next == null ? 0 : (next - t) / speed;
++        },
+         destroy() {
+             dead = true;
+             pause();

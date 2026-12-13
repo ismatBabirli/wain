@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { collapsedBotActivity, crewRows, crewSeen, hiddenChildren, inSidebar, leftToParent, withHiddenAsks } from "@/lib/crew";
-import type { BackgroundTask, SessionIndexItem, SessionStatus } from "@/types/events";
+import { collapsedBotActivity, crewRows, crewSeen, hiddenChildren, inSidebar, leftToParent, ownPr, withHiddenAsks } from "@/lib/crew";
+import type { BackgroundTask, PrMark, SessionIndexItem, SessionStatus } from "@/types/events";
 
 const item = (
   sessionId: string,
@@ -269,6 +269,29 @@ describe("hidden sessions", () => {
 
   it("names only the hidden children for a cascade", () => {
     expect(hiddenChildren(items, "a").map((i) => i.sessionId)).toEqual(["review"]);
+  });
+});
+
+describe("ownPr", () => {
+  const pr = (number: number) => ({ number, url: `https://github.com/o/r/pull/${number}` }) as PrMark;
+  const items = [item("bot", null), item("t", "bot"), item("same", "t"), item("own", "t")];
+  const byId = new Map(items.map((i) => [i.sessionId, i]));
+  const prs: Record<string, PrMark> = { t: pr(1), same: pr(1), own: pr(2) };
+  const rows = crewRows(items, "bot", quiet);
+  const of = (id: string) => ownPr(rows.find((r) => r.item.sessionId === id)!, (i) => prs[i.sessionId], byId);
+
+  it("names a nested row's parent", () => {
+    expect(rows.find((r) => r.item.sessionId === "same")?.parent).toBe("t");
+    expect(rows.find((r) => r.item.sessionId === "t")?.parent).toBeUndefined();
+  });
+
+  it("leaves a subtask on its parent's branch no PR of its own", () => {
+    expect(of("t")?.number).toBe(1);
+    expect(of("same")).toBeUndefined();
+  });
+
+  it("keeps a subtask's own PR", () => {
+    expect(of("own")?.number).toBe(2);
   });
 });
 

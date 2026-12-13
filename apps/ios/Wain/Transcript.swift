@@ -382,6 +382,10 @@ func buildTurns(_ events: [AgentEvent], busy: Bool) -> [Turn] {
             secretLine(e)
         case .notice:
             secretLine(e)
+        case .contextCompacted:
+            // The settled compaction row (#515), led or under the turn like
+            // every other line Wain writes into the chat.
+            secretLine(e)
         default:
             break
         }

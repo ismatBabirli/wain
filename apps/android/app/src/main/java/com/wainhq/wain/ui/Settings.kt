@@ -9,6 +9,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontFamily
 import com.wainhq.wain.store.TerminalState
+import com.wainhq.wain.wire.bool
+import com.wainhq.wain.wire.jsonOf
 import com.wainhq.wain.model.ExtraKey
 import com.wainhq.wain.store.listedServers
 import android.content.ClipData
@@ -169,6 +171,7 @@ fun SettingsScreen(focus: String?, back: () -> Unit, dictation: () -> Unit = {},
                 SettingsRow("Vault", icon = { Icon(Icons.Outlined.Key, null, Modifier.size(20.dp), tint = Wain.secondary) }) { pages.add(Page.Secrets) }
             }
             BotAutoMergeGroup()
+            IdleCompactionGroup()
             About { pages.add(Page.Licences) }
         }
         Page.Servers -> SettingsPage("Servers", ::pop) {
@@ -552,6 +555,50 @@ internal fun SettingsRow(
         when {
             external -> Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(16.dp), tint = Wain.tertiary)
             trailing && onClick != null -> Chevron(false)
+        }
+    }
+}
+
+/**
+ * Automatic idle compaction (#515), on by default: the server's stored switch, read and
+ * written on the first connected server — the machine running the chats decides, so this
+ * phone only flips it there. Drawn from what the server answers, never optimistically.
+ */
+@Composable
+private fun IdleCompactionGroup() {
+    val store = LocalStore.current
+    val scope = rememberCoroutineScope()
+    val server = store.live.firstOrNull { store.connection(it.id) != null }?.id ?: return
+    var on by remember { mutableStateOf<Boolean?>(null) }
+    // A server from before the switch refuses the read: no row there,
+    // rather than a dead one.
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(server) {
+        if (on == null) {
+            runCatching { store.call(server, "idle_compaction_enabled").bool }
+                .onSuccess { on = it }
+                .onFailure { failed = true }
+        }
+    }
+    if (failed) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        GroupLabel("Chats")
+        RowGroup {
+            SwitchRow(
+                "Automatic idle compaction", on == true,
+                content = {
+                    SwitchLabel(
+                        "Automatic idle compaction",
+                        "Shortens long idle chats to lower the cost of your next message.",
+                    )
+                },
+            ) { value ->
+                if (on == null) return@SwitchRow
+                scope.launch {
+                    runCatching { store.call(server, "set_idle_compaction", jsonOf("enabled" to value)).bool }
+                        .onSuccess { said -> if (said != null) on = said }
+                }
+            }
         }
     }
 }

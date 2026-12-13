@@ -75,6 +75,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.invisibleToUser
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -311,6 +312,30 @@ fun ReplyDock(key: SessionKey) {
                     catch (e: kotlinx.coroutines.CancellationException) { throw e }
                     catch (_: Exception) { failed = "Couldn’t cancel the scheduled pause." }
                 }
+            }
+        }
+        // Compact-first (#515): announced once per transition from the store,
+        // focus untouched. The dock line below is decorative beside it. The
+        // live region stays mounted while an announcement is current, keyed
+        // so a repeated phrase still speaks.
+        store.compactAnnouncement?.let { (id, text) ->
+            androidx.compose.runtime.key(id) {
+                Box(
+                    Modifier.size(0.dp).semantics {
+                        liveRegion = LiveRegionMode.Polite
+                        contentDescription = text
+                    },
+                )
+            }
+        }
+        store.compactPhases[key]?.let { phase ->
+            Row(
+                Modifier.padding(start = 20.dp, end = 20.dp, top = 8.dp).semantics { invisibleToUser() },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Orb(OrbKind.Working, size = 16.dp)
+                Text(phase.text, style = Wain.Font.footnote.copy(color = Wain.secondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         val focus = ComposerFocus.key == key

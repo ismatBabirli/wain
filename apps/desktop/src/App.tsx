@@ -13,6 +13,7 @@ import PrStateIcon from "@/components/PrStateIcon";
 import "./App.css";
 import Chat from "@/components/Chat";
 import ChatInput from "@/components/ChatInput";
+import CompactPhaseLine from "@/components/chat/CompactPhaseLine";
 import DiffWorkerPool from "@/components/DiffWorkerPool";
 import NoticeStack from "@/components/NoticeStack";
 import BreakOverlay from "@/components/BreakOverlay";
@@ -309,7 +310,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { collapsedBotActivity, crewRows, crewSeen, inSidebar, withHiddenAsks, type CrewRow } from "@/lib/crew";
+import { collapsedBotActivity, crewRows, crewSeen, inSidebar, ownPr, withHiddenAsks, type CrewRow } from "@/lib/crew";
 import type { Stall } from "@/lib/stalled";
 import { useStalledTasks } from "@/hooks/useStalledTasks";
 import { useLibrary } from "@/hooks/useLibrary";
@@ -430,6 +431,8 @@ function App() {
     setUseWorktree,
     handleSendMsg,
     retryCloudStart,
+    compactPhaseBySession,
+    compactAnnouncement,
     handleInterrupt,
     handleStopTask,
     queuedMessages,
@@ -1989,16 +1992,20 @@ function App() {
   // and a banner per bot when new ones land while the window is away.
   // A task whose machine is down reads its repo's marks from here: its own
   // key's are a relaunch away from gone, and stale until then.
+  const itemsById = useMemo(() => new Map(sessionIndexItems.map((i) => [i.sessionId, i])), [sessionIndexItems]);
   const taskPr = useCallback(
     (row: CrewRow): PrMark | undefined => {
-      const branch = sessionBranch(row.item);
-      const repo = offlineRepo(row.item);
-      const own = prMarks.prFor(row.item.projectPath, branch);
-      const mark = repo ? (prMarks.prFor(slugKey(repo), branch) ?? own) : own;
-      // A PR this task put away shows on none of its bot-side surfaces (#451).
-      return mark && !row.item.dismissedPrs?.some((d) => d.url === mark.url) ? mark : undefined;
+      const prOf = (item: SessionIndexItem) => {
+        const branch = sessionBranch(item);
+        const repo = offlineRepo(item);
+        const own = prMarks.prFor(item.projectPath, branch);
+        const mark = repo ? (prMarks.prFor(slugKey(repo), branch) ?? own) : own;
+        // A PR this task put away shows on none of its bot-side surfaces (#451).
+        return mark && !item.dismissedPrs?.some((d) => d.url === mark.url) ? mark : undefined;
+      };
+      return ownPr(row, prOf, itemsById);
     },
-    [prMarks.prFor, offlineRepo],
+    [prMarks.prFor, offlineRepo, itemsById],
   );
   const taskPrReadAt = useCallback(
     (row: CrewRow) => {
@@ -5604,6 +5611,15 @@ function App() {
             }}
             focusComposer={() => document.querySelector<HTMLElement>('[data-chat-composer]')?.focus()} />
         )}
+        {/* Compact-first announcements (#515): always mounted while one is
+            current, so the fallback spoken at acceptance survives the phase
+            line clearing in the same render. Mounting by key re-speaks a
+            repeated phrase; focus is never touched. */}
+        {compactAnnouncement && (
+          <span key={compactAnnouncement.id} role="status" aria-live="polite" className="sr-only">
+            {compactAnnouncement.text}
+          </span>
+        )}
         <ChatInput
           retainDraft={taskMachine?.host === "cloud"}
           sendingCloud={isCloudReplyInFlight(cloudActiveReply?.phase)}
@@ -5758,6 +5774,8 @@ function App() {
                   Your next message goes to {AGENT_LABELS[harness]}
                 </p>
               </div>
+            ) : selectedSessionId && compactPhaseBySession[selectedSessionId] ? (
+              <CompactPhaseLine phase={compactPhaseBySession[selectedSessionId]} />
             ) : selectedItem?.continueAt && (
               <AutoContinueNotice
                 at={selectedItem.continueAt}

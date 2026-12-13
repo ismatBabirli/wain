@@ -25,12 +25,17 @@ export default function Orb({
   shape, render, density, dotSize, tilt, direction, className,
 }: ComponentProps<typeof ThinkingOrb>) {
   const ref = useRef<SVGSVGElement>(null);
-  const playback = useRef<{ orb: ReturnType<typeof mountOrb>; visible: boolean } | null>(null);
+  const playback = useRef<{
+    orb: ReturnType<typeof mountOrb>;
+    visible: boolean;
+    paused: boolean;
+    sync: () => void;
+  } | null>(null);
   const syncPlayback = useEffectEvent(() => {
     const current = playback.current;
     if (!current) return;
-    if (current.visible && !paused) current.orb.play();
-    else current.orb.pause();
+    current.paused = paused;
+    current.sync();
   });
 
   useEffect(() => {
@@ -43,8 +48,43 @@ export default function Orb({
     const orb = mount();
     // The renderer skips offscreen draws but keeps requesting frames.
     orb.pause();
-    const current = { orb, visible: false };
+    const current = { orb, visible: false, paused, sync: () => {} };
     playback.current = current;
+    // Blink holds still between blinks, so it sleeps until the next one
+    // rather than redrawing the same frame. Each burst is a few frames at
+    // ~20fps; `rest()` says how long the still stretch has left.
+    const isBlink = () =>
+      state === "idle" && variant === "blink" && !motion.matches && (speed ?? 1) !== 0;
+    let timer = 0;
+    const clearTimer = () => {
+      clearTimeout(timer);
+      timer = 0;
+    };
+    const burst = () => {
+      if (!current.visible || current.paused) return;
+      current.orb.play();
+      clearTimer();
+      timer = window.setTimeout(() => {
+        current.orb.pause();
+        const rest = current.orb.rest();
+        clearTimer();
+        if (current.visible && !current.paused)
+          timer = window.setTimeout(burst, rest > 0 ? rest : GAP_MS);
+      }, GAP_MS);
+    };
+    // A sleeping orb would keep the old theme's ink until its next blink.
+    const wake = () => {
+      if (current.visible && !current.paused && isBlink()) burst();
+    };
+    sleepers.add(wake);
+    watchTheme();
+    current.sync = () => {
+      if (!current.visible || current.paused) {
+        clearTimer();
+        current.orb.pause();
+      } else if (isBlink()) burst();
+      else current.orb.play();
+    };
     const observer = new IntersectionObserver((entries) => {
       const entry = entries.at(-1);
       if (!entry || playback.current !== current) return;
@@ -54,6 +94,7 @@ export default function Orb({
     observer.observe(svg);
     const refreshMotion = () => {
       // The renderer reads the system preference when mounted.
+      clearTimer();
       current.orb.destroy();
       current.orb = mount();
       current.orb.pause();
@@ -62,6 +103,8 @@ export default function Orb({
     motion.addEventListener("change", refreshMotion);
     return () => {
       playback.current = null;
+      sleepers.delete(wake);
+      clearTimer();
       motion.removeEventListener("change", refreshMotion);
       observer.disconnect();
       current.orb.destroy();
@@ -84,6 +127,25 @@ export default function Orb({
       {...accessibility}
     />
   );
+}
+
+/// ~20fps while a blink plays: at 14px it reads the same as 60.
+const GAP_MS = 45;
+
+const sleepers = new Set<() => void>();
+let themeWatch: MutationObserver | null = null;
+
+/// Wakes the sleeping blink orbs when the theme changes, which `applyTheme`
+/// stamps on the root element. `style` alone is a tab drag writing its
+/// variables every frame, not a theme.
+function watchTheme(): void {
+  if (!themeWatch) {
+    themeWatch = new MutationObserver((records) => {
+      if (records.some((r) => r.attributeName !== "style"))
+        for (const wake of sleepers) wake();
+    });
+    themeWatch.observe(document.documentElement, { attributes: true });
+  }
 }
 
 /// Keep the Working orb's renderer and clock, with only its outer dots visible.

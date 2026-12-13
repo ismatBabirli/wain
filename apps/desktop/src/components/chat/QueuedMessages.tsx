@@ -87,7 +87,7 @@ export default function QueuedMessages({
                   data-brand={brand ? "" : undefined}
                   style={brand ? ({ "--brand": brand } as CSSProperties) : undefined}
                 >
-                  {/* Same bubble, same break rule and the same twenty-line
+                  {/* Same bubble, same break rule and the same three-line
                       clamp — see `ClampedBody` for why a held prompt cannot be
                       bounded differently to the delivered one. */}
                   <ClampedBody>

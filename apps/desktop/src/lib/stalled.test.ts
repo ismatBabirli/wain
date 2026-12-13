@@ -229,8 +229,9 @@ describe("stalledTasks", () => {
       fresh,
       new Set(["task"]),
     );
-    expect(stalls.map((s) => s.kind)).toEqual(["waiting", "fix", "ready"]);
-    expect(cardRows(stalls, []).map((s) => s.row.item.sessionId)).toEqual(["ask", "merge"]);
+    // The ready child waits on its task; the fix and the explicit need surface.
+    expect(stalls.map((s) => s.kind)).toEqual(["waiting", "fix"]);
+    expect(cardRows(stalls, []).map((s) => s.row.item.sessionId)).toEqual(["ask"]);
   });
 
   it("hands each stall to the banner once", () => {
