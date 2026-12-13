@@ -117,9 +117,13 @@ export function useAgentSetup(): AgentSetup {
     try {
       await invoke("install_agent", { harness }, LOCAL);
     } catch (err) {
-      // curl's install could not ask for the password here; sudo can, in a terminal.
-      if (String(err) === "no-privilege") return inTerminalInstall(harness);
-      return mark(harness, "failed", String(err));
+      const error = String(err);
+      // curl's install could not ask for the password here, or no package
+      // manager Wain knows could install it; sudo can, in a terminal. The
+      // reader turning the prompt down resets the row instead of failing it.
+      if (error === "no-privilege" || error === "no-installer") return inTerminalInstall(harness);
+      if (error === "cancelled") return mark(harness, null);
+      return mark(harness, "failed", error);
     }
     rereadAgentAvailability();
     await refresh();

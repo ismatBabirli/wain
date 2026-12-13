@@ -38,7 +38,17 @@ fn installer(script: &str) -> Command {
 
 #[cfg(not(windows))]
 fn has_tool(name: &str) -> bool {
-    ["/usr/bin", "/bin", "/usr/local/bin"].iter().any(|dir| std::path::Path::new(dir).join(name).is_file())
+    has_tool_in(name, std::env::var_os("PATH").as_deref())
+}
+
+/// `has_tool` over a given `PATH`: the fixed dirs a login shell always has,
+/// plus whatever `PATH` the server itself inherited — the installer runs
+/// through `/bin/sh`, which finds `curl` the same way, and on NixOS that is
+/// the only place it lives.
+#[cfg(not(windows))]
+fn has_tool_in(name: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    let on_path = path.is_some_and(|p| std::env::split_paths(p).any(|d| d.join(name).is_file()));
+    on_path || ["/usr/bin", "/bin", "/usr/local/bin"].iter().any(|dir| std::path::Path::new(dir).join(name).is_file())
 }
 
 /// Whether curl has to be installed before this agent's installer can run:
@@ -454,6 +464,20 @@ mod tests {
         let said = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{name}'s terminal line: {said} {}", String::from_utf8_lossy(&out.stderr));
         println!("{name}: its terminal line runs: {}", said.trim());
+    }
+
+    /// A tool on the inherited `PATH` counts as present, as the shell
+    /// installer would find it there (NixOS's `/run/current-system/sw/bin`).
+    #[cfg(not(windows))]
+    #[test]
+    fn a_tool_on_path_counts_as_present() {
+        let dir = std::env::temp_dir().join(format!("wain-has-tool-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("curl"), "").unwrap();
+        let path = std::env::join_paths([&dir]).unwrap();
+        assert!(has_tool_in("curl", Some(&path)));
+        assert!(!has_tool_in("wain-no-such-tool-xyz", Some(&path)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Only a machine with wget and no curl is rewritten, and only the fetch.
