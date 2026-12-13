@@ -227,9 +227,10 @@ pub async fn install_agent(harness: Harness) -> Result<(), String> {
         // pi's install.ps1 installs Node.js only when it can ask.
         #[cfg(windows)]
         if harness == Harness::Pi {
-            crate::tool_install::ensure_node()
-                .await
-                .map_err(|err| format!("pi needs Node.js, and installing it failed: {err}"))?;
+            crate::tool_install::ensure_node().await.map_err(|err| match err.as_str() {
+                crate::tool_install::NO_INSTALLER => "pi needs Node.js 22.19 or newer: install it from nodejs.org".to_string(),
+                _ => format!("pi needs Node.js, and installing it failed: {err}"),
+            })?;
         }
         let output = tokio::time::timeout(
             UPDATE_TIMEOUT,
