@@ -79,9 +79,18 @@ export function useAutoMergeCards({ items, bots, prFor, readAt, statusBySession 
       const asked = readAt(task.projectPath);
       if (!branch || !mark || mark.state !== "OPEN" || asked === undefined) continue;
       // A subtask on its parent's branch shares the parent's PR, whose card
-      // is the parent's to post in its own starter's chat.
+      // is the parent's to post in its own starter's chat — where it has one:
+      // a parent that is no task itself (the reader's own session) posts none,
+      // so this subtask's card is the only one there would be.
       const parent = byId.get(task.parentSessionId as string);
-      if (parent && !parent.archived && prFor(parent.projectPath, sessionBranch(parent))?.url === mark.url) continue;
+      if (
+        parent &&
+        !parent.archived &&
+        parent.parentSessionId &&
+        parent.parentSessionId !== parent.sessionId &&
+        prFor(parent.projectPath, sessionBranch(parent))?.url === mark.url
+      )
+        continue;
       // The watch follows the PR; the card is this task's. Another task on
       // the same branch has its own card to post and its own done entry:
       // dismissal is per task, so a URL alone must not retire them together.
