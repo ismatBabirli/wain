@@ -3141,8 +3141,19 @@ fn answer(output: impl Into<String>, data: Value) -> Response {
     Response::Terminal { output: text::mask(&output.into()), data: masked.unwrap_or(data) }
 }
 
+/// Whether the terminal the agent used last is gone for good — swept after
+/// going idle (#425), ended by the agent, or closed by the reader. A stale
+/// `LAST_USED` entry is the signal: `remove` deliberately leaves it in
+/// place, so a default lookup can tell "closed" from "never had one".
+fn last_used_gone(session_id: &str) -> bool {
+    lock(&LAST_USED).get(session_id).is_some_and(|id| get(id).is_none())
+}
+
 /// Finds the terminal a verb names: a number, a name, an id or its start, or
-/// with none the one the agent used last, or the session's only one.
+/// with none the one the agent used last, or the session's only one. When
+/// the one used last is gone, that is an error rather than a guess at
+/// whichever terminal survives: typing into the reader's terminal because
+/// the agent's was swept is never the default's to choose.
 fn find(session_id: &str, which: Option<&str>) -> Result<Arc<Term>> {
     let terms = shared(session_id);
     if let Some(which) = which.map(str::trim).filter(|w| !w.is_empty()) {
@@ -3158,8 +3169,12 @@ fn find(session_id: &str, which: Option<&str>) -> Result<Arc<Term>> {
             .cloned()
             .with_context(|| format!("no terminal {which} in this session. {}", listing(&terms)));
     }
-    if let Some(last) = lock(&LAST_USED).get(session_id).and_then(|id| terms.iter().find(|t| &t.id == id)) {
+    let last_id = lock(&LAST_USED).get(session_id).cloned();
+    if let Some(last) = last_id.as_deref().and_then(|id| terms.iter().find(|t| t.id == id)) {
         return Ok(last.clone());
+    }
+    if last_id.is_some() {
+        bail!("The terminal you used last is gone. Open one with `wain terminal new`, or name one. {}", listing(&terms));
     }
     let live: Vec<&Arc<Term>> = terms.iter().filter(|t| lock(&t.inner).running.is_some()).collect();
     match live.as_slice() {
@@ -3591,12 +3606,16 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             if command.contains('\n') {
                 bail!("`run` takes one command line. Join commands with `&&` or `;`, or put them in a script.");
             }
+            // The one used last was closed (the idle sweep, or the reader):
+            // a fresh terminal, as `run` promises, never whichever other
+            // terminal happens to be live — often the reader's.
+            let last_gone = terminal.is_none() && last_used_gone(session);
             let term = match (new, terminal) {
                 (true, _) => open(session, Who::Agent, name, None, visible).await?,
                 (false, Some(t)) => find(session, Some(&t))?,
                 (false, None) => match find(session, None) {
                     Ok(t) => t,
-                    Err(_) if shared(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
+                    Err(_) if last_gone || shared(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
                         open(session, Who::Agent, name, None, visible).await?
                     }
                     Err(e) => return Err(e),

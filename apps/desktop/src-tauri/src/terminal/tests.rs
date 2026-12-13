@@ -276,6 +276,27 @@ fn finds_a_terminal_by_number_name_or_id() {
     assert_eq!(find(&session, None).unwrap().id, first.id);
 }
 
+/// When the terminal the agent used last is gone — swept idle (#425) — a
+/// default lookup says so instead of guessing the reader's terminal, and a
+/// bare `run` can tell closed from never-had-one and open fresh.
+#[test]
+fn a_gone_last_used_terminal_is_not_replaced_by_a_guess() {
+    let session = uuid::Uuid::now_v7().to_string();
+    let users = term_in(&session, 1);
+    let _keys = live(&users);
+    let agents = term_in(&session, 2);
+    lock(&LAST_USED).insert(session.clone(), agents.id.clone());
+    assert!(!last_used_gone(&session));
+    lock(&TERMS).remove(&agents.id);
+    assert!(last_used_gone(&session), "a swept terminal reads as gone, not as never used");
+    let missing = find(&session, None).err().unwrap().to_string();
+    assert!(missing.contains("used last is gone") && missing.contains("Terminal (1)"), "{missing}");
+    // Never having used one still falls back to the only live terminal.
+    lock(&LAST_USED).remove(&session);
+    assert!(!last_used_gone(&session));
+    assert_eq!(find(&session, None).unwrap().id, users.id);
+}
+
 #[test]
 fn ls_says_what_runs_and_who_started_it() {
     let term = term();
