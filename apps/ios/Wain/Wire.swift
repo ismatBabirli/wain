@@ -250,14 +250,14 @@ struct SessionItem: Codable, Hashable {
     var status: String
     var modified: String
     var finished: Bool? = nil
-    let archived: Bool?
+    var archived: Bool?
     let branch: String?
     let worktreeName: String?
     let worktreeRemoved: Bool?
     let hidden: Bool?
-    let pinned: Bool?
+    var pinned: Bool?
     /// Set aside by the reader: started, not wanted now.
-    let aside: Bool?
+    var aside: Bool?
     /// Put to sleep by the reader (#396): agent, terminals and the processes
     /// it started are stopped, the conversation kept. Absent from an older
     /// server, which reads as awake.
@@ -284,6 +284,51 @@ struct SessionItem: Codable, Hashable {
 
     var busy: Bool { status == "in_progress" }
     var project: String { (projectPath as NSString).lastPathComponent }
+}
+
+/// One Set aside or Archive held by a server for a session whose own server
+/// is down (#1050), as `held_session_flags` spells it. The holder's machine
+/// id names its servers in its own listing, a namespace this phone cannot
+/// compare against its own ids, so the scope is the session and its
+/// generation, read off a paired connection only.
+struct HeldFlag: Codable, Hashable {
+    let machine: String
+    let sessionId: String
+    let created: String?
+    let aside: Bool?
+    let pinned: Bool?
+    let archived: Bool?
+    let removeWorktree: Bool?
+    let end: HeldEnd?
+    let at: String
+
+    struct HeldEnd: Codable, Hashable {
+        let created: String
+        let delete: Bool
+    }
+
+    /// The session generation this flag can change, when the holder knew it.
+    var generation: String? { end?.created ?? created }
+}
+
+extension SessionItem {
+    /// This row with a queued flag drawn over it, or nil where the flag
+    /// deletes the row. A flag naming no generation settles nothing: only a
+    /// flag for this generation, or a generationless set-aside, draws.
+    func overlayingHeld(_ flags: [HeldFlag]) -> SessionItem? {
+        let mine = flags.filter { $0.sessionId == sessionId }
+        guard let held = mine.first(where: { $0.generation == created })
+            ?? mine.first(where: { $0.generation == nil && $0.archived == nil && $0.removeWorktree != true })
+        else { return self }
+        if held.end?.delete == true { return nil }
+        var item = self
+        if let aside = held.aside { item.aside = aside }
+        if let pinned = held.pinned { item.pinned = pinned }
+        if let archived = held.archived { item.archived = archived }
+        // Bringing back restarts the reader's clock, which the server does with `modified`.
+        if held.aside == false, held.at > modified { item.modified = held.at }
+        return item
+    }
 }
 
 /// What a sleep or a wake answered (#396). Every field optional: the item is

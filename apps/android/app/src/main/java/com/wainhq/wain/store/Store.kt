@@ -36,6 +36,8 @@ import com.wainhq.wain.wire.BackgroundTask
 import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.DeletedEvent
 import com.wainhq.wain.wire.DismissedPr
+import com.wainhq.wain.wire.HeldFlag
+import com.wainhq.wain.wire.overlayingHeld
 import com.wainhq.wain.wire.WainError
 import com.wainhq.wain.wire.Payload
 import com.wainhq.wain.wire.PrMark
@@ -135,6 +137,9 @@ class Store(private val context: Context) {
     val serverState = mutableStateMapOf<String, ConnState>()
     var items by mutableStateOf(mapOf<SessionKey, SessionItem>())
         private set
+    /** Set asides and Archives queued on each server for sessions whose own server is down. */
+    private val heldFlags = mutableMapOf<String, List<HeldFlag>>()
+    private val allHeld: List<HeldFlag> get() = heldFlags.values.flatten()
     val transcripts = mutableStateMapOf<SessionKey, Transcript>()
     val asks = mutableStateMapOf<SessionKey, List<AgentEvent>>()
     val queued = mutableStateMapOf<SessionKey, List<Queued>>()
@@ -976,15 +981,31 @@ class Store(private val context: Context) {
             ?.let { marks[ProjectKey(key.server, item.projectPath)]?.get(it) }
             ?.takeUnless { m -> item.dismissedPrs.any { it.url == m.url } }
 
+    /** One server's held flags, read whole. Best effort: an older server refuses and holds nothing. */
+    private suspend fun loadHeld(server: String) {
+        val flags = runCatching { decodeList<HeldFlag>(call(server, "held_session_flags")) }.getOrNull() ?: return
+        heldFlags[server] = flags
+        reoverlayHeld()
+    }
+
+    /** Every row redrawn with each server's queued flags over it; a queued delete ends its row. */
+    private fun reoverlayHeld() {
+        val flags = allHeld
+        if (flags.isEmpty()) return
+        putItems(items.mapNotNull { (key, item) -> item.overlayingHeld(flags)?.let { key to it } }.toMap())
+    }
+
     private suspend fun loadIndex(server: String) {
         val epoch = dismissalEpoch
         try {
             val list = decodeList<SessionItem>(call(server, "list_session_index_items", jsonOf("archived" to false)))
+            loadHeld(server)
             // Settled rows are the settled view's to replace; built apart and written once, so the list redraws once.
             val next = items.filter { it.key.server != server || it.value.archived == true }.toMutableMap()
             for (item in list) {
                 val key = SessionKey(server, item.sessionId)
-                next[key] = merged(key, item, epoch)
+                val overlaid = merged(key, item, epoch).overlayingHeld(allHeld)
+                if (overlaid == null) next.remove(key) else next[key] = overlaid
             }
             putItems(next)
             loadErrors.remove(server)
@@ -1020,7 +1041,11 @@ class Store(private val context: Context) {
                 val now = next[key]
                 if (now != null && now.archived == true && now.modified == modified) next.remove(key)
             }
-            for (item in list) next[SessionKey(server, item.sessionId)] = merged(SessionKey(server, item.sessionId), item, epoch)
+            for (item in list) {
+                val key = SessionKey(server, item.sessionId)
+                val overlaid = merged(key, item, epoch).overlayingHeld(allHeld)
+                if (overlaid == null) next.remove(key) else next[key] = overlaid
+            }
             putItems(next)
             return null
         } finally {
@@ -1628,6 +1653,8 @@ class Store(private val context: Context) {
                 val k = SessionKey(server, s.sessionId)
                 if (s.ports.isEmpty()) serving.remove(k) else serving[k] = s.ports
             }
+            // A Set aside or Archive queued or landed on this server: redraw its rows.
+            "held_flags_changed" -> scope.launch { loadHeld(server) }
             "queue_changed" -> decodeOrNull<QueueChanged>(payload)?.let { q ->
                 // Every client's sends, the desktop's and the CLI's included; `send_msg` answers only its caller.
                 val k = SessionKey(server, q.sessionId)
@@ -1680,7 +1707,7 @@ class Store(private val context: Context) {
                     dismissalEpoch += 1
                     dismissalEpochs[liveKey] = dismissalEpoch
                 }
-                setItem(liveKey, item)
+                setItem(liveKey, item.overlayingHeld(allHeld))
                 scope.launch { loadMarks(server, force = false, only = setOf(item.projectPath)) }
                 // `bots_changed` comes from the CLI alone, and a bot the app made is first seen as its chat.
                 if (name == "session_created" && bots[server].orEmpty().none { it.path == item.cwd }) scope.launch { loadBots(server) }

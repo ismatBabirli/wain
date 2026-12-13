@@ -18,6 +18,10 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
+/// This server's own id in a held flag's `machine` — the desktop's `local`,
+/// also spelled by the desktop-only connection list.
+pub(crate) const LOCAL: &str = "local";
+
 /// One session's flag, waiting on its server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +70,28 @@ impl Held {
     /// The owner generation this action can change, when the caller knew it.
     pub(crate) fn generation(&self) -> Option<&str> {
         self.end.as_ref().map(|end| end.created.as_str()).or(self.created.as_deref())
+    }
+
+    /// Projects the queued action onto facts from its direct owner and generation.
+    pub(crate) fn overlay(&self, owner: &str, item: &mut store::SessionIndexItem) {
+        if self.machine != owner || self.session_id != item.session_id || self.receipt_only {
+            return;
+        }
+        match self.generation() {
+            Some(created) if created == item.created => {}
+            None if self.archived.is_none() && !self.remove_worktree => {}
+            _ => return,
+        }
+        item.aside = self.aside.unwrap_or(item.aside);
+        item.pinned = self.pinned.unwrap_or(item.pinned);
+        item.archived = self.end.as_ref().is_some_and(|end| end.delete) || self.archived.unwrap_or(item.archived);
+        if self.aside == Some(false) {
+            let held = chrono::DateTime::parse_from_rfc3339(&self.at);
+            let modified = chrono::DateTime::parse_from_rfc3339(&item.modified);
+            if matches!((held, modified), (Ok(held), Ok(modified)) if held > modified) {
+                item.modified.clone_from(&self.at);
+            }
+        }
     }
 
     fn targets(&self, session_id: &str, created: Option<&str>, machine: Option<&str>) -> bool {
@@ -1301,6 +1327,62 @@ mod tests {
         assert_eq!(wire["archived"], true);
         assert_eq!(wire["removeWorktree"], true);
         assert_eq!(serde_json::from_value::<Held>(wire).unwrap(), settle);
+    }
+
+    fn index_row(session_id: &str, created: &str) -> store::SessionIndexItem {
+        serde_json::from_value(serde_json::json!({
+            "sessionId": session_id, "harness": "claude_code", "cwd": "/r", "projectPath": "/r",
+            "title": "t", "status": "idle", "created": created,
+            "modified": "2026-11-01T00:00:00Z", "archived": false, "pinned": false, "aside": false,
+        }))
+        .unwrap()
+    }
+
+    /// A queued flag draws over its own generation only, from its own machine.
+    #[test]
+    fn overlay_applies_only_to_the_owner_generation() {
+        let created = "2026-11-01T00:00:00Z";
+        let mut flag = aside("s");
+        flag.created = Some(created.into());
+        flag.pinned = Some(true);
+        let mut own = index_row("s", created);
+        flag.overlay("m", &mut own);
+        assert!(own.aside && own.pinned);
+        // Another machine, another session, or a newer generation: untouched.
+        let mut other = index_row("s", "2026-11-02T00:00:00Z");
+        flag.overlay("m", &mut other);
+        assert!(!other.aside && !other.pinned);
+        let mut wrong_owner = index_row("s", created);
+        flag.overlay("someone-else", &mut wrong_owner);
+        assert!(!wrong_owner.aside);
+    }
+
+    /// A queued Archive settles its generation; a generationless settle, which
+    /// named no row, settles none. Bringing back takes the held time as modified.
+    #[test]
+    fn overlay_settles_the_generation_and_restarts_the_clock_on_bring_back() {
+        let created = "2026-11-01T00:00:00Z";
+        let settle = Held {
+            archived: Some(true), remove_worktree: true, aside: None,
+            end: Some(End { created: created.into(), delete: false, request: "r".into() }),
+            ..aside("s")
+        };
+        let mut own = index_row("s", created);
+        settle.overlay("m", &mut own);
+        assert!(own.archived);
+        let mut newer = index_row("s", "2026-11-02T00:00:00Z");
+        settle.overlay("m", &mut newer);
+        assert!(!newer.archived);
+        let nameless = Held { end: None, ..settle.clone() };
+        let mut row = index_row("s", created);
+        nameless.overlay("m", &mut row);
+        assert!(!row.archived);
+
+        let back = Held { aside: Some(false), at: "2026-11-03T00:00:00Z".into(), ..aside("s") };
+        let mut aside_row = index_row("s", created);
+        aside_row.aside = true;
+        back.overlay("m", &mut aside_row);
+        assert!(!aside_row.aside && aside_row.modified == "2026-11-03T00:00:00Z");
     }
 
     /// A send's undo goes only where the flush wrote that very flag, and once.
