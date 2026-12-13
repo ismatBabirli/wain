@@ -103,6 +103,7 @@ import com.wainhq.wain.store.judgedStalls
 import com.wainhq.wain.store.marksRead
 import com.wainhq.wain.store.mergeTask
 import com.wainhq.wain.store.stalls
+import com.wainhq.wain.store.taskPr
 import com.wainhq.wain.wire.Bot
 import com.wainhq.wain.wire.ImageRef
 import com.wainhq.wain.wire.MergeCard
@@ -1017,7 +1018,7 @@ fun BotTasksSheet(
     /** The state a task files under, the desktop's `rowState`: the PR wins over working, since merging is what the reader came for. */
     fun rank(key: SessionKey, item: SessionItem): Int {
         if (store.isAsking(key)) return 0
-        val pr = store.prMark(key, item)
+        val pr = store.taskPr(key, item)
         if (pr != null && pr.state == "OPEN" && !pr.isDraft) {
             if (verdictOf(pr) == BotVerdict.Ready) return 1
             if (prStatus(pr) in setOf("checksRunning", "needsReview", "unknown")) return 2
@@ -1119,7 +1120,7 @@ private fun TaskRow(server: String, key: SessionKey, onClick: () -> Unit) {
     val store = LocalStore.current
     val item = store.items[key] ?: return
     val asking = store.isAsking(key)
-    val pr = store.prMark(key, item)
+    val pr = store.taskPr(key, item)
     Row(
         Modifier.fillMaxWidth().height(48.dp).alpha(if (item.aside == true) 0.3f else 1f).clip(RoundedCornerShape(Wain.Radius.md))
             .clickable(onClick = onClick).padding(horizontal = 12.dp),

@@ -386,13 +386,19 @@ fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -
     let mut stalls = Vec::new();
     let waiting = waiting_on_children(tasks.iter().map(|j| j.facts), now);
     let ids = tasks.iter().map(|j| j.facts.item.session_id.as_str()).collect();
+    let by_id: HashMap<&str, &TaskFacts> = tasks.iter().map(|j| (j.facts.item.session_id.as_str(), j.facts)).collect();
     for Judged { facts, machine } in tasks {
         let item = &facts.item;
         let id = &item.session_id;
+        // A task's sub-task waits on that task, which holds its report: never
+        // on the reader, so it draws no card row and its bot hears of nothing
+        // but a fix to a PR of its own. Nudged idle, it woke its task to say
+        // nothing.
+        let parent = tree_parent(item, &ids).and_then(|p| by_id.get(p)).copied();
         // A PR this task put away judges as no PR: its host holds the mark,
         // but no ready row or fix nudge may ride on it (#451). `facts.pr`
         // itself stays raw for merge settlement, which is not a mark.
-        let pr = facts.pr.as_ref().filter(|p| !item.dismissed_prs.iter().any(|d| d.url == p.url));
+        let pr = own_pr(facts, parent).filter(|p| !item.dismissed_prs.iter().any(|d| d.url == p.url));
         let status = pr.map(stall_status);
         let pr_key = format!("{id}:{}", pr.map_or("undefined".into(), |p| p.number.to_string()));
         let ready = status.and_then(|s| (s != "unknown").then_some(s == "ready"));
@@ -439,6 +445,9 @@ fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -
             repo: pr.and_then(|p| crate::github::slug_from_pr_url(&p.url)),
         };
         if let Some(pr) = pr.filter(|_| ready == Some(true) || checking) {
+            if parent.is_some() {
+                continue;
+            }
             let since = was.unwrap_or(0).max(touched);
             if now - since >= stall_ms() {
                 let key = format!("{id}:ready:{}:{}", pr.number, item.modified);
@@ -463,6 +472,14 @@ fn stalled(tasks: &[Judged], ready_since: &mut HashMap<String, i64>, now: i64) -
     }
     stalls.sort_by_key(|s| s.row.since);
     stalls
+}
+
+/// The PR a task answers for: none for a sub-task on its parent's branch, whose
+/// PR is the parent's. Matched by the PR itself, as the client's `ownPr` does.
+fn own_pr<'a>(task: &'a TaskFacts, parent: Option<&TaskFacts>) -> Option<&'a PrMark> {
+    let pr = task.pr.as_ref()?;
+    let shared = parent.and_then(|p| p.pr.as_ref()).is_some_and(|p| p.url == pr.url && p.number == pr.number);
+    (!shared).then_some(pr)
 }
 
 /// A generic idle stall stays with the bot until it has an action for the reader.
@@ -1115,8 +1132,13 @@ async fn pass(sink: &Sink) {
             .filter_map(|i| by_id.get(i.session_id.as_str()))
             .map(|j| Judged { facts: j.facts, machine: j.machine })
             .collect();
+        // The bot hears of a shared PR's merge once, from the task that owns it.
+        let facts_of_task: HashMap<&str, &TaskFacts> =
+            judged.iter().map(|j| (j.facts.item.session_id.as_str(), j.facts)).collect();
+        let judged_ids: HashSet<&str> = facts_of_task.keys().copied().collect();
         for j in &judged {
-            if let Some(pr) = &j.facts.pr {
+            let parent = tree_parent(&j.facts.item, &judged_ids).and_then(|p| facts_of_task.get(p)).copied();
+            if let Some(pr) = own_pr(j.facts, parent) {
                 prs.insert(&j.facts.item.session_id, pr);
             }
         }
@@ -1425,9 +1447,24 @@ mod tests {
         ];
         let stalls = judge(&input, &mut HashMap::new(), at(10));
         let shown: Vec<_> = stalls.iter().filter(|s| on_card(s)).map(|s| s.row.item.session_id.as_str()).collect();
-        assert_eq!(shown, ["ask", "merge"]);
+        // The ready child waits on its task, never on the reader's card; the
+        // fix and the explicit need still surface.
+        assert_eq!(shown, ["ask"]);
         assert!(stalls.iter().any(|s| s.row.item.session_id == "fix" && s.fix.is_some()));
         assert!(!stalls.iter().any(|s| s.row.item.session_id == "idle"));
+    }
+
+    /// A sub-task on its task's branch shares the task's PR: the task's row
+    /// alone, and no fix nudge twice over.
+    #[test]
+    fn a_sub_task_on_its_tasks_branch_shares_its_pr() {
+        let conflict = mark(8, "CONFLICTING", "DIRTY", PrChecksState::Clear);
+        let mut sub = item("tester", T0);
+        sub.parent_session_id = Some("task".into());
+        let t = [facts(item("task", T0), Some(conflict.clone())), facts(sub, Some(conflict))];
+        let stalls = judge(&t, &mut HashMap::new(), at(10));
+        let ids: Vec<&str> = stalls.iter().map(|s| s.row.item.session_id.as_str()).collect();
+        assert_eq!(ids, ["task"]);
     }
 
     #[test]

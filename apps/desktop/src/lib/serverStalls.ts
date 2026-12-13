@@ -93,7 +93,14 @@ export function useServerStalls(): ReadonlyMap<ServerId, BotStalls[] | null> {
 export function serverCard(card: BotStalls | undefined, rows: readonly CrewRow[], server: ServerId, now: number): Stall[] {
   const held = new Map(rows.map((r) => [r.item.sessionId, r]));
   const waiting = waitingOnChildren(rows, now);
+  // A subtask's ready row waits on its task, never on the reader: what a
+  // server from before that rule still sends of one is left out. Its waiting
+  // row carrying a need stays, as the server's own judge keeps it.
+  const tasks = new Set([...held.keys(), ...(card?.judged ?? []), ...(card?.rows ?? []).map((r) => r.item.sessionId)]);
   return (card?.rows ?? []).flatMap((r): Stall[] => {
+    // The tree parent: a settled parent's subtask hangs under its adopter.
+    const tp = r.item.parentSessionId && tasks.has(r.item.parentSessionId) ? r.item.parentSessionId : (r.item.adoptedBy ?? r.item.parentSessionId);
+    if (r.kind === "ready" && tp && tasks.has(tp)) return [];
     const own = held.get(r.item.sessionId);
     if (waiting.has(r.item.sessionId)) return [];
     if (own && (own.item.modified !== r.item.modified || own.busy || own.asking)) return [];

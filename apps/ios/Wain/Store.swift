@@ -1225,6 +1225,28 @@ final class Store {
         return mark.flatMap { m in (item.dismissedPrs ?? []).contains { $0.url == m.url } ? nil : m }
     }
 
+    /// The PR a task answers for: none for a subtask on its parent's branch, whose PR
+    /// the parent's row carries, so no second mark, Merge or card. The parent is the
+    /// task `item` hangs under now (its live parent, else the one that adopted it);
+    /// a settled parent carries no row, so the subtask keeps its PR then.
+    func taskPr(_ key: SessionKey, _ item: SessionItem) -> PrMark? {
+        guard let pr = prMark(key, item) else { return nil }
+        func held(_ id: String) -> SessionItem? {
+            if let k = items.keys.first(where: { $0.id == id && $0.server == key.server }) { return items[k] }
+            return items.keys.first { $0.id == id }.flatMap { items[$0] }
+        }
+        let parentId: String?
+        if let p = item.parentSessionId, let heldParent = held(p), heldParent.archived != true {
+            parentId = p
+        } else {
+            parentId = item.adoptedBy ?? item.parentSessionId
+        }
+        guard let pid = parentId, pid != item.sessionId, let parent = held(pid), parent.archived != true,
+              let parentPr = prMark(SessionKey(server: key.server, id: pid), parent),
+              parentPr.url == pr.url, parentPr.number == pr.number else { return pr }
+        return nil
+    }
+
     /// One server's held flags, read whole. Best effort: an older server
     /// refuses the command and holds nothing for this phone to draw.
     private func loadHeld(_ server: UUID) async {
