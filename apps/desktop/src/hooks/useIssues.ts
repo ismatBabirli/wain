@@ -618,10 +618,17 @@ export function useIssues(active: boolean, tracker: IssueQuery["tracker"] = "lin
     setFilters(null);
   }
   // A GitHub issue opened from a chat moves the stored repo from outside the
-  // page, and the page follows it there.
+  // page, and the page follows it there. `involved` is only offered across all
+  // repositories, so landing in one repository takes that view's first scope.
   const storedRepo = useSyncExternalStore(subscribeIssueTracker, readIssueRepo);
   if (query.tracker === "github" && tracker === "github" && storedRepo && storedRepo !== query.teamId) {
-    heldQuery = { ...query, teamId: storedRepo, label: null, issueType: null };
+    heldQuery = {
+      ...query,
+      teamId: storedRepo,
+      label: null,
+      issueType: null,
+      scope: query.scope === "involved" ? "assigned" : query.scope,
+    };
     setQuery(heldQuery);
   }
   /// Bumped to force a read the query alone would not trigger — the refresh

@@ -17,9 +17,9 @@ struct PrGlyph: View {
             // out of the surface it sits on; decorative — the label carries it.
             if conflict {
                 Circle()
-                    .fill(Theme.destructive)
+                    .fill(dotfill)
                     .frame(width: 6, height: 6)
-                    .overlay { Circle().stroke(Theme.page, lineWidth: 2) }
+                    .overlay { Circle().stroke(dotcutout, lineWidth: 2) }
                     .offset(x: 2, y: -2)
                     .accessibilityHidden(true)
             }
@@ -32,6 +32,24 @@ struct PrGlyph: View {
     private var merged: Bool { mark.state == "MERGED" }
     private var failing: Bool { !merged && mark.checksState == "FAILING" }
     private var conflict: Bool { mark.mergeable == "CONFLICTING" || mark.mergeStateStatus == "DIRTY" }
+
+    // This file is also compiled into Wain Island, which has no Theme: there
+    // the always-dark panel takes the tokens' dark literals.
+    private var dotfill: Color {
+        #if os(macOS)
+        Color(red: 1, green: 100.0 / 255, blue: 103.0 / 255)
+        #else
+        Theme.destructive
+        #endif
+    }
+
+    private var dotcutout: Color {
+        #if os(macOS)
+        Color(nsColor: .windowBackgroundColor)
+        #else
+        Theme.page
+        #endif
+    }
 
     private var tone: Color {
         failing ? .red : merged ? .purple : mark.isDraft ? .secondary : .green
