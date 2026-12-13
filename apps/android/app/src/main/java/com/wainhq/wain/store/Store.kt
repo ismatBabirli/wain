@@ -628,6 +628,8 @@ class Store(private val context: Context) {
         declaredBotSpaces.remove(id)
         bots = bots - id
         loadErrors.remove(id)
+        // Its queued flags drew over other servers' rows; redraw them raw.
+        if (!heldFlags.remove(id).isNullOrEmpty()) serverState.keys.forEach { scope.launch { loadIndex(it) } }
         listed = listed - id
         botsRead = botsRead - id
         cached = cached - id
@@ -636,6 +638,8 @@ class Store(private val context: Context) {
         unreachable.remove(id)
         shared.remove(id)
         notify.remove(id)
+        // Its queued flags drew over other servers' rows; reload those rows raw.
+        if (!heldFlags.remove(id).isNullOrEmpty()) serverState.keys.forEach { scope.launch { loadIndex(it) } }
     }
 
     /**

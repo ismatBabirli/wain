@@ -444,6 +444,10 @@ final class Store {
         bots[id] = nil
         usage[id] = nil
         notify[id] = nil
+        // Its queued flags drew over other servers' rows; redraw them raw.
+        if heldFlags.removeValue(forKey: id)?.isEmpty == false {
+            Task { for s in connections.keys { await loadIndex(s) } }
+        }
         loadErrors[id] = nil
         listed.remove(id)
         botsRead.remove(id)
@@ -451,6 +455,10 @@ final class Store {
         awaitingShares.remove(id)
         lost.remove(id)
         downSince[id] = nil
+        // Its queued flags drew over other servers' rows; reload those rows raw.
+        if heldFlags.removeValue(forKey: id)?.isEmpty == false {
+            Task { for s in connections.keys { await loadIndex(s) } }
+        }
     }
 
     /// The Island's machines beyond This Mac, as Wain's window last listed them:
