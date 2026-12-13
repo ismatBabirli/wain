@@ -350,7 +350,7 @@ impl Conn {
         self.status = ServerStatus::Disconnected;
         if !self.saved.off {
             self.status = ServerStatus::Connecting;
-            self.task = Some(tokio::spawn(run(self.saved.id.clone())));
+            self.task = Some(tokio::spawn(supervise(self.saved.id.clone())));
         }
     }
 }
@@ -844,6 +844,26 @@ fn set(id: &str, status: ServerStatus, stage: Option<ssh::Stage>, error: Option<
         }
     }
     announce();
+}
+
+/// How long a parked row waits before its loop starts again. A server that
+/// comes back on its own is reconnected to without the reader pressing
+/// connect; a server that is gone costs one attempt a [`REPARK`].
+const REPARK: Duration = Duration::from_secs(30);
+
+/// [`run`], supervised: `run` returning used to park the row for good, until
+/// the reader said connect again. Now a row still on the list and turned on
+/// starts again after [`REPARK`]. A row removed, turned off, or marked a
+/// twin (its task cleared) ends the loop for good.
+async fn supervise(id: String) {
+    loop {
+        run(id.clone()).await;
+        let again = conns().iter().find(|c| c.saved.id == id).is_some_and(|c| !c.saved.off && c.task.is_some());
+        if !again {
+            return;
+        }
+        tokio::time::sleep(REPARK).await;
+    }
 }
 
 /// One server's connection, for as long as it is on the list: connect, serve,
@@ -2126,8 +2146,13 @@ async fn serve(id: &str, ws: Socket) {
                 },
                 _ = ping.tick(), if remote => Message::Ping(Default::default()),
             };
-            if write.send(message).await.is_err() {
-                break;
+            // A socket whose peer stopped reading must not park the writer:
+            // the read loop's silence bound ends `serve`, and this ends the
+            // writer with it.
+            let write_bound = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(15) };
+            match tokio::time::timeout(write_bound, write.send(message)).await {
+                Ok(Ok(())) => {}
+                _ => break,
             }
         }
         write.close().await.ok();
