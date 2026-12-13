@@ -80,7 +80,7 @@ it("queues the original archive receipt after a lost connected reply", async () 
   await expect(finishSessionEnd("paired", end, {})).rejects.toBe("connection lost after archive");
   await expect(holdSessionEnd("paired", end)).resolves.toBe("queued");
 
-  expect(invoke).toHaveBeenNthCalledWith(1, "finish_held_session", end, "paired");
+  expect(invoke).toHaveBeenNthCalledWith(1, "finish_held_session", { ...end, stopAnyTurn: false }, "paired");
   expect(invoke).toHaveBeenNthCalledWith(2, "hold_session_end", { machine: "paired", ...end }, "local");
 });
 

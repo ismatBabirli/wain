@@ -38,7 +38,7 @@ use crate::harness::acp::{self, PermissionChoice};
 use crate::harness::claude_code::permissions::{rpc_request_id, PendingPermissions, PendingRequest, Reply};
 use crate::harness::codex::rpc::{Incoming, RpcClient};
 use crate::harness::rpc::{WriteControl, WriteJournal};
-use crate::harness::{read_stderr, record_failure, Harness::OpenCode};
+use crate::harness::{read_stderr, record_failure, record_unsupported_request, Harness::OpenCode};
 use crate::models::{Effort, Model};
 use crate::session::{QueuedMessages, Session, StatusTracker, Transport};
 use crate::sink::Sink;
@@ -1625,7 +1625,7 @@ async fn answer_request(
     match method {
         "session/request_permission" => {
             if let Err(err) = raise_permission(handles, mapper, rpc_id, params) {
-                record_failure(OpenCode, &handles.session_id, "unsupported_request", &err.to_string(), line).await;
+                record_unsupported_request(OpenCode, &handles.session_id, method, &err.to_string(), line).await;
                 // ACP's `cancelled` is always a legal answer, and one that
                 // stalls nothing.
                 let _ = handles.client.respond(rpc_id, json!({"outcome": {"outcome": "cancelled"}}));
@@ -1633,7 +1633,7 @@ async fn answer_request(
         }
         "elicitation/create" => {
             if let Err(err) = raise_question(handles, mapper, rpc_id, &params) {
-                record_failure(OpenCode, &handles.session_id, "unsupported_request", &err.to_string(), line).await;
+                record_unsupported_request(OpenCode, &handles.session_id, method, &err.to_string(), line).await;
                 // `cancel` ends the form and the turn moves on.
                 let _ = handles.client.respond(rpc_id, json!({"action": "cancel"}));
             }
@@ -1645,7 +1645,7 @@ async fn answer_request(
             let _ = handles.client.respond_err(rpc_id, -32601, "Wain does not write files for the agent.");
         }
         _ => {
-            record_failure(OpenCode, &handles.session_id, "unsupported_request", method, line).await;
+            record_unsupported_request(OpenCode, &handles.session_id, method, "", line).await;
             let _ = handles
                 .client
                 .respond_err(rpc_id, -32601, "This client cannot answer that request yet.");

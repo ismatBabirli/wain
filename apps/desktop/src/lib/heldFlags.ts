@@ -193,13 +193,13 @@ type SessionEndOutcome =
 export async function finishSessionEnd(
   server: ServerId,
   end: SessionEnd,
-  flags: { pinned?: boolean; hidden?: boolean; aside?: boolean },
+  flags: { pinned?: boolean; hidden?: boolean; aside?: boolean; stopAnyTurn?: boolean },
   checkout?: string,
 ): Promise<SessionEndOutcome | undefined> {
   const command = checkout === undefined ? "finish_held_session" : "archive_cloud_session";
   let outcome: SessionEndOutcome;
   try {
-    outcome = await invoke(command, { ...end, ...flags, checkout }, server);
+    outcome = await invoke(command, { ...end, ...flags, checkout, stopAnyTurn: flags.stopAnyTurn ?? false }, server);
   } catch (error) {
     if (String(error) === `unknown command ${command}`) return undefined;
     throw error;

@@ -1562,7 +1562,7 @@ mod tests {
             let request = uuid::Uuid::new_v4().to_string();
             crate::finish_held_session("returning-merge", &created, false, &request, None, None, None, true, sink.clone())
                 .await.unwrap();
-            crate::set_session_flags("returning-merge", Some(false), None, None, None, sink.clone()).await.unwrap();
+            crate::set_session_flags("returning-merge", Some(false), None, None, None, None, sink.clone()).await.unwrap();
             std::fs::write(Path::new(&returning).join("uncommitted"), "keep my work").unwrap();
             let link = std::fs::read_to_string(Path::new(&returning).join(".git")).unwrap();
             let registration = PathBuf::from(link.trim().strip_prefix("gitdir: ").unwrap());
