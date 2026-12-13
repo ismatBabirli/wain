@@ -31,6 +31,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.wainhq.wain.model.MergeVerdict
+import com.wainhq.wain.model.mergeVerdict
 import com.wainhq.wain.wire.PrMark
 import java.util.concurrent.ConcurrentHashMap
 
@@ -39,7 +41,9 @@ import java.util.concurrent.ConcurrentHashMap
 fun PrGlyph(mark: PrMark, size: Dp = 15.dp) {
     val merged = mark.state == "MERGED"
     val failing = !merged && mark.checksState == "FAILING"
-    val conflict = mark.mergeable == "CONFLICTING" || mark.mergeStateStatus == "DIRTY"
+    // Through the verdict, not the raw fields: a closed PR's merge state is
+    // stale, so its last word was conflicts only until it closed.
+    val conflict = mergeVerdict(mark.state, mark.isDraft, mark.mergeable ?: "UNKNOWN", mark.mergeStateStatus ?: "UNKNOWN") == MergeVerdict.Conflict
     val tone = when {
         failing -> Wain.destructive
         merged -> Wain.merged

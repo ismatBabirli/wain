@@ -31,7 +31,12 @@ struct PrGlyph: View {
 
     private var merged: Bool { mark.state == "MERGED" }
     private var failing: Bool { !merged && mark.checksState == "FAILING" }
-    private var conflict: Bool { mark.mergeable == "CONFLICTING" || mark.mergeStateStatus == "DIRTY" }
+    // Through the verdict, not the raw fields: a closed PR's merge state is
+    // stale, so its last word was conflicts only until it closed.
+    private var conflict: Bool {
+        mergeVerdict(state: mark.state, isDraft: mark.isDraft, mergeable: mark.mergeable ?? "UNKNOWN",
+                     mergeStateStatus: mark.mergeStateStatus ?? "UNKNOWN") == .conflict
+    }
 
     // This file is also compiled into Wain Island, which has no Theme: there
     // the always-dark panel takes the tokens' dark literals.
