@@ -16,6 +16,9 @@ allowBuilds:
   workerd: true
 
 patchedDependencies:
+  # The patch draws allocating nothing, and stills Idle · Blink between
+  # blinks and says how long, so the idle task orb sleeps on one timer
+  # instead of drawing ~60 frames a second (#517).
   '@yogesharc/thinking-orbs@0.1.2': patches/@yogesharc__thinking-orbs@0.1.2.patch
 
 peerDependencyRules:
