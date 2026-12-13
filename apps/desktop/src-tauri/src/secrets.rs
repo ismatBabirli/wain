@@ -1187,7 +1187,7 @@ async fn relay_one(saved: &crate::machines::Saved, ask: BotAsk, chat: &str, app:
             if t.request_id == ask.request_id && t.machine_id == saved.id)
     };
     let delivered = SENT.lock().unwrap().iter().any(|(m, r)| *m == saved.id && *r == ask.request_id);
-    if delivered || open.iter().any(carded) {
+    if delivered || open.iter().any(carded) || decline_held(&saved.id, &ask.request_id).await {
         return Ok(());
     }
     let task = crate::events::SecretTask {
@@ -1258,33 +1258,206 @@ async fn relay_one(saved: &crate::machines::Saved, ask: BotAsk, chat: &str, app:
 /// Answers whether the task still held the ask and took it.
 #[cfg(any(feature = "serve", feature = "desktop"))]
 async fn send_to_task(task: &crate::events::SecretTask, value: Option<String>) -> Result<bool, String> {
-    let one = Delivery { request_id: task.request_id.clone(), value };
-    Ok(!send_many_to_task(task, vec![one]).await?.is_empty())
+    let deliveries = vec![Delivery { request_id: task.request_id.clone(), value }];
+    send_many_to_task(task, deliveries, false).await.map(|took| !took.is_empty()).map_err(Undelivered::said)
+}
+
+/// Why a relayed answer did not reach its task.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+#[derive(Debug)]
+enum Undelivered {
+    /// The task's machine is no longer listed here, so nothing is left to tell.
+    Gone(String),
+    Unreached(String),
+}
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+impl Undelivered {
+    fn said(self) -> String {
+        match self {
+            Undelivered::Gone(e) | Undelivered::Unreached(e) => e,
+        }
+    }
+}
+
+/// Where a relayed answer stands once its send returned: the card closes
+/// either way, its decline `Held` here for a machine that did not answer.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+#[derive(Debug, PartialEq)]
+enum Sent {
+    Delivered(Vec<String>),
+    Held,
+}
+
+/// A card wholly declined always closes: a machine down holds the decline,
+/// one no longer listed has no task left to tell. A value that did not get
+/// there keeps the card open, with the reason.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+fn after_send(declined: bool, outcome: Result<Vec<String>, Undelivered>) -> Result<Sent, String> {
+    match outcome {
+        Ok(took) => Ok(Sent::Delivered(took)),
+        Err(Undelivered::Gone(_)) if declined => Ok(Sent::Delivered(Vec::new())),
+        Err(Undelivered::Unreached(e)) if declined => {
+            eprintln!("[secrets] decline held: {e}");
+            Ok(Sent::Held)
+        }
+        Err(e) => Err(e.said()),
+    }
 }
 
 /// Several of one task's asks answered at once go as one
 /// `secret_deliver_many`, so the task hears of them in one prompt. One alone
 /// goes as `secret_deliver`, which every task's server knows. Answers the
-/// request ids the task still held and took.
+/// request ids the task still held and took. With `wake`, a stopped Boat or
+/// Cloud task machine is woken and asked again.
 #[cfg(any(feature = "serve", feature = "desktop"))]
-async fn send_many_to_task(task: &crate::events::SecretTask, mut deliveries: Vec<Delivery>) -> Result<Vec<String>, String> {
+async fn send_many_to_task(task: &crate::events::SecretTask, deliveries: Vec<Delivery>, wake: bool) -> Result<Vec<String>, Undelivered> {
     let machines = crate::machines::load().await;
     let saved = machines
         .iter()
         .find(|m| m.id == task.machine_id)
-        .ok_or_else(|| format!("{} is no longer one of this machine's machines", task.machine))?;
-    let took: Vec<String> = if deliveries.len() == 1 {
-        let Delivery { request_id, value } = deliveries.remove(0);
-        let args = serde_json::json!({ "sessionId": task.session_id, "requestId": request_id, "value": value });
-        let took = crate::machines::call_private(saved, "secret_deliver", args).await?.as_bool() == Some(true);
-        took.then_some(request_id).into_iter().collect()
+        .ok_or_else(|| Undelivered::Gone(format!("{} is no longer one of this machine's machines", task.machine)))?;
+    send_to_machine(saved, &task.session_id, deliveries, wake).await.map_err(Undelivered::Unreached)
+}
+
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn send_to_machine(saved: &crate::machines::Saved, session_id: &str, mut deliveries: Vec<Delivery>, wake: bool) -> Result<Vec<String>, String> {
+    let (command, args) = match deliveries.len() {
+        1 => {
+            let Delivery { request_id, value } = deliveries.remove(0);
+            ("secret_deliver", serde_json::json!({ "sessionId": session_id, "requestId": request_id, "value": value }))
+        }
+        _ => ("secret_deliver_many", serde_json::json!({ "sessionId": session_id, "answers": deliveries })),
+    };
+    send_once(saved, command, args, wake).await
+}
+
+/// Wakes a stopped task machine where this build can: the app's connection
+/// wake on desktop, the sandbox/cloud resume on a headless server.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn wake_machine(saved: &crate::machines::Saved) -> bool {
+    #[cfg(feature = "desktop")]
+    {
+        crate::servers::resume_boat(saved.id.clone()).await.is_ok()
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        if saved.boat.is_some() {
+            // No connection wake headless: ask the app that is open, if any.
+            matches!(crate::serve::host_call("resume_boat", serde_json::json!({ "id": saved.id })).await, Some(Ok(_)))
+        } else if let Some(sandbox) = saved.cloud.as_deref().or(saved.cloud_machine.as_deref()) {
+            crate::cloud_tasks::wake(sandbox.to_string()).await.is_ok()
+        } else {
+            false
+        }
+    }
+}
+
+/// One `secret_deliver[_many]` call, retried once after waking its machine
+/// where `wake` says to. Answers the request ids the task still held.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+async fn send_once(saved: &crate::machines::Saved, command: &str, args: serde_json::Value, wake: bool) -> Result<Vec<String>, String> {
+    let asked = args.get("requestId").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let answer = match crate::machines::call_private(saved, command, args.clone()).await {
+        Err(_) if wake && wake_machine(saved).await =>
+            crate::machines::call_private(saved, command, args).await?,
+        answer => answer?,
+    };
+    let took: Vec<String> = if command == "secret_deliver" {
+        let id = asked;
+        (answer.as_bool() == Some(true)).then_some(id).into_iter().collect()
     } else {
-        let args = serde_json::json!({ "sessionId": task.session_id, "answers": deliveries });
-        let answer = crate::machines::call_private(saved, "secret_deliver_many", args).await?;
         serde_json::from_value(answer).unwrap_or_default()
     };
-    SENT.lock().unwrap().extend(took.iter().map(|r| (task.machine_id.clone(), r.clone())));
+    SENT.lock().unwrap().extend(took.iter().map(|r| (saved.id.clone(), r.clone())));
     Ok(took)
+}
+
+/// A decline the reader gave a task's card while the task's machine could not
+/// be reached: the card closed at once, and the bot's server sends this when
+/// it next hears from that machine. Ids alone, never a value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldDecline {
+    pub machine_id: String,
+    pub session_id: String,
+    pub request_ids: Vec<String>,
+}
+
+/// Held over every read-modify-write of `held.json`.
+static HELD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn held_path() -> Result<PathBuf> {
+    Ok(dir(None).await?.join("held.json"))
+}
+
+async fn read_held() -> Vec<HeldDecline> {
+    let Ok(path) = held_path().await else { return Vec::new() };
+    tokio::fs::read(path).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+async fn write_held(held: &[HeldDecline]) -> Result<()> {
+    write_private(held_path().await?, serde_json::to_string(held)?).await
+}
+
+async fn hold_decline(task: &crate::events::SecretTask, request_ids: Vec<String>) -> Result<()> {
+    let _held = HELD.lock().await;
+    let mut held = read_held().await;
+    held.push(HeldDecline { machine_id: task.machine_id.clone(), session_id: task.session_id.clone(), request_ids });
+    write_held(&held).await
+}
+
+/// Whether the task's ask `request_id` on `machine_id` was declined here and
+/// waits to be sent: its card is closed, so a collect must not draw it again.
+async fn decline_held(machine_id: &str, request_id: &str) -> bool {
+    held_has(&read_held().await, machine_id, request_id)
+}
+
+fn held_has(held: &[HeldDecline], machine_id: &str, request_id: &str) -> bool {
+    held.iter().any(|h| h.machine_id == machine_id && h.request_ids.iter().any(|id| id == request_id))
+}
+
+/// Sends `saved`'s held declines, once it has answered this round's collect.
+/// One it still refuses then is a task that can no longer take it, and is
+/// dropped: a task gone answers Ok. Answers the request ids no longer held,
+/// whose asks this round's collect may still list and must not card again.
+#[cfg(any(feature = "serve", feature = "desktop"))]
+pub async fn flush_held(saved: &crate::machines::Saved) -> Vec<String> {
+    let mine: Vec<HeldDecline> = read_held().await.into_iter().filter(|h| h.machine_id == saved.id).collect();
+    let mut done = Vec::new();
+    for h in mine {
+        let deliveries = h.request_ids.iter().map(|id| Delivery { request_id: id.clone(), value: None }).collect();
+        if let Err(e) = send_to_machine(saved, &h.session_id, deliveries, false).await {
+            eprintln!("[secrets] {} refused a held decline, dropped: {e}", saved.name);
+        }
+        done.push(h);
+    }
+    if done.is_empty() {
+        return Vec::new();
+    }
+    let _held = HELD.lock().await;
+    let held: Vec<HeldDecline> = read_held().await.into_iter().filter(|h| !done.contains(h)).collect();
+    if let Err(e) = write_held(&held).await {
+        eprintln!("[secrets] could not drop sent declines for {}: {e:#}", saved.name);
+    }
+    done.into_iter().flat_map(|h| h.request_ids).collect()
+}
+
+/// Drops the declines held for a machine in none of `machines`: no bot's task
+/// here runs there any more, so nobody is left to tell.
+pub async fn forget_held(machines: &std::collections::HashSet<String>) {
+    let _held = HELD.lock().await;
+    let held = read_held().await;
+    let kept = keep_held_on(held.clone(), machines);
+    if kept.len() != held.len() {
+        if let Err(e) = write_held(&kept).await {
+            eprintln!("[secrets] could not drop held declines: {e:#}");
+        }
+    }
+}
+
+fn keep_held_on(held: Vec<HeldDecline>, machines: &std::collections::HashSet<String>) -> Vec<HeldDecline> {
+    held.into_iter().filter(|h| machines.contains(&h.machine_id)).collect()
 }
 
 /// After a collect from `saved`: closes this server's cards for that machine's
@@ -1355,11 +1528,23 @@ async fn answer_relayed(chat: &str, cards: Vec<Answered>, sink: &Sink) -> Result
     let Some(first) = sent.first().map(|s| s.1.clone()) else { return Ok(()) };
     // Each ask under the task's own id for it, which its server finds it by.
     let deliveries = sent.iter().map(|(_, task, _, _, value, _)| Delivery { request_id: task.request_id.clone(), value: value.clone() }).collect();
-    // Sent before anything is kept or logged, so a machine that does not
-    // answer leaves the card open to retry. One whose task stopped waiting
-    // took nothing: the card stays to say so, and the next collect closes it.
-    let took = send_many_to_task(&first, deliveries).await.map_err(anyhow::Error::msg)?;
-    if took.is_empty() {
+    // Sent before anything is kept or logged, so a value that cannot get
+    // there leaves the card open to retry; a stopped machine is woken for
+    // one. A decline never wakes a machine and never waits on one: the card
+    // closes now and the decline is held here until the machine answers.
+    // One whose task stopped waiting took nothing: for a value the card
+    // stays to say so, and the next collect closes it; for a decline every
+    // field closes without a row below.
+    let declined = sent.iter().all(|s| s.4.is_none());
+    let outcome = send_many_to_task(&first, deliveries, !declined).await;
+    let took = match after_send(declined, outcome).map_err(anyhow::Error::msg)? {
+        Sent::Delivered(took) => took,
+        Sent::Held => {
+            hold_decline(&first, sent.iter().map(|s| s.1.request_id.clone()).collect()).await?;
+            Vec::new()
+        }
+    };
+    if took.is_empty() && !declined {
         return Err(anyhow::anyhow!("{} is no longer waiting on this, so nothing was sent", first.title).into());
     }
     let item = store::get_session_index_item(chat).await?.context("no such session")?;
@@ -1611,6 +1796,31 @@ mod tests {
         assert!(declined.value.is_none() && !declined.use_saved && !declined.keep);
         let saved: SecretReply = serde_json::from_str(r#"{"requestId":"b","useSaved":true,"always":true,"from":"GH"}"#).unwrap();
         assert!(saved.use_saved && saved.always && saved.from.as_deref() == Some("GH"));
+    }
+
+    #[test]
+    #[cfg(any(feature = "serve", feature = "desktop"))]
+    fn a_decline_closes_its_card_whatever_the_machine() {
+        let down = || Err(Undelivered::Unreached("vps: connection refused".into()));
+        let gone = || Err(Undelivered::Gone("vps is no longer one of this machine's machines".into()));
+        assert_eq!(after_send(true, Ok(vec!["a".into()])), Ok(Sent::Delivered(vec!["a".into()])));
+        assert_eq!(after_send(true, down()), Ok(Sent::Held), "held for the machine's return");
+        assert_eq!(after_send(true, gone()), Ok(Sent::Delivered(Vec::new())), "no task left to tell");
+        assert_eq!(after_send(false, Ok(vec!["a".into()])), Ok(Sent::Delivered(vec!["a".into()])));
+        assert_eq!(after_send(false, down()), Err("vps: connection refused".into()), "a value keeps its card open");
+        assert!(after_send(false, gone()).is_err());
+    }
+
+    #[test]
+    fn a_held_decline_is_known_by_machine_and_ask() {
+        let held = vec![
+            HeldDecline { machine_id: "m1".into(), session_id: "t1".into(), request_ids: vec!["a".into(), "b".into()] },
+            HeldDecline { machine_id: "m2".into(), session_id: "t2".into(), request_ids: vec!["c".into()] },
+        ];
+        assert!(held_has(&held, "m1", "b"));
+        assert!(!held_has(&held, "m2", "b"), "the same id from another machine is another ask");
+        let tracked = std::collections::HashSet::from(["m2".to_string()]);
+        assert_eq!(keep_held_on(held, &tracked).iter().map(|h| h.machine_id.as_str()).collect::<Vec<_>>(), ["m2"]);
     }
 
     #[tokio::test]
