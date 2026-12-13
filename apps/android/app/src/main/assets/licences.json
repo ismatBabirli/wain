@@ -45,6 +45,14 @@
    ]
   },
   {
+   "name": "Conscrypt",
+   "licence": "Apache-2.0",
+   "copyright": "Copyright 2016 The Android Open Source Project",
+   "covers": [
+    "org.conscrypt"
+   ]
+  },
+  {
    "name": "Firebase",
    "licence": "Apache-2.0",
    "copyright": "Copyright Google LLC",
