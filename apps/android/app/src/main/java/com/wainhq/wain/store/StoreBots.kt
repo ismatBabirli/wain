@@ -314,14 +314,27 @@ suspend fun Store.botSend(
     }
 }
 
+/**
+ * `key`'s PR, unless it shares the PR of the task it hangs under: a subtask on its parent's branch
+ * answers for none ([com.wainhq.wain.model.ownPrUnder]).
+ */
+fun Store.taskPr(key: SessionKey, item: SessionItem): PrMark? {
+    fun keyOf(id: String) = SessionKey(key.server, id).takeIf { it in items } ?: items.keys.firstOrNull { it.id == id }
+    return com.wainhq.wain.model.ownPrUnder(item, prMark(key, item), { id -> keyOf(id)?.let { items[it] } }) { p -> keyOf(p.sessionId)?.let { prMark(it, p) } }
+}
+
 /** The card `botId`'s server judged, as rows to draw; null where it is too old to judge or not connected. */
 fun Store.judgedStalls(server: String, botId: String, tasks: List<SessionKey>, now: Long): List<Stall>? {
     if (serverState[server] != ConnState.Connected) return null
     val cards = botState.stallCards[server] ?: return null
     val card = cards[botId]
     val known = card?.judged.orEmpty().toSet()
-    val local = stalls(tasks.filter { it.id !in known }, now)
+    val listed = tasks.map { it.id }.toSet()
+    val local = stalls(tasks.filter { it.id !in known }, now, listed)
+    // A subtask waits on its task, never on the reader: what a server from before that rule still sends of one is left out.
+    val parents = listed + known + card?.rows.orEmpty().map { it.item.sessionId }
     val judged = card?.rows.orEmpty().mapNotNull { r ->
+        if (r.item.parentSessionId in parents) return@mapNotNull null
         val key = tasks.firstOrNull { it.id == r.item.sessionId } ?: items.keys.firstOrNull { it.id == r.item.sessionId }
         val own = key?.let { items[it] }
         // A PR its task put away judges as no PR, as the server now does (#451).
@@ -339,14 +352,18 @@ fun Store.judgedStalls(server: String, botId: String, tasks: List<SessionKey>, n
     return judged + local
 }
 
-/** The phone's own judgement, for a server too old to send one. */
-fun Store.stalls(tasks: List<SessionKey>, now: Long = System.currentTimeMillis()): List<Stall> =
+/**
+ * The phone's own judgement, for a server too old to send one. A subtask of a task in `listed`
+ * waits on that task, never on the reader, so it draws no row.
+ */
+fun Store.stalls(tasks: List<SessionKey>, now: Long = System.currentTimeMillis(), listed: Set<String> = tasks.map { it.id }.toSet()): List<Stall> =
     tasks.mapNotNull { key ->
         val item = items[key] ?: return@mapNotNull null
+        if (item.parentSessionId in listed) return@mapNotNull null
         if (item.busy || isAsking(key) || inBackground(key) || item.aside == true) return@mapNotNull null
         val touched = parseDate(item.modified) ?: return@mapNotNull null
         if (now - touched < STALL_AFTER_MS) return@mapNotNull null
-        val pr = prMark(key, item)
+        val pr = taskPr(key, item)
         // A draft's red check is stale by design, so it waits on the reader like any draft.
         val status = pr?.let { if (it.isDraft && prStatus(it) == "checksFailing") "draft" else prStatus(it) }
         when (status) {

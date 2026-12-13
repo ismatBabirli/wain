@@ -158,6 +158,9 @@ export function stalledTasks(
 
     const touched = Date.parse(item.modified) || now;
     if (pr && (ready || checking)) {
+      // A sub-task's ready PR waits on its task, never on the reader's card;
+      // a fix to a PR of its own still goes to the bot below.
+      if (item.parentSessionId && ids.has(item.parentSessionId)) continue;
       const since = Math.max(was ?? 0, touched);
       if (now - since >= STALL_MS)
         stalls.push({ row, pr, kind: "ready", since, key: `${id}:ready:${pr.number}:${item.modified}`, checking });

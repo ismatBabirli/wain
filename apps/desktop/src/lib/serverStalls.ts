@@ -93,7 +93,11 @@ export function useServerStalls(): ReadonlyMap<ServerId, BotStalls[] | null> {
 export function serverCard(card: BotStalls | undefined, rows: readonly CrewRow[], server: ServerId, now: number): Stall[] {
   const held = new Map(rows.map((r) => [r.item.sessionId, r]));
   const waiting = waitingOnChildren(rows, now);
+  // A subtask waits on its task, never on the reader: what a server from
+  // before that rule still sends of one is left out.
+  const tasks = new Set([...held.keys(), ...(card?.judged ?? []), ...(card?.rows ?? []).map((r) => r.item.sessionId)]);
   return (card?.rows ?? []).flatMap((r): Stall[] => {
+    if (tasks.has(r.item.parentSessionId ?? "")) return [];
     const own = held.get(r.item.sessionId);
     if (waiting.has(r.item.sessionId)) return [];
     if (own && (own.item.modified !== r.item.modified || own.busy || own.asking)) return [];

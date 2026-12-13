@@ -1207,8 +1207,13 @@ extension Store {
         guard let botId, serverState[server] == .connected, let cards = stallCards[server] else { return nil }
         let card = cards[botId]
         let known = Set(card?.judged ?? [])
-        let local = stalls(tasks.filter { !known.contains($0.id) }, now: now)
+        let listed = Set(tasks.map(\.id))
+        let local = stalls(tasks.filter { !known.contains($0.id) }, now: now, listed: listed)
+        // A subtask waits on its task, never on the reader: what a server from
+        // before that rule still sends of one is left out.
+        let parents = listed.union(known).union((card?.rows ?? []).map(\.item.sessionId))
         let judged: [Stall] = (card?.rows ?? []).compactMap { r in
+            if let p = r.item.parentSessionId, parents.contains(p) { return nil }
             // `tasks` already prefers a connected copy over a cached one of the same task.
             let key = tasks.first { $0.id == r.item.sessionId } ?? items.keys.first { $0.id == r.item.sessionId }
             // A PR its task put away judges as no PR, as the server now does (#451).
@@ -1229,11 +1234,13 @@ extension Store {
 
     // ponytail: a ready PR's five minutes count from the task's last move, not from
     // when it turned ready as the desktop tracks; a PR that goes green late shows sooner.
-    func stalls(_ tasks: [SessionKey], now: Date = .now) -> [Stall] {
-        tasks.compactMap { key -> Stall? in
-            guard let item = items[key], !item.busy, !isAsking(key), !inBackground(key), item.aside != true,
+    func stalls(_ tasks: [SessionKey], now: Date = .now, listed: Set<String>? = nil) -> [Stall] {
+        // A subtask of a listed task waits on that task, never on the reader.
+        let listed = listed ?? Set(tasks.map(\.id))
+        return tasks.compactMap { key -> Stall? in
+            guard let item = items[key], !listed.contains(item.parentSessionId ?? ""), !item.busy, !isAsking(key), !inBackground(key), item.aside != true,
                   let touched = parseDate(item.modified), now.timeIntervalSince(touched) >= stallAfter else { return nil }
-            let pr = prMark(key, item)
+            let pr = taskPr(key, item)
             // A draft's red check is stale by design, so it waits on the reader like any draft.
             let status = pr.map { $0.isDraft && prStatus($0) == "checksFailing" ? "draft" : prStatus($0) }
             if let status, ["unknown", "checksRunning", "merged"].contains(status) { return nil }
@@ -1622,7 +1629,7 @@ struct BotTasksSheet: View {
     /// about to be, idle, working. The PR wins over working, since merging is what the reader came for.
     private func rank(_ key: SessionKey, _ item: SessionItem) -> Int {
         if store.isAsking(key) { return 0 }
-        if let pr = store.prMark(key, item), pr.state == "OPEN", !pr.isDraft {
+        if let pr = store.taskPr(key, item), pr.state == "OPEN", !pr.isDraft {
             if verdictOf(pr) == .ready { return 1 }
             if ["checksRunning", "needsReview", "unknown"].contains(prStatus(pr)) { return 2 }
         }
@@ -1659,7 +1666,7 @@ struct BotTasksSheet: View {
 
     private func row(_ key: SessionKey, _ item: SessionItem) -> some View {
         let asking = store.isAsking(key)
-        let pr = store.prMark(key, item)
+        let pr = store.taskPr(key, item)
         return Button {
             dismiss()
             open(key)
