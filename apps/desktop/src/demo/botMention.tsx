@@ -6,7 +6,7 @@ import UserMessage from "@/components/chat/UserMessage";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import DemoThemeBar from "@/demo/ThemeBar";
 import { refreshBots, useBots } from "@/lib/bots";
-import type { Bot } from "@/types/events";
+import type { Bot, SessionIndexItem } from "@/types/events";
 import "../App.css";
 
 /// The composer in a bot's chat (#941): `@` lists the other bots, not the
@@ -21,6 +21,27 @@ const BOTS: Bot[] = [
 
 function bot(id: string, name: string, shape: string, hue: number): Bot {
   return { id, name, path: `/Users/you/.wain/bots/${id}`, created: "2026-11-01T10:00:00Z", avatar: { shape, hue } };
+}
+
+/// The bot's own tasks, for the `&` picker's rows (#485): in a bot's chat each
+/// leads with the face its Tasks tab row draws.
+const TASKS = [
+  task("019a3f2c-7b41-7d3e-9f80-000000000011", "Fix the Safari redirect loop"),
+  task("019a3f2c-7b41-7d3e-9f80-000000000012", "Add dark mode to settings"),
+  task("019a3f2c-7b41-7d3e-9f80-000000000013", "Rename the release script"),
+];
+
+function task(sessionId: string, title: string): SessionIndexItem {
+  return {
+    sessionId,
+    title,
+    harness: "claude_code",
+    cwd: "/Users/you/code/wain",
+    projectPath: "/Users/you/code/wain",
+    branch: null,
+    worktreeName: null,
+    archived: false,
+  } as SessionIndexItem;
 }
 
 /// Stubbed outside the component, so nothing in `src/` carries a demo seam.
@@ -46,7 +67,8 @@ function Demo() {
       <div className="mx-auto flex min-h-screen max-w-3xl flex-col justify-end gap-4 p-8 pb-24">
         <p className="text-ui text-muted-foreground">
           Wain Bot's chat. Type <code>@</code>: the other bots are listed, not files. Pick one and
-          send; the bubble draws the bot's face and name, and a click opens it.
+          send; the bubble draws the bot's face and name, and a click opens it. Type <code>&amp;</code>:
+          this bot's tasks, each with its face.
         </p>
         {opened && <p className="text-ui text-muted-foreground">Opened {opened}</p>}
         {sent !== null && (
@@ -61,6 +83,7 @@ function Demo() {
           onSend={(message) => setSent(message)}
           cwd={BOTS[0].path}
           bots={others}
+          sessions={TASKS}
           sessionId="demo-bot-mention"
         />
       </div>
