@@ -1527,6 +1527,19 @@ mod tests {
             run(&["worktree", "add", "-qb", "worktree-returning", &returning]);
             run(&["worktree", "add", "-qb", "worktree-unrelated", &unrelated]);
             run(&["worktree", "add", "-qb", "worktree-connected", &connected]);
+            // Aged now, before any identity is recorded: backdating `.git`'s
+            // mtime also rewrites its birth time on APFS (the clamped
+            // birthtime follows an earlier mtime), which is half of the
+            // recorded identity — aged afterwards, the preserved check
+            // would rightly read the checkout as a different one. On Linux
+            // birthtime is unaffected either way, so this is harmless there.
+            let age_checkout = |path: &str| {
+                std::fs::OpenOptions::new().write(true).open(Path::new(path).join(".git")).unwrap()
+                    .set_modified(SystemTime::now() - days(2)).unwrap();
+            };
+            age_checkout(&tree);
+            age_checkout(&returning);
+            age_checkout(&unrelated);
             crate::projects::add_project(project_path).await.unwrap();
             set_cleanup_settings(true, 1).await.unwrap();
             completed(SCANS.request()).await;
@@ -1584,12 +1597,6 @@ mod tests {
             assert!(run(&["branch", "--list", "worktree-connected"]).is_empty());
             assert_eq!(std::fs::read_to_string(registration.join("gitdir")).unwrap(), gitdir);
 
-            let age_checkout = |path: &str| {
-                std::fs::OpenOptions::new().write(true).open(Path::new(path).join(".git")).unwrap()
-                    .set_modified(SystemTime::now() - days(2)).unwrap();
-            };
-            age_checkout(&tree);
-            age_checkout(&unrelated);
             assert!(store::checkout_preserved_for_retention(Path::new(&returning)).await.unwrap());
             let report = auto_pass().await.unwrap();
             assert!(report.removed.iter().any(|removed| removed.name == "unrelated"));
@@ -1601,12 +1608,14 @@ mod tests {
             assert!(store::checkout_preserved_for_retention(Path::new(&returning)).await.unwrap());
             assert_eq!(std::fs::read_to_string(Path::new(&returning).join("uncommitted")).unwrap(), "keep my work");
             std::fs::remove_file(Path::new(&returning).join("uncommitted")).unwrap();
-            age_checkout(&returning);
 
             assert!(auto_pass().await.is_none());
             let preview = SCANS.state.borrow().preview.clone().unwrap();
             for path in [&tree, &returning] {
-                let protected = preview.items.iter().find(|item| &item.path == path).unwrap();
+                // The scan's paths are resolved (`/private/var`), this test's are not (`/var`):
+                // compare canonicalized, or the find misses on macOS alone.
+                let resolved = std::fs::canonicalize(path).unwrap();
+                let protected = preview.items.iter().find(|item| Path::new(&item.path) == resolved.as_path()).unwrap();
                 assert!(!protected.removable);
                 let reading = read_tree(&project, Path::new(path)).await;
                 let error = remove_checked_worktree(&project, protected, &reading).await.unwrap_err();
