@@ -97,6 +97,12 @@ export class Screen {
   private lastSize = { cols: 0, rows: 0 };
   /// Another device drives and the terminal is its size; null while this one may fit.
   private foreign: { cols: number; rows: number } | null = null;
+  /// Shown as a background run (#425): attaching hidden (`show: false`), so
+  /// looking — and answering its password prompt — never promotes it. Only
+  /// Take over does.
+  private backgroundView = false;
+  /// Keys go nowhere: a background run's output pane, bar a password prompt.
+  private readOnly = false;
   live = false;
 
   constructor(
@@ -135,8 +141,10 @@ export class Screen {
       e.preventDefault();
       host.openLink(url);
     }));
-    this.term.onData((data) => void sendInput(id, data).catch(() => {}));
-    this.term.onBinary((data) => void sendInput(id, data).catch(() => {}));
+    // Read-only panes (#425) refuse keys and pastes alike: `term.paste` fires
+    // these too, past disableStdin, so the guard lives here as well.
+    this.term.onData((data) => !this.readOnly && void sendInput(id, data).catch(() => {}));
+    this.term.onBinary((data) => !this.readOnly && void sendInput(id, data).catch(() => {}));
     this.term.onSelectionChange(() => {
       if (this.prefs.copyOnSelect && this.term.hasSelection()) void navigator.clipboard.writeText(this.term.getSelection());
     });
@@ -183,13 +191,15 @@ export class Screen {
     }
   }
 
-  /// On screen or not: a shown screen takes the terminal's size.
+  /// On screen or not: a shown screen takes the terminal's size. A
+  /// background view (#425) never claims it: looking resizes nothing, and
+  /// the xterm fits locally like a foreign driver's screen does.
   show(shown: boolean) {
     const was = this.shown;
     this.shown = shown;
     if (shown && !was) {
       this.fitNow();
-      void resize(this.id, this.term.cols, this.term.rows, true);
+      if (!this.backgroundView) void resize(this.id, this.term.cols, this.term.rows, true);
     }
   }
 
@@ -210,7 +220,7 @@ export class Screen {
     const { cols, rows } = this.term;
     if (cols !== this.lastSize.cols || rows !== this.lastSize.rows) {
       this.lastSize = { cols, rows };
-      if (this.live) void resize(this.id, cols, rows);
+      if (this.live && !this.backgroundView) void resize(this.id, cols, rows);
     }
   }
 
@@ -248,7 +258,24 @@ export class Screen {
   setLive(live: boolean) {
     this.live = live;
     this.el.toggleAttribute("data-lost", !live);
-    this.term.options.disableStdin = !live;
+    this.applyStdin();
+  }
+
+  /// A background run's pane (#425): hidden attach, and no keys but a
+  /// password prompt's. Set by the pane showing the terminal, cleared when
+  /// the same screen is next shown as the reader's own.
+  setBackgroundView(on: boolean) {
+    this.backgroundView = on;
+    this.applyStdin();
+  }
+
+  setReadOnly(on: boolean) {
+    this.readOnly = on;
+    this.applyStdin();
+  }
+
+  private applyStdin() {
+    this.term.options.disableStdin = !this.live || this.readOnly;
   }
 
   /// Turns xterm's screen reader support on: rows become a live DOM the
@@ -268,7 +295,7 @@ export class Screen {
       const reply = await attach(
         this.id,
         { cols: this.term.cols, rows: this.term.rows },
-        this.shown && this.el.isConnected,
+        this.shown && this.el.isConnected && !this.backgroundView,
         this.host.label,
         this.host.name,
       );
@@ -396,6 +423,7 @@ export class Screen {
 
   /// Pastes `text`, asking first where it holds several lines.
   paste(text: string) {
+    if (this.readOnly) return;
     if (!text.trimEnd().includes("\n")) return this.term.paste(text);
     void this.host.confirmPaste(text).then((ok) => ok && this.term.paste(text));
   }

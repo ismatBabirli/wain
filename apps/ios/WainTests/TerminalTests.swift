@@ -74,6 +74,21 @@ final class TerminalTests: XCTestCase {
         XCTAssertEqual(sortedTerminals(list).map(\.id), ["asks", "runs", "idle", "ended"])
     }
 
+    func testBackgroundRunsStayOutOfTheReadersOwnListAndCountWords() throws {
+        let sudo = try info(#"{"id":"sudo","sessionId":"s","number":3,"name":"Terminal 3","openedBy":"agent","background":true,"needsYou":true,"waiting":"password","command":{"text":"sudo apt install ffmpeg","by":"agent","since":""}}"#)
+        let tests = try info(#"{"id":"tests","sessionId":"s","number":1,"openedBy":"agent","background":true,"command":{"text":"pnpm test src/linear","by":"agent","since":""}}"#)
+        let mine = try info(#"{"id":"mine","sessionId":"s","number":2,"openedBy":"user"}"#)
+        XCTAssertEqual(ownTerminals([sudo, tests, mine]).map(\.id), ["mine"], "the button counts only the reader's own (#425)")
+        XCTAssertEqual(backgroundTerminals([sudo, tests, mine]).map(\.id), ["sudo", "tests"])
+        XCTAssertEqual(backgroundSummary([sudo, tests]), "1 needs you · sudo apt install ffmpeg")
+        XCTAssertEqual(backgroundSummary([sudo, tests], separator: ","), "1 needs you, sudo apt install ffmpeg")
+        XCTAssertEqual(backgroundSummary([tests]), "1 running · read only")
+        XCTAssertEqual(sudo.backgroundSubtitle, "Needs you")
+        XCTAssertEqual(tests.backgroundSubtitle, "Running · read only")
+        XCTAssertEqual(tests.spoken(agentName: "Claude Code"), "pnpm test src/linear, running, opened by Claude Code, read only")
+        XCTAssertEqual(sudo.spoken(agentName: "Claude Code"), "sudo apt install ffmpeg, needs you, opened by Claude Code")
+    }
+
     func testOutputAlreadyFedIsNotFedTwice() {
         var cursor = OutputCursor(fed: 5)
         // Repeats what the attach replayed, then carries on past it.

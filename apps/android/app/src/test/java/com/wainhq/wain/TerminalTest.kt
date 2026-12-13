@@ -6,7 +6,10 @@ import com.wainhq.wain.model.OutputCursor
 import com.wainhq.wain.model.TerminalInfo
 import com.wainhq.wain.model.TerminalStatus
 import com.wainhq.wain.model.addingQuote
+import com.wainhq.wain.model.backgroundSummary
+import com.wainhq.wain.model.backgroundTerminals
 import com.wainhq.wain.model.buildTurns
+import com.wainhq.wain.model.ownTerminals
 import com.wainhq.wain.model.isTerminalReply
 import com.wainhq.wain.model.pasteNeedsAsk
 import com.wainhq.wain.model.sortedTerminals
@@ -88,6 +91,21 @@ class TerminalTest {
             info("""{"id":"asks","sessionId":"s","number":4,"needsYou":true}"""),
         )
         assertEquals(listOf("asks", "runs", "idle", "ended"), sortedTerminals(list).map { it.id })
+    }
+
+    @Test fun backgroundRunsStayOutOfTheReadersOwnListAndCountWords() {
+        val sudo = info("""{"id":"sudo","sessionId":"s","number":3,"name":"Terminal 3","openedBy":"agent","background":true,"needsYou":true,"waiting":"password","command":{"text":"sudo apt install ffmpeg","by":"agent","since":""}}""")
+        val tests = info("""{"id":"tests","sessionId":"s","number":1,"openedBy":"agent","background":true,"command":{"text":"pnpm test src/linear","by":"agent","since":""}}""")
+        val mine = info("""{"id":"mine","sessionId":"s","number":2,"openedBy":"user"}""")
+        assertEquals("the button counts only the reader's own (#425)", listOf("mine"), ownTerminals(listOf(sudo, tests, mine)).map { it.id })
+        assertEquals(listOf("sudo", "tests"), backgroundTerminals(listOf(sudo, tests, mine)).map { it.id })
+        assertEquals("1 needs you · sudo apt install ffmpeg", backgroundSummary(listOf(sudo, tests)))
+        assertEquals("1 needs you, sudo apt install ffmpeg", backgroundSummary(listOf(sudo, tests), ","))
+        assertEquals("1 running · read only", backgroundSummary(listOf(tests)))
+        assertEquals("Needs you", sudo.backgroundSubtitle)
+        assertEquals("Running · read only", tests.backgroundSubtitle)
+        assertEquals("pnpm test src/linear, running, opened by Claude Code, read only", tests.spoken("Claude Code"))
+        assertEquals("sudo apt install ffmpeg, needs you, opened by Claude Code", sudo.spoken("Claude Code"))
     }
 
     @Test fun outputAlreadyFedIsNotFedTwice() {

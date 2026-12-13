@@ -187,6 +187,10 @@ type RightPanelProps = {
   /// Which side of the chat column the pane stands on — the reader's pick in
   /// Settings › Appearance. The border and the drag strip face the chat.
   side?: PanelSide;
+  /// Pinned under every tab body, whichever is lit: the session panel's
+  /// Background terminals section (#425), which belongs to the pane rather
+  /// than to one tab's answer.
+  footer?: React.ReactNode;
   children: React.ReactNode;
 };
 
@@ -242,6 +246,7 @@ export default function RightPanel({
   heading,
   page = false,
   side = "right",
+  footer,
   children,
 }: RightPanelProps) {
   const { style, handle } = useResizable({
@@ -358,6 +363,7 @@ export default function RightPanel({
       </div>
 
       {children}
+      {footer}
     </aside>
   );
 }

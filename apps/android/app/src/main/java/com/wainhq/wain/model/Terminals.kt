@@ -85,7 +85,8 @@ data class TerminalInfo(
         return "${if (byAgent) agentName else "Yours"} · ${shortPath(cwd)}"
     }
 
-    /** What TalkBack reads for a row: "npm run dev, running, port 5173". */
+    /** What TalkBack reads for a row: "npm run dev, running, port 5173".
+     *  A background run that is not asking adds "read only" (#425). */
     fun spoken(agentName: String): String = buildList {
         add(title)
         when {
@@ -96,7 +97,16 @@ data class TerminalInfo(
         }
         ports.firstOrNull()?.let { add("port $it") }
         if (byAgent) add("opened by $agentName")
+        if (background && !needsYou) add("read only")
     }.joinToString(", ")
+
+    /** A background run row's second line (#425): its state, read only. */
+    val backgroundSubtitle: String get() = when {
+        needsYou -> "Needs you"
+        command != null && ended == null -> "Running · read only"
+        ended == null && command == null && lastExit == 0 -> "Passed"
+        else -> "Finished · clears soon"
+    }
 }
 
 data class TerminalStatus(val kind: Kind, val title: String, val detail: String?) {
@@ -119,6 +129,26 @@ fun shortPath(path: String): String {
     val parts = path.split("/")
     return if (parts.size >= 3 && parts[0].isEmpty() && parts[1] in setOf("Users", "home")) (listOf("~") + parts.drop(3)).joinToString("/") else path
 }
+
+/**
+ * The Background terminals tile's words (#425): one that needs the reader first —
+ * "1 needs you · sudo apt install ffmpeg" — else how many run read only, else how
+ * many finished. TalkBack swaps the separator: "1 needs you, sudo apt install ffmpeg".
+ */
+fun backgroundSummary(list: List<TerminalInfo>, separator: String = " ·"): String {
+    list.firstOrNull { it.needsYou }?.let { first ->
+        return "${list.count { it.needsYou }} needs you$separator ${first.title}"
+    }
+    val running = list.count { it.command != null && it.ended == null }
+    if (running > 0) return "$running running$separator read only"
+    return "${list.size} finished$separator read only"
+}
+
+/** The reader's own terminals of a session's: shown, counted, and the only ones the terminal button counts (#425). */
+fun ownTerminals(list: List<TerminalInfo>): List<TerminalInfo> = list.filter { !it.background }
+
+/** A session's background runs (#425), hidden behind Background terminals. */
+fun backgroundTerminals(list: List<TerminalInfo>): List<TerminalInfo> = list.filter { it.background }
 
 /** What needs the reader, then what runs, then the rest by number. */
 fun sortedTerminals(list: Collection<TerminalInfo>): List<TerminalInfo> =

@@ -57,7 +57,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Article
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.ContentPaste
@@ -116,7 +119,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
@@ -137,6 +144,9 @@ import com.wainhq.wain.model.TerminalInfo
 import com.wainhq.wain.model.TerminalMark
 import com.wainhq.wain.model.TerminalStatus
 import com.wainhq.wain.model.addingQuote
+import com.wainhq.wain.model.backgroundSummary
+import com.wainhq.wain.model.backgroundTerminals
+import com.wainhq.wain.model.ownTerminals
 import com.wainhq.wain.model.pasteNeedsAsk
 import com.wainhq.wain.net.ConnState
 import com.wainhq.wain.model.CloudText
@@ -151,6 +161,7 @@ import com.wainhq.wain.store.endTerminal
 import com.wainhq.wain.store.openTerminal
 import com.wainhq.wain.store.resizeTerminal
 import com.wainhq.wain.store.stopTerminal
+import com.wainhq.wain.store.takeoverTerminal
 import com.wainhq.wain.store.terminalInput
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -208,16 +219,78 @@ fun TerminalsButton(key: SessionKey, open: () -> Unit) {
     val store = LocalStore.current
     val list = store.terminals.list(key)
     if (store.connection(key.server)?.welcome?.terminals == null && list.isEmpty()) return
-    val needsYou = list.any { it.needsYou }
+    // The count covers the reader's own terminals only (#425): background
+    // runs never add one, and a background run needing the reader is the
+    // chat card's to raise, not this button's.
+    val own = ownTerminals(list)
+    val needsYou = own.any { it.needsYou }
     Row(
         Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp).clip(CircleShape).clickable(onClick = open)
-            .semantics { contentDescription = "Terminals"; stateDescription = if (needsYou) "${list.size}, one needs you" else "${list.size}" }
+            .semantics {
+                contentDescription = "Terminals"
+                stateDescription = when {
+                    needsYou -> "${own.size}, one needs you"
+                    own.isEmpty() -> ""
+                    else -> "${own.size} open"
+                }
+            }
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
     ) {
         Icon(Icons.Outlined.Terminal, null, Modifier.size(22.dp), tint = if (needsYou) Wain.mark else Wain.text)
-        if (list.isNotEmpty()) Text("${list.size}", style = Wain.Font.footnoteStrong.copy(color = if (needsYou) Wain.mark else Wain.text))
+        if (own.isNotEmpty()) Text("${own.size}", style = Wain.Font.footnoteStrong.copy(color = if (needsYou) Wain.mark else Wain.text))
+    }
+}
+
+/**
+ * A card over the dock for each background run that needs the reader (#425):
+ * Open terminal lands on that run full screen, where a password can be typed
+ * without it entering the chat. Raising it is the card's job — a background
+ * run never raises its own screen.
+ */
+@Composable
+fun TerminalNeedsYouCards(key: SessionKey, open: (String) -> Unit) {
+    val store = LocalStore.current
+    val runs = store.terminals.list(key).filter { it.background && it.needsYou }
+    if (runs.isEmpty()) return
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        runs.forEach { t ->
+            val command = t.command?.text ?: t.agent?.command
+            val first = command?.split(Regex("\\s+"))?.firstOrNull() ?: t.title
+            val title = if (t.waiting == "password") "$first needs your password" else "$first needs you"
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.group)).background(Wain.well)
+                    .border(1.dp, Wain.hairline, RoundedCornerShape(Wain.Radius.group))
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Outlined.Terminal, null, Modifier.size(16.dp), tint = Wain.text)
+                    Text(title, style = Wain.Font.subhead.copy(fontWeight = FontWeight.SemiBold), maxLines = 2)
+                }
+                Text(command?.let { "$it asks for your password." } ?: "A command asks for your password.", style = Wain.Font.body)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Filled.Dns, null, Modifier.size(14.dp), tint = Wain.secondary)
+                    Text("in a background terminal on ${store.name(key.server)}", style = Wain.Font.footnote.copy(color = Wain.secondary))
+                }
+                Row(
+                    Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(Wain.Radius.md)).background(Wain.primary)
+                        .clickable { open(t.id) }
+                        .semantics { contentDescription = "Open terminal" }
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Icon(Icons.Outlined.Terminal, null, Modifier.size(16.dp), tint = Wain.onPrimary)
+                    Text("Open terminal", style = Wain.Font.pill.copy(color = Wain.onPrimary))
+                }
+            }
+            Text(
+                "Open terminal goes straight to this run in Background terminals. You type there; your password stays out of chat.",
+                Modifier.padding(horizontal = 4.dp),
+                style = Wain.Font.footnote.copy(color = Wain.secondary),
+            )
+        }
     }
 }
 
@@ -227,7 +300,10 @@ fun TerminalsButton(key: SessionKey, open: () -> Unit) {
 fun TerminalListSheet(key: SessionKey, current: String?, pick: (String) -> Unit, dismiss: () -> Unit) {
     val store = LocalStore.current
     val scope = rememberCoroutineScope()
-    val list = store.terminals.list(key)
+    val all = store.terminals.list(key)
+    val list = ownTerminals(all)
+    val backgrounds = backgroundTerminals(all)
+    var expandedBackground by remember { mutableStateOf(false) }
     val agent = store.agentName(key)
     var error by remember { mutableStateOf<String?>(null) }
     var opening by remember { mutableStateOf(false) }
@@ -264,35 +340,88 @@ fun TerminalListSheet(key: SessionKey, current: String?, pick: (String) -> Unit,
                 }
             }
             error?.let { Text(it, Modifier.padding(horizontal = 20.dp).padding(bottom = 8.dp), style = Wain.Font.footnote.copy(color = Wain.destructive)) }
-            if (list.isEmpty()) {
+            if (all.isEmpty()) {
                 Column(Modifier.fillMaxWidth().padding(top = 32.dp, bottom = 48.dp, start = 24.dp, end = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(Icons.Outlined.Terminal, null, Modifier.size(36.dp), tint = Wain.tertiary)
                     Text("No terminals yet", Modifier.padding(top = 8.dp), style = Wain.Font.headline)
-                    Text("Terminals this task's agent opens show here. New opens one in its folder on ${store.name(key.server)}.",
+                    Text("New opens one on ${store.name(key.server)}. When the agent runs something in the background, it shows up here under Background terminals.",
                         Modifier.widthIn(max = 300.dp), style = Wain.Font.subhead.copy(color = Wain.secondary), textAlign = TextAlign.Center)
                 }
             } else {
                 Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-                    RowGroup {
-                        list.forEachIndexed { i, t ->
-                            if (i > 0) RowDivider(52.dp)
-                            TerminalRow(t, agent, t.id == current, { pick(t.id) }) {
-                                scope.launch { runCatching { store.endTerminal(key.server, t.id) }.onFailure { error = sentence(it.message ?: "Couldn't end it") } }
+                    if (list.isEmpty()) {
+                        Text("No terminals of yours. New opens one on ${store.name(key.server)}.",
+                            Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+                            style = Wain.Font.subhead.copy(color = Wain.secondary))
+                    } else {
+                        RowGroup {
+                            list.forEachIndexed { i, t ->
+                                if (i > 0) RowDivider(52.dp)
+                                TerminalRow(t, agent, t.id == current, { pick(t.id) }) {
+                                    scope.launch { runCatching { store.endTerminal(key.server, t.id) }.onFailure { error = sentence(it.message ?: "Couldn't end it") } }
+                                }
                             }
                         }
+                        Text("Touch and hold a row to end it.", Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            style = Wain.Font.footnote.copy(color = Wain.tertiary))
                     }
-                    Text("Touch and hold a row to end it.", Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                    if (backgrounds.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.group)).background(Wain.raised),
+                        ) {
+                            BackgroundTile(backgrounds, expandedBackground) { expandedBackground = !expandedBackground }
+                            if (expandedBackground) {
+                                backgrounds.forEach { t ->
+                                    RowDivider(52.dp)
+                                    TerminalRow(t, agent, t.id == current, { pick(t.id) }, background = true) {}
+                                }
+                            }
+                        }
+                        Text("The agent's runs live under Background terminals. They never add a terminal or a count; open one to read along.",
+                            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            style = Wain.Font.footnote.copy(color = Wain.tertiary))
+                    }
                 }
             }
         }
     }
 }
 
+/**
+ * The Background terminals tile (#425): TalkBack reads its title with the summary
+ * as state — "1 needs you, sudo apt install ffmpeg" — as a button.
+ */
+@Composable
+private fun BackgroundTile(runs: List<TerminalInfo>, expanded: Boolean, toggle: () -> Unit) {
+    val needs = runs.any { it.needsYou }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable(onClick = toggle)
+            .semantics {
+                contentDescription = "Background terminals"
+                stateDescription = backgroundSummary(runs, ",")
+                role = Role.Button
+            }
+            .padding(start = 16.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(Modifier.width(20.dp), Alignment.Center) {
+            if (needs) Box(Modifier.size(8.dp).clip(CircleShape).background(Wain.mark))
+            else Icon(Icons.Outlined.Terminal, null, Modifier.size(20.dp), tint = Wain.secondary)
+        }
+        Column(Modifier.weight(1f)) {
+            Text("Background terminals", style = Wain.Font.body, maxLines = 1)
+            Text(backgroundSummary(runs), style = Wain.Font.footnote.copy(color = if (needs) Wain.mark else Wain.secondary), maxLines = 1)
+        }
+        Icon(if (expanded) Icons.Filled.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp), tint = Wain.tertiary)
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TerminalRow(t: TerminalInfo, agent: String, current: Boolean, open: () -> Unit, end: () -> Unit) {
+private fun TerminalRow(t: TerminalInfo, agent: String, current: Boolean, open: () -> Unit, background: Boolean = false, end: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val failed = t.ended == null && t.command == null && (t.lastExit ?: 0) != 0
     Box {
@@ -309,14 +438,14 @@ private fun TerminalRow(t: TerminalInfo, agent: String, current: Boolean, open: 
                     Text(t.title, Modifier.weight(1f, fill = false), style = Wain.Font.body, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     t.ports.firstOrNull()?.let { Text(":$it", style = Wain.Font.code.copy(color = Wain.secondary)) }
                 }
-                Text(t.subtitle(agent), style = Wain.Font.footnote.copy(color = if (t.needsYou) Wain.mark else if (failed) Wain.destructive else Wain.secondary), maxLines = 1)
+                Text(if (background) t.backgroundSubtitle else t.subtitle(agent), style = Wain.Font.footnote.copy(color = if (t.needsYou) Wain.mark else if (failed) Wain.destructive else Wain.secondary), maxLines = 1)
             }
             if (t.byAgent) AgentStar(14.dp, Wain.secondary)
             if (t.command != null && !t.isEnded) RunningRing(14.dp)
             else if (failed) Icon(Icons.Filled.Error, null, Modifier.size(18.dp), tint = Wain.destructive)
             if (current) Icon(Icons.Filled.Check, "Showing", Modifier.size(18.dp), tint = Wain.text)
         }
-        DropdownMenu(menu, { menu = false }, containerColor = Wain.raised) {
+        if (!background) DropdownMenu(menu, { menu = false }, containerColor = Wain.raised) {
             DropdownMenuItem(text = { Text(if (t.isEnded) "Close" else "End", style = Wain.Font.body.copy(color = Wain.destructive)) },
                 onClick = { menu = false; end() })
         }
@@ -397,7 +526,8 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
         is ConnState.Failed, null -> Link.Offline
         else -> if (key.server in store.lost) Link.Offline else Link.Reconnecting
     }
-    val live = link == Link.Up && info?.isEnded == false
+    // A background run is read-only bar its password prompt (#425).
+    val live = link == Link.Up && info?.isEnded == false && !(info?.background == true && info?.needsYou != true)
     val driving = info?.let { drivesHere(it, terms) } ?: true
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val own = if (terms.fontSize == 0f) TerminalState.BASE_SIZE else terms.fontSize
@@ -425,6 +555,7 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
     LaunchedEffect(info == null) { if (info == null) close() }
 
     val drivingNow by rememberUpdatedState(driving)
+    val liveNow by rememberUpdatedState(live)
     val replay = remember(id) { Replay() }
     val emulator = remember(id) {
         TerminalEmulatorFactory.create(
@@ -432,8 +563,8 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
             defaultForeground = Wain.text, defaultBackground = Wain.page,
             onKeyboardInput = { bytes ->
                 // An answer to the program, not a key: only the driver's goes, and never one to a replayed question.
-                if (isTerminalReply(bytes)) { if (drivingNow && !replay.on) store.terminalInput(key.server, id, bytes) }
-                else if (store.terminalInput(key.server, id, bytes)) usage.typed = true
+                if (isTerminalReply(bytes)) { if (drivingNow && !replay.on && liveNow) store.terminalInput(key.server, id, bytes) }
+                else if (liveNow && store.terminalInput(key.server, id, bytes)) usage.typed = true
             },
             onClipboardCopy = { text ->
                 (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Terminal", text))
@@ -475,14 +606,17 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
             override fun removed() {}
         }
         if (natural != null) scope.launch {
-            runCatching { store.attachTerminal(key.server, id, feed, natural.first, natural.second, show = true) }
+            // A background run attaches hidden (#425): looking and answering
+            // its password prompt never promote it; Take over does.
+            runCatching { store.attachTerminal(key.server, id, feed, natural.first, natural.second, show = info?.background != true) }
             attached = true
         }
         onDispose { store.detachTerminal(key.server, id, feed) }
     }
     // The server keeps this phone's size for when it drives, and applies it only while it does.
-    LaunchedEffect(attached, natural) {
-        if (attached && natural != null) store.resizeTerminal(key.server, id, natural.first, natural.second)
+    // A background view sends none (#425): looking resizes nothing.
+    LaunchedEffect(attached, natural, info?.background) {
+        if (attached && natural != null && info?.background != true) store.resizeTerminal(key.server, id, natural.first, natural.second)
     }
 
     LaunchedEffect(Unit) { Analytics.terminalOpened() }
@@ -509,7 +643,7 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
     }
 
     fun paste(text: String) {
-        if (text.isEmpty()) return
+        if (text.isEmpty() || !liveNow) return
         if (pasteNeedsAsk(text)) pasting = text else emulator.pasteText(text)
     }
     fun clip(): String = (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).primaryClip
@@ -567,6 +701,12 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
         }
     }
 
+    fun takeover(t: TerminalInfo) {
+        scope.launch {
+            try { store.takeoverTerminal(key.server, t.id); stopError = null } catch (e: Exception) { stopError = sentence(e.message ?: "Couldn't take it over") }
+        }
+    }
+
     Column(Modifier.fillMaxSize().background(Wain.page).statusBarsPadding().navigationBarsPadding().imePadding()) {
         // Off the terminal's own flag: a private one outlives its start, which lives in memory alone.
         if (selecting && info?.isPrivate != true) SelectionBar(::addToChat) { selection?.clearSelection() }
@@ -613,13 +753,13 @@ fun TerminalScreen(key: SessionKey, id: String, switchTo: (String) -> Unit, clos
             ) }
         }
         if (imeUp && live) {
-            if (info != null && (info.agent != null || info.needsYou)) AgentStrip(info, agent) { stop(info) }
+            if (info != null && (info.agent != null || info.needsYou)) AgentStrip(info, agent, if (info.background) ({ takeover(info) }) else null) { stop(info) }
             KeyRow(ExtraKey.parse(terms.keys), ctrl, alt, ::press)
         } else if (signIn != null) {
             // A failed login's terminal stays to be read, with nothing left to paste into.
             if (signIn.signIn == CloudStart.SignIn.SigningIn) SignInBar(signIn, link, keyboard, { keyboard = !keyboard }) { paste(clip()) }
         } else if (info != null) {
-            BottomBar(info, agent, link, store.name(key.server), landscape, keyboard, stopError, { keyboard = !keyboard }) { stop(info) }
+            BottomBar(info, agent, link, store.name(key.server), landscape, keyboard, stopError, { keyboard = !keyboard }, if (info.background) ({ takeover(info) }) else null) { stop(info) }
         }
     }
 
@@ -690,28 +830,37 @@ private fun TopBar(
     close: () -> Unit, toggleKeyboard: () -> Unit, list: () -> Unit, readAsText: (() -> Unit)?,
 ) {
     val store = LocalStore.current
-    val count = store.terminals.list(key).size
+    val own = ownTerminals(store.terminals.list(key))
+    val count = own.size
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = if (landscape) 4.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Chrome("Close terminal", onClick = close) { Icon(Icons.Filled.Close, null, Modifier.size(20.dp), tint = Wain.text) }
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.semantics(mergeDescendants = true) { heading() }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.semantics(mergeDescendants = true) {
+                heading()
+                // TalkBack reads a background run's screen title whole (#425).
+                if (info?.background == true) contentDescription = "${info.title}, background terminal on ${store.name(key.server)}"
+            }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.Outlined.Terminal, null, Modifier.size(16.dp), tint = if (info?.needsYou == true) Wain.mark else Wain.secondary)
                 Text(signIn?.let { CloudText.program(it.harness) } ?: info?.title ?: "Terminal", style = Wain.Font.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (!landscape) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (signIn != null) Icon(Icons.Outlined.Cloud, null, Modifier.size(12.dp), tint = Wain.secondary)
-                Text(signIn?.let { "${it.title.ifEmpty { "Untitled" }} · Cloud" } ?: store.terminalPlace(key),
+                Text(
+                    signIn?.let { "${it.title.ifEmpty { "Untitled" }} · Cloud" }
+                        ?: if (info?.background == true) "Background terminal · ${store.name(key.server)}" else store.terminalPlace(key),
                     style = Wain.Font.footnote.copy(fontSize = 12.sp, color = Wain.secondary), maxLines = 1, overflow = TextOverflow.StartEllipsis)
             }
         }
-        if (landscape) Chrome(if (keyboard) "Hide keyboard" else "Show keyboard", enabled = link == Link.Up && info?.isEnded == false, onClick = toggleKeyboard) {
+        if (landscape) Chrome(if (keyboard) "Hide keyboard" else "Show keyboard", enabled = link == Link.Up && info?.isEnded == false && !(info?.background == true && info?.needsYou != true), onClick = toggleKeyboard) {
             Icon(if (keyboard) Icons.Outlined.KeyboardHide else Icons.Outlined.Keyboard, null, Modifier.size(20.dp), tint = Wain.text)
         }
         readAsText?.let { Chrome("Read as text", onClick = it) { Icon(Icons.AutoMirrored.Outlined.Article, null, Modifier.size(20.dp), tint = Wain.text) } }
-        Chrome("Terminals, $count", onClick = list) { Text("$count", style = Wain.Font.pill) }
+        // Count-free when only background runs exist (#425).
+        if (own.isEmpty()) Chrome("Terminals", onClick = list) { Icon(Icons.Outlined.Terminal, null, Modifier.size(20.dp), tint = Wain.text) }
+        else Chrome("Terminals, $count open", onClick = list) { Text("$count", style = Wain.Font.pill) }
     }
     Box(Modifier.fillMaxWidth().height(0.5.dp).background(Wain.hairline))
 }
@@ -793,15 +942,24 @@ private fun LinkBanner(name: String, link: Link, retry: () -> Unit) {
 @Composable
 private fun BottomBar(
     t: TerminalInfo, agent: String, link: Link, server: String, landscape: Boolean, keyboard: Boolean, stopError: String?,
-    toggleKeyboard: () -> Unit, stop: () -> Unit,
+    toggleKeyboard: () -> Unit, takeover: (() -> Unit)?, stop: () -> Unit,
 ) {
     val s = t.status(agent)
     Box(Modifier.fillMaxWidth().height(0.5.dp).background(Wain.hairline))
     Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (t.needsYou) Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (t.needsYou) Row(
+            Modifier.semantics(mergeDescendants = true) { if (t.background) liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Box(Modifier.size(7.dp).clip(CircleShape).background(Wain.mark))
-            Text("Needs you", style = Wain.Font.footnoteStrong.copy(color = Wain.mark))
-            Text(if (t.waiting == "password") "It asks for your password." else "It is waiting for your input.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+            if (t.background) {
+                // The board's bar for a background run (#425), a polite live region.
+                Text(if (t.waiting == "password") "Needs your password" else "Needs your input", style = Wain.Font.footnoteStrong.copy(color = Wain.text))
+                Text(if (t.waiting == "password") "Type it, then tap Enter" else "Type it below.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+            } else {
+                Text("Needs you", style = Wain.Font.footnoteStrong.copy(color = Wain.mark))
+                Text(if (t.waiting == "password") "It asks for your password." else "It is waiting for your input.", style = Wain.Font.footnote.copy(color = Wain.secondary))
+            }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Box(Modifier.width(18.dp), Alignment.Center) { StatusIcon(s, link) }
@@ -809,8 +967,17 @@ private fun BottomBar(
                 Text(if (link == Link.Offline) "Can't reach $server" else s.title, style = Wain.Font.pill, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 s.detail?.let { Text(it, style = Wain.Font.code.copy(color = Wain.secondary), maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
-            if (!landscape) Chrome(if (keyboard) "Hide keyboard" else "Show keyboard", enabled = link == Link.Up && !t.isEnded, onClick = toggleKeyboard) {
-                Icon(Icons.Outlined.Keyboard, null, Modifier.size(20.dp), tint = if (link == Link.Up && !t.isEnded) Wain.text else Wain.tertiary)
+            if (!landscape) Chrome(if (keyboard) "Hide keyboard" else "Show keyboard", enabled = link == Link.Up && !t.isEnded && !(t.background && !t.needsYou), onClick = toggleKeyboard) {
+                Icon(Icons.Outlined.Keyboard, null, Modifier.size(20.dp), tint = if (link == Link.Up && !t.isEnded && !(t.background && !t.needsYou)) Wain.text else Wain.tertiary)
+            }
+            takeover?.let { take ->
+                Row(
+                    Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.primary)
+                        .clickable(enabled = link == Link.Up && !t.isEnded, onClick = take)
+                        .semantics { contentDescription = "Take over"; stateDescription = "Moves this run to your terminals" }
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) { Text("Take over", style = Wain.Font.pill.copy(color = Wain.onPrimary)) }
             }
             if (t.command != null && link == Link.Up && !t.isEnded) StopButton(t, 48.dp, stop)
         }
@@ -886,7 +1053,7 @@ private fun StopButton(t: TerminalInfo, height: Dp, stop: () -> Unit) {
 
 /** Above the key row while typing (board 19): who runs what, and Stop. */
 @Composable
-private fun AgentStrip(t: TerminalInfo, agent: String, stop: () -> Unit) {
+private fun AgentStrip(t: TerminalInfo, agent: String, takeover: (() -> Unit)?, stop: () -> Unit) {
     val s = t.status(agent)
     Box(Modifier.fillMaxWidth().height(0.5.dp).background(Wain.hairline))
     Row(Modifier.fillMaxWidth().background(Wain.page).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
@@ -895,6 +1062,15 @@ private fun AgentStrip(t: TerminalInfo, agent: String, stop: () -> Unit) {
         Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
             Text(s.title, style = Wain.Font.footnoteStrong, maxLines = 2, overflow = TextOverflow.Ellipsis)
             s.detail?.let { Text(it, style = Wain.Font.code.copy(color = Wain.secondary), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        }
+        takeover?.let { take ->
+            Row(
+                Modifier.heightIn(min = 40.dp).clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.primary)
+                    .clickable(onClick = take)
+                    .semantics { contentDescription = "Take over"; stateDescription = "Moves this run to your terminals" }
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) { Text("Take over", style = Wain.Font.pill.copy(color = Wain.onPrimary)) }
         }
         if (t.command != null) StopButton(t, 40.dp, stop)
     }

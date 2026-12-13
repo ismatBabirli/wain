@@ -43,20 +43,24 @@ struct TerminalsButton: ViewModifier {
 
     func body(content: Content) -> some View {
         let list = store.terminals.list(key)
+        // The count covers the reader's own terminals only (#425): background
+        // runs never add one, and a background run needing the reader is the
+        // chat card's to raise, not this button's.
+        let own = ownTerminals(list)
         let served = store.connection(key.server)?.welcome?.terminals != nil || !list.isEmpty
-        let needsYou = list.first { $0.needsYou }
+        let needsYou = own.first { $0.needsYou }
         content
             .toolbar {
                 if shown && served {
                     Button { listing = true } label: {
                         HStack(spacing: 4) {
                             Image(systemName: needsYou == nil ? "apple.terminal" : "apple.terminal.fill")
-                            if !list.isEmpty { Text("\(list.count)").font(Theme.Font.headline.font.monospacedDigit()) }
+                            if !own.isEmpty { Text("\(own.count)").font(Theme.Font.headline.font.monospacedDigit()) }
                         }
                         .foregroundStyle(needsYou == nil ? Theme.text : Theme.accent)
                     }
                     .accessibilityLabel("Terminals")
-                    .accessibilityValue(needsYou.map { "\($0.title), needs you" } ?? (list.isEmpty ? "" : "\(list.count)"))
+                    .accessibilityValue(needsYou.map { "\($0.title), needs you" } ?? (own.isEmpty ? "" : "\(own.count) open"))
                 }
             }
             .sheet(isPresented: $listing, onDismiss: {
@@ -70,12 +74,75 @@ struct TerminalsButton: ViewModifier {
             }
             .fullScreenCover(item: $open) { shown in TerminalScreen(key: key, id: shown.id) }
             .environment(\.openTerminal) { id in open = Shown(id: id) }
-            // A password the agent's command asks for opens its terminal once (board 24).
+            // A password the agent's command asks for opens its terminal once
+            // (board 24) — the reader's own terminals only; a background run's
+            // needs-you is raised by its chat card instead (#425).
             .task(id: needsYou?.id) {
                 guard shown, let t = needsYou, open == nil, !listing, !raised.contains(t.id) else { return }
                 raised.insert(t.id)
                 open = Shown(id: t.id)
             }
+    }
+}
+
+/// A card over the dock for each background run that needs the reader
+/// (#425): Open terminal lands on that run full screen, where a password can
+/// be typed without it entering the chat. Raising it is the card's job — a
+/// background run never raises its own screen.
+struct TerminalNeedsYouCards: View {
+    @Environment(Store.self) private var store
+    @Environment(\.openTerminal) private var openTerminal
+    let key: SessionKey
+
+    var body: some View {
+        ForEach(store.terminals.list(key).filter { $0.background && $0.needsYou }) { t in
+            card(t)
+        }
+    }
+
+    private func card(_ t: TerminalInfo) -> some View {
+        let command = t.command?.text ?? t.agent?.command
+        let first = command?.split(separator: " ").first.map(String.init) ?? t.title
+        let title = t.waiting == "password" ? "\(first) needs your password" : "\(first) needs you"
+        let machine = store.name(of: key.server)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "apple.terminal.fill").font(.system(size: 13))
+                    Text(title).font(Theme.Font.subhead.font.weight(.semibold)).foregroundStyle(Theme.text).lineLimit(2)
+                }
+                Text(command.map { "\($0) asks for your password." } ?? "A command asks for your password.")
+                    .font(Theme.Font.body).foregroundStyle(Theme.text)
+                HStack(spacing: 6) {
+                    Image(systemName: "server.rack").font(.system(size: 12))
+                    Text("in a background terminal on \(machine)").font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                }
+                Button { openTerminal?(t.id) } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "apple.terminal.fill").font(.system(size: 14))
+                        Text("Open terminal")
+                    }
+                    .font(Theme.Font.subhead.font.weight(.semibold))
+                    .foregroundStyle(Theme.onPrimary)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 40)
+                    .background(Theme.primary, in: .rect(cornerRadius: Theme.Radius.md, style: .continuous))
+                    .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+            }
+            .padding(16)
+            .background(Theme.card, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5)
+            }
+            Text("Open terminal goes straight to this run in Background terminals. You type there; your password stays out of chat.")
+                .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                .padding(.horizontal, 4).padding(.top, 8)
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -89,10 +156,14 @@ struct TerminalList: View {
     let pick: (String) -> Void
     @State private var opening = false
     @State private var error: String?
+    /// The Background terminals tile (#425): collapsed until opened.
+    @State private var expandedBackground = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        let list = store.terminals.list(key)
+        let all = store.terminals.list(key)
+        let list = ownTerminals(all)
+        let backgrounds = sortedTerminals(backgroundTerminals(all))
         let stacked = typeSize.isAccessibilitySize
         VStack(alignment: .leading, spacing: 0) {
             (stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.m)) : AnyLayout(HStackLayout(alignment: .center, spacing: Theme.Space.m))) {
@@ -112,24 +183,49 @@ struct TerminalList: View {
             .padding(.horizontal, Theme.Space.l)
             .padding(.top, Theme.Space.xl)
             .padding(.bottom, Theme.Space.m)
-            if list.isEmpty {
+            if all.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "apple.terminal").font(.largeTitle).foregroundStyle(Theme.tertiary)
                     Text("No terminals yet").font(Theme.Font.headline).foregroundStyle(Theme.text).padding(.top, Theme.Space.s)
-                    Text("Terminals this task's agent opens show here. New opens one in its folder on \(store.name(of: key.server)).")
+                    Text("New opens one on \(store.name(of: key.server)). When the agent runs something in the background, it shows up here under Background terminals.")
                         .font(Theme.Font.subhead).foregroundStyle(Theme.secondary).multilineTextAlignment(.center).frame(maxWidth: 280)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
-                    Section {
-                        ForEach(list) { t in row(t) }
-                    } footer: {
-                        Text("Swipe a row left to end it.").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                    if list.isEmpty {
+                        Section {
+                            Text("No terminals of yours. New opens one on \(store.name(of: key.server)).")
+                                .font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
+                                .padding(.vertical, Theme.Space.s)
+                        }
+                        .listRowBackground(Theme.raised)
+                        .listRowSeparatorTint(Theme.hairline)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 14))
+                    } else {
+                        Section {
+                            ForEach(list) { t in row(t) }
+                        } footer: {
+                            Text("Swipe a row left to end it.").font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                        }
+                        .listRowBackground(Theme.raised)
+                        .listRowSeparatorTint(Theme.hairline)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 14))
                     }
-                    .listRowBackground(Theme.raised)
-                    .listRowSeparatorTint(Theme.hairline)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 14))
+                    if !backgrounds.isEmpty {
+                        Section {
+                            backgroundTile(backgrounds)
+                            if expandedBackground {
+                                ForEach(backgrounds) { t in row(t, background: true) }
+                            }
+                        } footer: {
+                            Text("The agent's runs live under Background terminals. They never add a terminal or a count; open one to read along.")
+                                .font(Theme.Font.footnote).foregroundStyle(Theme.tertiary)
+                        }
+                        .listRowBackground(Theme.raised)
+                        .listRowSeparatorTint(Theme.hairline)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 0, trailing: 14))
+                    }
                 }
                 .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
@@ -140,12 +236,60 @@ struct TerminalList: View {
             }
         }
         .background(Theme.card.ignoresSafeArea())
-        .presentationDetents(list.count > 3 ? [.medium, .large] : [.medium])
+        .presentationDetents(all.count > 3 ? [.medium, .large] : [.medium])
         .presentationBackground(Theme.card)
         .presentationDragIndicator(.visible)
     }
 
-    private func row(_ t: TerminalInfo) -> some View {
+    /// The Background terminals tile (#425): VoiceOver reads the title with
+    /// the summary as its value — "1 needs you, sudo apt install ffmpeg".
+    private func backgroundTile(_ runs: [TerminalInfo]) -> some View {
+        let needs = runs.contains(where: \.needsYou)
+        return Button { withAnimation { expandedBackground.toggle() } } label: {
+            HStack(spacing: Theme.Space.m) {
+                Group {
+                    if needs {
+                        Circle().fill(Theme.accent).frame(width: 8, height: 8)
+                    } else {
+                        Image(systemName: "apple.terminal").font(.system(size: 16)).foregroundStyle(Theme.secondary)
+                    }
+                }
+                .frame(width: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Background terminals").font(Theme.Font.body).foregroundStyle(Theme.text).lineLimit(1)
+                    Text(backgroundSummary(runs))
+                        .font(Theme.Font.footnote).foregroundStyle(needs ? Theme.accent : Theme.secondary).lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: expandedBackground ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.tertiary)
+            }
+            .padding(.vertical, Theme.Space.m)
+            .contentShape(.rect)
+        }
+        .buttonStyle(RowButtonStyle())
+        .accessibilityLabel("Background terminals")
+        .accessibilityValue(backgroundSummary(runs, separator: ","))
+        .accessibilityAddTraits(.isButton)
+    }
+
+    /// Swipe-to-end for the reader's own rows; a background run's row has none.
+    private struct EndRowActions: ViewModifier {
+        let background: Bool
+        let isEnded: Bool
+        let end: () -> Void
+        func body(content: Content) -> some View {
+            if background {
+                content
+            } else {
+                content.swipeActions(edge: .trailing) {
+                    Button(role: .destructive) { end() } label: { Text(isEnded ? "Close" : "End") }
+                }
+            }
+        }
+    }
+
+    private func row(_ t: TerminalInfo, background: Bool = false) -> some View {
         let agent = store.agentName(key)
         let failed = t.ended == nil && t.command == nil && (t.lastExit ?? 0) != 0
         return Button { pick(t.id) } label: {
@@ -160,7 +304,7 @@ struct TerminalList: View {
                         }
                     }
                     HStack(spacing: 4) {
-                        Text(t.subtitle(agentName: agent))
+                        Text(background ? t.backgroundSubtitle : t.subtitle(agentName: agent))
                             .foregroundStyle(t.needsYou ? Theme.accent : failed ? Theme.destructive : Theme.secondary)
                             .fontWeight(t.needsYou ? .semibold : .regular)
                         if t.needsYou, let c = t.command?.text {
@@ -181,11 +325,11 @@ struct TerminalList: View {
         .buttonStyle(RowButtonStyle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(t.spoken(agentName: agent))
-        .swipeActions(edge: .trailing) {
-            Button(role: .destructive) { end(t) } label: { Text(t.isEnded ? "Close" : "End") }
-        }
+        .modifier(EndRowActions(background: background, isEnded: t.isEnded) { end(t) })
         .contextMenu {
-            Button(t.isEnded ? "Close" : "End", systemImage: "xmark", role: .destructive) { end(t) }
+            if !background {
+                Button(t.isEnded ? "Close" : "End", systemImage: "xmark", role: .destructive) { end(t) }
+            }
         }
     }
 
@@ -288,7 +432,11 @@ struct TerminalScreen: View {
     private var info: TerminalInfo? { store.terminals.info(key.server, id) }
     /// The Cloud task whose agent signs in here, where this is that private terminal (#257).
     private var signIn: CloudStart? { info?.isPrivate == true ? store.cloud.starts[key.id] : nil }
-    private var place: String { signIn.map { "\($0.title) · Cloud" } ?? store.terminalPlace(key) }
+    private var place: String {
+        if let signIn { return "\(signIn.title) · Cloud" }
+        // A background run's subtitle names only its machine (#425).
+        return info?.background == true ? "Background terminal · \(store.name(of: key.server))" : store.terminalPlace(key)
+    }
     private var agentName: String { store.agentName(key) }
     private var link: LinkState {
         switch store.serverState[key.server] {
@@ -305,7 +453,8 @@ struct TerminalScreen: View {
         VStack(spacing: 0) {
             topBar
             if link != .up { linkBanner }
-            TerminalHost(model: host, key: key, id: id, live: link == .up && info?.isEnded == false,
+            TerminalHost(model: host, key: key, id: id, live: link == .up && info?.isEnded == false && !(info?.background == true && info?.needsYou != true),
+                         show: info?.background != true,
                          driving: info.map(drivesHere) ?? true, size: info.map { ($0.cols, $0.rows) },
                          openLink: openLink, paste: paste, addToChat: info?.isPrivate == true ? nil : addToChat)
                 .id(id)
@@ -390,11 +539,17 @@ struct TerminalScreen: View {
                 .frame(maxWidth: .infinity)
             }
             Button { switching = true } label: {
-                Text("\(store.terminals.list(key).count)").font(.system(size: 15, weight: .semibold).monospacedDigit())
+                // Count-free when only background runs exist (#425).
+                let own = ownTerminals(store.terminals.list(key))
+                if own.isEmpty {
+                    Image(systemName: "apple.terminal").font(.system(size: 15, weight: .semibold))
+                } else {
+                    Text("\(own.count)").font(.system(size: 15, weight: .semibold).monospacedDigit())
+                }
             }
             .buttonStyle(RoundChrome())
             .accessibilityLabel("Terminals")
-            .accessibilityValue("\(store.terminals.list(key).count)")
+            .accessibilityValue(ownTerminals(store.terminals.list(key)).isEmpty ? "" : "\(ownTerminals(store.terminals.list(key)).count) open")
         }
         .padding(.horizontal, Theme.Space.l)
         .padding(.top, landscape ? 6 : 4)
@@ -450,6 +605,7 @@ struct TerminalScreen: View {
                 if let d = s.detail { Text(d).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary).lineLimit(1) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if t.background { takeoverButton(t, height: 36) }
             if t.command != nil { stopButton(t, height: 36) }
         }
         .padding(.leading, Theme.Space.l).padding(.trailing, 8).padding(.vertical, 6)
@@ -468,9 +624,18 @@ struct TerminalScreen: View {
                 if t.needsYou {
                     HStack(spacing: 6) {
                         Circle().fill(Theme.accent).frame(width: 7, height: 7)
-                        Text("Needs you").font(Theme.Font.footnoteStrong).foregroundStyle(Theme.accent)
-                        Text(t.waiting == "password" ? "It asks for your password." : "It is waiting for your input.")
-                            .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                        if t.background {
+                            // The board's bar for a background run (#425): a polite
+                            // live region for VoiceOver, words first.
+                            Text(t.waiting == "password" ? "Needs your password" : "Needs your input")
+                                .font(Theme.Font.footnoteStrong).foregroundStyle(Theme.text)
+                            Text(t.waiting == "password" ? "Type it, then tap Return" : "Type it below.")
+                                .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                        } else {
+                            Text("Needs you").font(Theme.Font.footnoteStrong).foregroundStyle(Theme.accent)
+                            Text(t.waiting == "password" ? "It asks for your password." : "It is waiting for your input.")
+                                .font(Theme.Font.footnote).foregroundStyle(Theme.secondary)
+                        }
                     }
                     .accessibilityElement(children: .combine)
                 }
@@ -486,6 +651,7 @@ struct TerminalScreen: View {
                 }
                 let buttons = HStack(spacing: 10) {
                     if !landscape { keyboardButton }
+                    if t.background && link == .up && !t.isEnded { takeoverButton(t, height: 44) }
                     if t.command != nil && link == .up && !t.isEnded { stopButton(t, height: 44) }
                 }
                 // At the accessibility sizes the buttons go under the words, which would break mid-word beside them.
@@ -569,8 +735,30 @@ struct TerminalScreen: View {
     private var keyboardButton: some View {
         Button { host.toggleKeyboard() } label: { Image(systemName: "keyboard").font(.system(size: 17)) }
             .buttonStyle(RoundChrome())
-            .disabled(link != .up || info?.isEnded != false)
+            .disabled(link != .up || info?.isEnded != false || (info?.background == true && info?.needsYou != true))
             .accessibilityLabel(host.focused ? "Hide keyboard" : "Show keyboard")
+    }
+
+    /// Take over a background run (#425): it becomes one of the reader's own
+    /// terminals, in this list and count from here on.
+    private func takeoverButton(_ t: TerminalInfo, height: CGFloat) -> some View {
+        Button {
+            Task {
+                do { try await store.terminals.takeover(key.server, t.id); stopError = nil }
+                catch { stopError = error.localizedDescription }
+            }
+        } label: {
+            Text("Take over")
+                .font(Theme.Font.subhead.font.weight(.semibold))
+                .foregroundStyle(Theme.onPrimary)
+                .padding(.horizontal, height > 40 ? 16 : 14)
+                .frame(minHeight: height)
+                .background(Theme.primary, in: .rect(cornerRadius: Theme.Radius.lg, style: .continuous))
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Take over")
+        .accessibilityHint("Moves this run to your terminals")
     }
 
     private func stopButton(_ t: TerminalInfo, height: CGFloat) -> some View {

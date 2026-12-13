@@ -153,6 +153,7 @@ struct TerminalInfo: Decodable, Identifiable, Equatable {
     }
 
     /// What VoiceOver and TalkBack read for a row: "npm run dev, running, port 5173".
+    /// A background run that is not asking adds "read only" (#425).
     func spoken(agentName: String) -> String {
         var parts = [title]
         if needsYou { parts.append("needs you") }
@@ -161,7 +162,16 @@ struct TerminalInfo: Decodable, Identifiable, Equatable {
         else if let lastExit, lastExit != 0 { parts.append("exited, code \(lastExit)") }
         if let port = ports.first { parts.append("port \(port)") }
         if byAgent { parts.append("opened by \(agentName)") }
+        if background && !needsYou { parts.append("read only") }
         return parts.joined(separator: ", ")
+    }
+
+    /// A background run row's second line (#425): what state it is in, read only.
+    var backgroundSubtitle: String {
+        if needsYou { return "Needs you" }
+        if command != nil && ended == nil { return "Running · read only" }
+        if ended == nil && command == nil && lastExit == 0 { return "Passed" }
+        return "Finished · clears soon"
     }
 }
 
@@ -198,6 +208,26 @@ func shortPath(_ path: String) -> String {
     }
     return path
 }
+
+/// The Background terminals tile's words (#425): one that needs the reader
+/// first — "1 needs you · sudo apt install ffmpeg" — else how many run read
+/// only, else how many finished. `spoken` swaps the separator for VoiceOver:
+/// "1 needs you, sudo apt install ffmpeg".
+func backgroundSummary(_ list: [TerminalInfo], separator: String = " ·") -> String {
+    if let first = list.first(where: \.needsYou) {
+        return "\(list.filter(\.needsYou).count) needs you\(separator) \(first.title)"
+    }
+    let running = list.filter { $0.command != nil && $0.ended == nil }.count
+    if running > 0 { return "\(running) running\(separator) read only" }
+    return "\(list.count) finished\(separator) read only"
+}
+
+/// The reader's own terminals of a session's: shown, counted, and the only
+/// ones the terminal button counts (#425).
+func ownTerminals(_ list: [TerminalInfo]) -> [TerminalInfo] { list.filter { !$0.background } }
+
+/// A session's background runs (#425), hidden behind Background terminals.
+func backgroundTerminals(_ list: [TerminalInfo]) -> [TerminalInfo] { list.filter(\.background) }
 
 /// The order the list draws them in: what needs the reader, then what runs, then the rest by number.
 func sortedTerminals(_ list: [TerminalInfo]) -> [TerminalInfo] {
@@ -572,6 +602,29 @@ final class TerminalHub {
     func rename(_ server: UUID, _ id: String, to name: String?) async throws {
         guard let c = store?.connection(server) else { throw WainError("Not connected") }
         let _: JSON = try await c.call("terminal_rename", ["id": .string(id), "name": JSON(name)])
+    }
+
+    /// Take over a background run (#425): the reader's explicit move to their
+    /// own terminals, which the agent then won't close. Flipped at once here;
+    /// the server's `terminal_changed` says the same.
+    func takeover(_ server: UUID, _ id: String) async throws {
+        guard let c = store?.connection(server) else { throw WainError("Not connected") }
+        let wasBackground = infos[server]?[id]?.background == true
+        if var t = infos[server]?[id], t.background {
+            t.background = false
+            infos[server]?[id] = t
+        }
+        do {
+            let _: JSON = try await c.call("terminal_takeover", ["id": .string(id)])
+        } catch {
+            // Rolled back: a failed Take over must not leave the run shown
+            // as the reader's and swept as idle.
+            if wasBackground, var t = infos[server]?[id] {
+                t.background = true
+                infos[server]?[id] = t
+            }
+            throw error
+        }
     }
 
     /// What the desktop's strip says while this phone sets the size: "Typing on iPhone".

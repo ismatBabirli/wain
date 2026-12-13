@@ -250,8 +250,9 @@ pub struct TerminalInfo {
     /// alone, kept on no disk and out of the agent's reach.
     pub private: bool,
     /// Routine agent work (#425): opened by the agent without `--visible`
-    /// and never taken over by the reader. Clients still show it today; this
-    /// is the classification a later visibility change hides behind.
+    /// and never taken over by the reader. Clients hide it behind Background
+    /// terminals — out of tabs, counts and drawer items — until the reader
+    /// takes it over.
     pub background: bool,
 }
 
@@ -2475,6 +2476,7 @@ pub const COMMANDS: &[&str] = &[
     "terminal_end",
     "terminal_rename",
     "terminal_keep",
+    "terminal_takeover",
 ];
 
 #[derive(Deserialize)]
@@ -3045,6 +3047,26 @@ pub fn call(
                 Err(e) => send!(Err(e)),
             }
         }
+        "terminal_takeover" => {
+            #[derive(Deserialize)]
+            struct A {
+                id: String,
+            }
+            let a = match args::<A>(cmd, raw) {
+                Ok(a) => a,
+                Err(e) => return send!(Err(e)),
+            };
+            match term_arg(&a.id) {
+                Ok(term) => {
+                    // The reader's explicit Take over (#425): shown from here
+                    // on, and the idle sweep leaves it alone. Answering a
+                    // password prompt in it does not do this — see `input`.
+                    term.show_to_user();
+                    send!(Ok(Value::Null));
+                }
+                Err(e) => send!(Err(e)),
+            }
+        }
         _ => send!(Err(format!("unknown command {cmd}"))),
     }
 }
@@ -3072,9 +3094,14 @@ async fn input(term: &Arc<Term>, conn: u64, generation: u64, seqs: &[u64], bytes
             return Err("This connection is gone.".into());
         }
         let moved = inner.drive(conn);
-        // Typing in it is the reader taking it over, as in attach (#425).
-        let promoted = inner.meta.background;
-        inner.meta.background = false;
+        // Typing in it is the reader taking it over, as in attach (#425) —
+        // bar answering a password prompt, which keeps the run the agent's:
+        // the reader came to answer, not to adopt, and Take over is the
+        // explicit way to adopt it.
+        let promoted = inner.meta.background && inner.waiting != Some(Waiting::Password);
+        if promoted {
+            inner.meta.background = false;
+        }
         inner.user_key_at = Some(Instant::now());
         for &b in bytes {
             match b {

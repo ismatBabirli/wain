@@ -257,6 +257,7 @@ import { readIssueTracker, setIssueRepo, setIssueTracker } from "@/lib/issueTrac
 import { authFailedTurn } from "@/lib/auth";
 import { basename } from "@/lib/format";
 import { focusComposer } from "@/lib/composerFocus";
+import BackgroundTerminals from "@/components/terminal/BackgroundTerminals";
 import TerminalDrawer from "@/components/terminal/TerminalDrawer";
 import TerminalPane from "@/components/terminal/TerminalPane";
 import TerminalQuestions from "@/components/terminal/TerminalQuestions";
@@ -266,6 +267,7 @@ import {
   drawerOf,
   newTerminal,
   placeOf,
+  setBackgroundSection,
   setDrawer,
   setDrawerless,
   setTerminalOpener,
@@ -1079,7 +1081,8 @@ function App() {
   const litTerminal = useTerminal(selectedSessionId ? terminalLit[selectedSessionId] : null);
   // A terminal kept running behind its closed tab, moved to the drawer or
   // gone leaves its session on Chat.
-  const litTerminalShown = !!litTerminal && !litTerminal.kept && placeOf(litTerminal.id) === "tab";
+  const litTerminalShown =
+    !!litTerminal && !litTerminal.kept && !litTerminal.background && placeOf(litTerminal.id) === "tab";
   const viewTab: ViewTab =
     (storedViewTab === "pick" && !litPick) ||
     (storedViewTab === "subagent" && !litSubagent) ||
@@ -3391,6 +3394,20 @@ function App() {
   useEffect(() => {
     setTerminalOpener((sessionId, id) => {
       if (sessionId !== selectedSessionId) goToSession(() => void handleSelectSessionIndexItem(sessionId));
+      // A background run (#425) opens where it lives, never as a tab: the
+      // drawer in the drawer layout, the panel's Background terminals in
+      // the tabs layout. Focus moves to its prompt either way.
+      if (terminal(id)?.background) {
+        if (placeOf(id) === "drawer") {
+          setDrawer(sessionId, { open: true, lit: id });
+          setViewTabs((prev) => ({ ...prev, [sessionId]: "chat" }));
+        } else {
+          showPanel("changes", sessionId);
+          setBackgroundSection(sessionId, { open: true, lit: id });
+        }
+        requestAnimationFrame(() => requestAnimationFrame(() => existingScreen(id)?.focus()));
+        return;
+      }
       if (placeOf(id) === "drawer") {
         setDrawer(sessionId, { open: true, lit: id });
         setViewTabs((prev) => ({ ...prev, [sessionId]: "chat" }));
@@ -3432,7 +3449,9 @@ function App() {
       focusComposer();
       return;
     }
-    const open = terminalsOf(selectedSessionId).filter((t) => !t.kept);
+    // The reader's own terminals only: a background run is reached through
+    // its card or Background terminals, never by guessing it here (#425).
+    const open = terminalsOf(selectedSessionId).filter((t) => !t.kept && !t.background);
     const last =
       open.find((t) => t.id === (viewTab === "terminal" ? terminalLit[selectedSessionId] : drawer.lit)) ??
       open.find((t) => t.id === terminalLit[selectedSessionId]) ??
@@ -3453,7 +3472,7 @@ function App() {
     !!selectedSessionId &&
     drawer.open &&
     viewTab === "chat" &&
-    terminalsOf(selectedSessionId).some((t) => !t.kept && placeOf(t.id) === "drawer");
+    terminalsOf(selectedSessionId).some((t) => !t.kept && placeOf(t.id) === "drawer" && (!t.background || t.needsYou));
   useHotkey("terminal.panel", () => {
     if (!selectedSessionId) return;
     if (viewTab === "terminal") {
@@ -3473,7 +3492,9 @@ function App() {
     // hiding B and pressing again must come back to B, not to A.
     const back = hiddenTerminal.current[selectedSessionId];
     delete hiddenTerminal.current[selectedSessionId];
-    const open = terminalsOf(selectedSessionId).filter((t) => !t.kept);
+    // The reader's own terminals only: a background run is reached through
+    // its card or Background terminals, never by guessing it here (#425).
+    const open = terminalsOf(selectedSessionId).filter((t) => !t.kept && !t.background);
     const last =
       open.find((t) => t.id === back) ??
       open.find((t) => t.id === terminalLit[selectedSessionId]) ??
@@ -5377,6 +5398,14 @@ function App() {
             counts={selectedBot ? { tasks: crew.filter((r) => !r.item.aside).length } : undefined}
             refresh={panelRefresh}
             cwd={shownSession.cwd}
+            footer={
+              <BackgroundTerminals
+                sessionId={shownSession.sessionId}
+                agent={AGENT_LABELS[shownSession.harness]}
+                active={panelShown}
+                drawerOn={!pageOpen && viewTab === "chat"}
+              />
+            }
             // The way back to a dismissed PR while another is still attached
             // (#376). With none attached the empty entry carries the button,
             // and the tab row would be offering a second one.

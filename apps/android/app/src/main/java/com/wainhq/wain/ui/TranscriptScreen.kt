@@ -91,7 +91,9 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
     var listing by remember { mutableStateOf(false) }
     val showing = store.terminals.shown?.first == key
     val show = { id: String -> store.terminals.shown = key to id }
-    val needsYou = store.terminals.list(key).firstOrNull { it.needsYou }?.id
+    // The reader's own terminals only (#425): a background run's needs-you is
+    // raised by its chat card, never by opening its screen itself.
+    val needsYou = store.terminals.list(key).firstOrNull { it.needsYou && !it.background }?.id
     var assistTop by remember { mutableFloatStateOf(0f) }
     // One take-back at a time: a second tap before the answer would take the next prompt back too.
     var cancelling by remember(key) { mutableStateOf(false) }
@@ -192,7 +194,10 @@ fun TranscriptScreen(key: SessionKey, back: () -> Unit, openChanges: () -> Unit 
             }
             // Asleep (#396): no dock — reading must not wake it. The wake bar stands where the dock would.
             CompositionLocalProvider(LocalAssistTop provides assistTop) {
-                if (store.items[key]?.sleeping == true) AsleepBar(key) else ReplyDock(key)
+                Column {
+                    if (store.bot(key) == null) TerminalNeedsYouCards(key) { show(it) }
+                    if (store.items[key]?.sleeping == true) AsleepBar(key) else ReplyDock(key)
+                }
             }
         }
         subagent?.let { SubagentChat(key, it) { subagent = null } }

@@ -148,6 +148,38 @@ export const endTerminal = (id: string) => invoke("terminal_end", { id }, server
 export const renameTerminal = (id: string, name: string | null) => invoke("terminal_rename", { id, name }, serverOf(id));
 export const keepTerminal = (id: string, kept: boolean) => invoke("terminal_keep", { id, kept }, serverOf(id));
 
+/// Terminals this window took over (#425): the server flips `background` off
+/// and nothing on the wire says it was ever a background run, so the strip's
+/// "yours now" is kept here, in memory, for the run of the window.
+const took = new Set<string>();
+export const tookOver = (id: string): boolean => took.has(id);
+
+/// Take over a background run: the reader's explicit move, which promotes it
+/// to a shown terminal the agent won't close. Flipped at once here — the
+/// `terminal_changed` that follows says the same — so the view it routes to
+/// (tab or drawer item) is right on the first render after.
+export async function takeoverTerminal(id: string) {
+  const t = terms.get(id);
+  took.add(id);
+  if (t && t.background) {
+    terms.set(id, { ...t, background: false });
+    publish();
+  }
+  try {
+    await invoke("terminal_takeover", { id }, serverOf(id));
+  } catch (e) {
+    // Rolled back: a failed Take over (an older server, a dropped link) must
+    // not leave the run shown as the reader's and swept as idle.
+    took.delete(id);
+    const now = terms.get(id);
+    if (now && !now.background && t?.background) {
+      terms.set(id, { ...now, background: true });
+      publish();
+    }
+    throw e;
+  }
+}
+
 // ── what a row says ───────────────────────────────────────────────────────────
 
 /// A tab's title: the running command while one runs, else its name.

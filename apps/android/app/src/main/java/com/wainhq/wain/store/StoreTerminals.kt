@@ -192,6 +192,25 @@ suspend fun Store.stopTerminal(server: String, id: String) {
     (connection(server) ?: throw WainError("Not connected")).call("terminal_stop", jsonOf("id" to id))
 }
 
+/**
+ * Take over a background run (#425): the reader's explicit move to their own
+ * terminals, which the agent then won't close. Flipped at once here; the
+ * server's `terminal_changed` says the same.
+ */
+suspend fun Store.takeoverTerminal(server: String, id: String) {
+    val c = connection(server) ?: throw WainError("Not connected")
+    val wasBackground = terminals.info(server, id)?.background == true
+    terminals.info(server, id)?.takeIf { it.background }?.let { terminals.put(server, it.copy(background = false)) }
+    try {
+        c.call("terminal_takeover", jsonOf("id" to id))
+    } catch (e: Exception) {
+        // Rolled back: a failed Take over must not leave the run shown as
+        // the reader's and swept as idle.
+        if (wasBackground) terminals.info(server, id)?.let { terminals.put(server, it.copy(background = true)) }
+        throw e
+    }
+}
+
 /** Ends it for every device; one already ended closes for good. */
 suspend fun Store.endTerminal(server: String, id: String) {
     (connection(server) ?: throw WainError("Not connected")).call("terminal_end", jsonOf("id" to id))

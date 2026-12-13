@@ -81,13 +81,18 @@ final class TerminalScreenTests: XCTestCase {
         let app = try launch()
         openTask(app)
         app.buttons["Terminals"].firstMatch.tap()
+        // The tests ran in the background (#425): under Background terminals.
+        let tile = app.buttons["Background terminals"].firstMatch
+        XCTAssertTrue(tile.waitForExistence(timeout: 10), "no Background terminals tile")
+        tile.tap()
         let tests = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH './test.sh'")).firstMatch
         XCTAssertTrue(tests.waitForExistence(timeout: 10), "the tests' terminal is not in the list")
         tests.tap()
         XCTAssertTrue(app.buttons["Close terminal"].waitForExistence(timeout: 10))
         sleep(2)
         // Touch and hold raises the keyboard anyway; up first, the rows hold still.
-        showKeyboard(app)
+        // A read-only background run has no keyboard to raise.
+        if app.buttons["Show keyboard"].isEnabled { showKeyboard(app) }
         let term = app.descendants(matching: .any)["terminal"].firstMatch
         // Cells grow with Dynamic Type, as the terminal's text does.
         let scale = UIFontMetrics(forTextStyle: .body).scaledValue(for: 13).rounded() / 13
@@ -118,12 +123,20 @@ final class TerminalScreenTests: XCTestCase {
         snap(app, "20-quoted")
     }
 
-    /// A password the agent's command asks for opens its terminal on its own (board 24).
+    /// A background run that needs a password raises its card in the chat (#425);
+    /// Open terminal lands on that run, still the agent's.
     func testNeedsYou() throws {
         let app = try launch()
         openTask(app)
-        let needs = app.staticTexts["Needs you"]
-        XCTAssertTrue(needs.waitForExistence(timeout: 20), "the asking terminal did not open itself")
+        let card = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'needs your password'")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 20), "no needs-you card for the asking background run")
+        snap(app, "25-card")
+        let open = app.buttons["Open terminal"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 10), "the card has no Open terminal")
+        open.tap()
+        XCTAssertTrue(app.buttons["Close terminal"].waitForExistence(timeout: 10), "Open terminal did not land on the run")
+        let takeover = app.buttons["Take over"].firstMatch
+        XCTAssertTrue(takeover.waitForExistence(timeout: 10), "the run's screen has no Take over")
         sleep(2)
         snap(app, "24-needs-you")
     }
