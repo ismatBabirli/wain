@@ -984,8 +984,11 @@ class Store(private val context: Context) {
     /** One server's held flags, read whole. Best effort: an older server refuses and holds nothing. */
     private suspend fun loadHeld(server: String) {
         val flags = runCatching { decodeList<HeldFlag>(call(server, "held_session_flags")) }.getOrNull() ?: return
+        val dropped = heldFlags[server].orEmpty().map { it.sessionId }.toSet() - flags.map { it.sessionId }.toSet()
         heldFlags[server] = flags
         reoverlayHeld()
+        // A flag that went away without its owner writing leaves no event to restore the row.
+        if (dropped.isNotEmpty()) serverState.keys.forEach { scope.launch { loadIndex(it) } }
     }
 
     /** Every row redrawn with each server's queued flags over it; a queued delete ends its row. */

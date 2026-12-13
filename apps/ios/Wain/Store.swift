@@ -1140,10 +1140,12 @@ final class Store {
     /// refuses the command and holds nothing for this phone to draw.
     private func loadHeld(_ server: UUID) async {
         guard let c = connections[server] else { return }
-        if let flags: [HeldFlag] = try? await c.call("held_session_flags", [:], as: [HeldFlag].self) {
-            heldFlags[server] = flags
-            reoverlayHeld()
-        }
+        guard let flags: [HeldFlag] = try? await c.call("held_session_flags", [:], as: [HeldFlag].self) else { return }
+        let dropped = Set((heldFlags[server] ?? []).map(\.sessionId)).subtracting(flags.map(\.sessionId))
+        heldFlags[server] = flags
+        reoverlayHeld()
+        // A flag that went away without its owner writing leaves no event to restore the row.
+        if !dropped.isEmpty { for s in connections.keys { await loadIndex(s) } }
     }
 
     /// Every row redrawn with each server's queued flags over it. A row a
