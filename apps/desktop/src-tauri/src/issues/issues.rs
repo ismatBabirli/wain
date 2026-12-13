@@ -300,6 +300,10 @@ pub enum IssueScope {
     Assigned,
     Created,
     All,
+    /// Assigned, filed, mentioned or commented on: GitHub's `involves:@me`, the
+    /// question the pull requests page asks. GitHub alone; Linear reads it as
+    /// [`Assigned`](Self::Assigned).
+    Involved,
 }
 
 /// What the issues page can narrow to, and what the picker asks with.
@@ -1096,12 +1100,12 @@ pub async fn list_issues(query: IssueQuery, limit: usize) -> Result<Vec<Issue>, 
 
             linear::list_issues(&key, &query, limit).await
         }
-        // A number is only addressable within a repository, so there is no
-        // workspace-wide read to fall back to — and reading every attached
-        // project would be one `gh` spawn per repo for a list nobody asked for.
         IssueTracker::Github => match query.team_id.as_deref().filter(|id| !id.is_empty()) {
             Some(repo) => github::list_issues(repo, &query, limit).await,
-            None => Err(IssueUnavailable::Other("Pick a repository".into())),
+            // No repository is every repository: one search, the way the pull
+            // requests page reads, so a machine with no project attached still
+            // lists the reader's issues.
+            None => github::search_issues(&query, limit).await,
         },
     }
 }
