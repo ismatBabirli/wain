@@ -1,18 +1,18 @@
-//! Remote access through Wain's own relay ([apps/relay](../../../relay)),
-//! where `WAIN_RELAY` or the first line of `<home>/relay-url` names one
-//! (`wss://relay.wainhq.com/`). Opentunnel otherwise, until the release that
-//! switches everyone over. See apps/relay/README.md.
+//! Public addresses through Wain's own relay ([apps/relay](../../../relay)),
+//! `relay.wainhq.com` unless `WAIN_RELAY` or the first line of
+//! `<home>/relay-url` names another. See apps/relay/README.md.
 //!
-//! Blind, as opentunnel is: this process keeps the TLS key and ends TLS
-//! itself, and the relay routes the raw bytes by SNI. So the token in a
-//! client's hello never leaves an encrypted channel that ends here.
+//! Blind: this process keeps the TLS key and ends TLS itself, and the relay
+//! routes the raw bytes by SNI. So the token in a client's hello never leaves
+//! an encrypted channel that ends here.
 //!
-//! One bridge WebSocket to the relay, pinged every 10s and given up after 30s
+//! One bridge WebSocket per address, pinged every 10s and given up after 30s
 //! of silence, reconnected at once on a network change or a relay's drain,
-//! else after a backoff capped at 8s.
+//! else after a backoff capped at 8s. Remote access holds one ([`expose`]);
+//! each shared dev server holds its own ([`Bridge`], [`crate::share`]).
 
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -27,16 +27,14 @@ use crate::store;
 
 /// The file naming another relay for a home, beside `WAIN_RELAY`.
 pub const URL_FILE: &str = "relay-url";
-/// Named in place of a relay, Remote access goes through opentunnel, as with
-/// nothing named. Never a fallback taken on its own: it is a different
-/// address, which no phone paired through the relay knows.
-pub const OPENTUNNEL: &str = "opentunnel";
+/// Every server's relay, short of one named.
+pub const DEFAULT: &str = "wss://relay.wainhq.com/";
 
 /// A first start waits on its certificate.
 const READY_WAIT: Duration = Duration::from_secs(120);
 const BACKOFF_MIN: Duration = Duration::from_millis(250);
-/// Lower than opentunnel's 30s: a server the phone cannot reach is the whole
-/// complaint, and a reconnect costs the relay one handshake.
+/// Short: a server the phone cannot reach is the whole complaint, and a
+/// reconnect costs the relay one handshake.
 const BACKOFF_MAX: Duration = Duration::from_secs(8);
 /// A session that lived this long starts the backoff over.
 const STEADY: Duration = Duration::from_secs(30);
@@ -51,8 +49,8 @@ const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
 const CERT_RETRY: Duration = Duration::from_secs(30);
 const CERT_RETRY_MAX: Duration = Duration::from_secs(15 * 60);
 
-/// The relay's base URL for this home, or `None` for opentunnel.
-pub async fn configured() -> Option<String> {
+/// The relay's base URL for this home.
+pub async fn configured() -> String {
     let named = match std::env::var("WAIN_RELAY").ok().filter(|u| !u.trim().is_empty()) {
         Some(url) => Some(url),
         None => match store::get_home_app_dir().await {
@@ -63,10 +61,14 @@ pub async fn configured() -> Option<String> {
     choose(named.as_deref())
 }
 
-/// What `WAIN_RELAY` or the file's text, if any, picks.
-fn choose(named: Option<&str>) -> Option<String> {
-    let first = named.and_then(|t| t.lines().next()).map(str::trim).filter(|u| !u.is_empty())?;
-    (!first.eq_ignore_ascii_case(OPENTUNNEL)).then(|| first.to_string())
+/// What `WAIN_RELAY` or the file's text, if any, picks. `opentunnel`, once
+/// the way back to it, now means ours, as an empty file does.
+fn choose(named: Option<&str>) -> String {
+    let first = named.and_then(|t| t.lines().next()).map(str::trim).filter(|u| !u.is_empty());
+    match first {
+        Some(url) if !url.eq_ignore_ascii_case("opentunnel") => url.to_string(),
+        _ => DEFAULT.to_string(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,37 +87,89 @@ pub struct Status {
     pub last_error: Option<String>,
 }
 
-struct Live {
+/// One running bridge, its address following the keys in its directory.
+/// Dropping it ends the bridge, and every visitor on it.
+pub struct Bridge {
     task: tokio::task::JoinHandle<()>,
     status: watch::Receiver<Status>,
-    kick: Arc<Kick>,
-    key: (String, String),
+    /// Held here alone; [`KICKS`] keeps a weak copy for network changes.
+    _kick: Arc<Kick>,
 }
 
-impl Drop for Live {
+impl Drop for Bridge {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
+/// Every live bridge's kick, so a network change reaches each.
+static KICKS: std::sync::Mutex<Vec<Weak<Kick>>> = std::sync::Mutex::new(Vec::new());
+
+impl Bridge {
+    /// Bridges `base` to `target` (`host:port`) under the identity and
+    /// certificate kept in `dir`, made there on first use. `scope` names it
+    /// in the server log. `seed`, where given, derives that identity on its
+    /// first making, so its address is recomputable from the seed's secret.
+    pub fn open(base: &str, target: String, dir: PathBuf, scope: String, seed: Option<[u8; 32]>) -> Bridge {
+        let (tx, rx) = watch::channel(Status { state: State::Connecting, url: None, last_error: None });
+        let kick = Arc::new(Kick::default());
+        {
+            let mut kicks = KICKS.lock().unwrap_or_else(|e| e.into_inner());
+            kicks.retain(|k| k.strong_count() > 0);
+            kicks.push(Arc::downgrade(&kick));
+        }
+        let task = tokio::spawn(run(base.to_string(), target, Files::at(dir, seed), scope, tx, kick.clone()));
+        follow_network();
+        Bridge { task, status: rx, _kick: kick }
+    }
+
+    pub fn status(&self) -> watch::Receiver<Status> {
+        self.status.clone()
+    }
+
+    /// The address once the relay has attached it and its certificate is in.
+    pub async fn ready(&self) -> Result<String> {
+        ready(self.status()).await
+    }
+}
+
+/// Remote access's bridge, and the base and target it was opened for.
+struct Live {
+    bridge: Bridge,
+    key: (String, String),
+}
+
 static LIVE: tokio::sync::Mutex<Option<Live>> = tokio::sync::Mutex::const_new(None);
 
-/// Starts the bridge to `base` fronting `target` (`host:port`) and answers
-/// the address once the relay has attached it and its certificate is in.
+/// The serve token's relay identity seed, where the token file is readable:
+/// a migrated or fresh home derives its address from it, so a client still
+/// holding the token can compute the new hostname while the old one is
+/// unreachable (#423). A home with keys already made keeps them.
+async fn token_seed() -> Option<[u8; 32]> {
+    let home = store::get_home_app_dir().await.ok()?;
+    let token = tokio::fs::read_to_string(home.join("serve-token")).await.ok()?;
+    let token = token.trim();
+    (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())).then(|| wain_relay::identity_seed(token))
+}
+
+/// Starts Remote access's bridge to `base` fronting `target` (`host:port`)
+/// and answers the address once the relay has attached it and its
+/// certificate is in.
 pub async fn expose(base: String, target: String) -> Result<String> {
-    let mut status = {
+    let status = {
         let mut live = LIVE.lock().await;
-        if live.as_ref().is_none_or(|l| l.key != (base.clone(), target.clone()) || l.task.is_finished()) {
+        if live.as_ref().is_none_or(|l| l.key != (base.clone(), target.clone()) || l.bridge.task.is_finished()) {
             *live = None;
-            let files = Files::at(store::get_home_app_dir().await?.join("relay"));
-            let (tx, rx) = watch::channel(Status { state: State::Connecting, url: None, last_error: None });
-            let kick = Arc::new(Kick::default());
-            let task = tokio::spawn(run(base.clone(), target.clone(), files, tx, kick.clone()));
-            *live = Some(Live { task, status: rx, kick, key: (base, target) });
-            crate::tunnel::follow_network();
+            let dir = store::get_home_app_dir().await?.join("relay");
+            let bridge = Bridge::open(&base, target.clone(), dir, "relay".into(), token_seed().await);
+            *live = Some(Live { bridge, key: (base, target) });
         }
-        live.as_ref().expect("set above").status.clone()
+        live.as_ref().expect("set above").bridge.status()
     };
+    ready(status).await
+}
+
+async fn ready(mut status: watch::Receiver<Status>) -> Result<String> {
     let ready = tokio::time::timeout(READY_WAIT, async {
         loop {
             let now = status.borrow_and_update().clone();
@@ -139,21 +193,32 @@ pub async fn expose(base: String, target: String) -> Result<String> {
     }
 }
 
-/// The bridge's state as it moves, while there is one.
+/// Remote access's bridge state as it moves, while there is one.
 pub async fn status() -> Option<watch::Receiver<Status>> {
-    LIVE.lock().await.as_ref().map(|l| l.status.clone())
+    LIVE.lock().await.as_ref().map(|l| l.bridge.status())
 }
 
-/// Ends the bridge, and with it every visitor on it.
+/// Ends Remote access's bridge, and with it every visitor on it.
 pub async fn withdraw() {
     *LIVE.lock().await = None;
 }
 
-/// The network moved: a waiting bridge tries now, a connected one is probed.
-pub async fn network_changed(change: Change) {
-    if let Some(live) = LIVE.lock().await.as_ref() {
-        live.kick.send(change);
-    }
+/// Hands every network change to every live bridge, for the life of the
+/// process: a waiting one tries now, a connected one is probed. Started with
+/// the first bridge.
+fn follow_network() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let mut changes = crate::netwatch::changes();
+        tokio::spawn(async move {
+            while let Some(change) = changes.recv().await {
+                let kicks: Vec<_> = KICKS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+                for kick in kicks {
+                    kick.send(change);
+                }
+            }
+        });
+    });
 }
 
 /// A [`Change`] handed to the running bridge, the newest one kept.
@@ -179,19 +244,25 @@ impl Kick {
     }
 }
 
-fn log(what: &str) {
-    crate::tunnel::log("relay", what);
+/// One timestamped line in the server log, the only record of a bridge's
+/// life: an outage is diagnosed afterwards by lining these up with the
+/// machine's own network log.
+pub fn log(scope: &str, what: &str) {
+    eprintln!("[tunnel {scope} {}] {what}", chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z"));
 }
 
 /// The keys a home keeps: which server this is, and the TLS key no one else
 /// ever holds, with the certificate the relay got for it.
 struct Files {
     dir: PathBuf,
+    /// Derives the identity on its first making, where given: Remote
+    /// access's, from the serve token, so its address is recomputable.
+    seed: Option<[u8; 32]>,
 }
 
 impl Files {
-    fn at(dir: PathBuf) -> Self {
-        Self { dir }
+    fn at(dir: PathBuf, seed: Option<[u8; 32]>) -> Self {
+        Self { dir, seed }
     }
 
     fn private(&self, name: &str, make: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
@@ -211,13 +282,33 @@ impl Files {
         Ok(bytes)
     }
 
-    /// Ed25519, PKCS#8: the server's identity, its id being this key hashed.
+    /// Ed25519: the server's identity, its id being this key hashed. A
+    /// seeded first making stores the raw seed — 32 bytes, where a random
+    /// identity's PKCS#8 is 48 — and reloads from it; either way it is kept
+    /// on disk, so rotating the token afterwards never moves the address.
     fn identity(&self) -> Result<ring::signature::Ed25519KeyPair> {
-        let pkcs8 = self.private("identity.pk8", || {
-            let rng = ring::rand::SystemRandom::new();
-            Ok(ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).map_err(|e| anyhow!("{e}"))?.as_ref().to_vec())
-        })?;
-        ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|e| anyhow!("identity.pk8: {e}"))
+        use ring::signature::KeyPair;
+        let path = self.dir.join("identity.pk8");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&self.dir)?;
+                let bytes = match self.seed {
+                    Some(seed) => seed.to_vec(),
+                    None => {
+                        let rng = ring::rand::SystemRandom::new();
+                        ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).map_err(|e| anyhow!("{e}"))?.as_ref().to_vec()
+                    }
+                };
+                store::write_private_atomic(&path, &bytes).with_context(|| format!("could not write {}", path.display()))?;
+                bytes
+            }
+            Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
+        };
+        match bytes.len() {
+            32 => ring::signature::Ed25519KeyPair::from_seed_unchecked(&bytes).map_err(|e| anyhow!("identity.pk8: {e}")),
+            _ => ring::signature::Ed25519KeyPair::from_pkcs8(&bytes).map_err(|e| anyhow!("identity.pk8: {e}")),
+        }
     }
 
     fn tls_key(&self) -> Result<rcgen::KeyPair> {
@@ -261,7 +352,8 @@ enum End {
     Retry { reason: String, lasted: Duration, now: bool },
 }
 
-async fn run(base: String, target: String, files: Files, status: watch::Sender<Status>, kick: Arc<Kick>) {
+async fn run(base: String, target: String, files: Files, scope: String, status: watch::Sender<Status>, kick: Arc<Kick>) {
+    let log = |what: &str| log(&scope, what);
     let prepared = (|| -> Result<_> {
         let identity = files.identity()?;
         let tls_key = files.tls_key()?;
@@ -278,7 +370,8 @@ async fn run(base: String, target: String, files: Files, status: watch::Sender<S
             return;
         }
     };
-    let mut bridge = BridgeState { identity, tls_key, files, target, acceptor: Arc::new(RwLock::new(None)), cert_wait: CERT_RETRY };
+    let acceptor = Arc::new(RwLock::new(None));
+    let mut bridge = BridgeState { identity, tls_key, files, target, scope: scope.clone(), acceptor, cert_wait: CERT_RETRY };
     let url = bridge_url(&base);
     let mut attempt = 0u32;
     loop {
@@ -326,6 +419,7 @@ struct BridgeState {
     tls_key: rcgen::KeyPair,
     files: Files,
     target: String,
+    scope: String,
     acceptor: Arc<RwLock<Option<TlsAcceptor>>>,
     /// The next wait after a refused certificate, kept across reconnects.
     cert_wait: Duration,
@@ -340,6 +434,10 @@ async fn sleep_until_some(at: Option<tokio::time::Instant>) {
 }
 
 impl BridgeState {
+    fn log(&self, what: &str) {
+        log(&self.scope, what);
+    }
+
     async fn session(&mut self, url: &str, status: &watch::Sender<Status>, kick: &Kick) -> End {
         use ring::signature::KeyPair;
         let started = Instant::now();
@@ -374,7 +472,7 @@ impl BridgeState {
             Err(_) => return retry("attach timed out".into()),
         };
         let address = public_url(&hostname, port);
-        log(&format!("connected as {id} on relay {instance}, serving {address}"));
+        self.log(&format!("connected as {id} on relay {instance}, serving {address}"));
 
         let (mut sink, mut stream) = ws.split();
         let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Control>();
@@ -415,6 +513,16 @@ impl BridgeState {
         let _writer = Abort(writer);
 
         let streams = Streams::default();
+        // On a drop as well as a return: a dropped [`Bridge`] aborts this
+        // mid-loop, and each visitor's pump holds `streams`, whose map holds
+        // the sender its own pump waits on, so none would ever end.
+        struct ResetAll(Streams);
+        impl Drop for ResetAll {
+            fn drop(&mut self) {
+                self.0.reset_all();
+            }
+        }
+        let _reset = ResetAll(streams.clone());
         // What is on disk serves until a renewal lands, even inside its last third.
         let kept = std::fs::read(self.files.cert_path()).ok().filter(|pem| matches!(check_cert(pem, &hostname), Ok(Some(_))));
         let loaded = kept.and_then(|pem| acceptor(&pem, self.tls_key.serialize_pem().as_bytes()).ok());
@@ -457,10 +565,10 @@ impl BridgeState {
                                 self.cert_wait = CERT_RETRY;
                                 match self.install(&chain) {
                                     Ok(expiry) => {
-                                        log(&format!("certificate installed, expires {expiry}"));
+                                        self.log(&format!("certificate installed, expires {expiry}"));
                                         status.send_modify(|s| s.url = Some(address.clone()));
                                     }
-                                    Err(e) => log(&format!("certificate refused: {e:#}")),
+                                    Err(e) => self.log(&format!("certificate refused: {e:#}")),
                                 }
                             }
                             Ok(Control::CertificateError { reason }) => {
@@ -468,7 +576,7 @@ impl BridgeState {
                                 let wait = self.cert_wait.min(CERT_RETRY_MAX);
                                 self.cert_wait = (wait * 2).min(CERT_RETRY_MAX);
                                 cert_retry = Some(tokio::time::Instant::now() + wait);
-                                log(&format!("no certificate: {reason}; asking again in {}s", wait.as_secs()));
+                                self.log(&format!("no certificate: {reason}; asking again in {}s", wait.as_secs()));
                                 status.send_modify(|s| s.last_error = Some(format!("no certificate: {reason}")));
                             }
                             Ok(Control::Drain { reason }) => break End::Retry { reason: format!("relay drained: {reason}"), lasted: started.elapsed(), now: true },
@@ -489,7 +597,7 @@ impl BridgeState {
                 change = kick.recv() => {
                     // A ping the relay must answer within PROBE: the socket
                     // may sit on an address the machine no longer has.
-                    log(&format!("{change}, probing the bridge"));
+                    self.log(&format!("{change}, probing the bridge"));
                     probe = Some(tokio::time::Instant::now() + PROBE);
                     poke.notify_one();
                 }
@@ -531,11 +639,11 @@ impl BridgeState {
             .and_then(|c| c.pem());
         match csr {
             Ok(csr) => {
-                log("asking the relay for a certificate");
+                self.log("asking the relay for a certificate");
                 out.send(Control::Certify { csr }).is_ok()
             }
             Err(e) => {
-                log(&format!("could not make a CSR: {e}"));
+                self.log(&format!("could not make a CSR: {e}"));
                 false
             }
         }
@@ -561,10 +669,10 @@ impl BridgeState {
         let Some(acceptor) = self.acceptor.read().unwrap_or_else(|e| e.into_inner()).clone() else {
             return refuse("no certificate yet");
         };
-        log(&format!("visitor {conn} from {peer}"));
+        self.log(&format!("visitor {conn} from {peer}"));
         let opened = streams.open(conn);
         let (near, far) = tokio::io::duplex(64 * 1024);
-        let (streams, out, target, peer) = (streams.clone(), out.clone(), self.target.clone(), peer.to_string());
+        let (streams, out, target, peer, scope) = (streams.clone(), out.clone(), self.target.clone(), peer.to_string(), self.scope.clone());
         tokio::spawn(async move {
             let pump = streams.pump(opened, near, out);
             let serve = async {
@@ -573,7 +681,7 @@ impl BridgeState {
                     .map_err(|_| anyhow!("TLS handshake timed out"))?
                     .context("TLS handshake")?;
                 let kex = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
-                log(&format!("visitor {conn} key exchange {kex:?}"));
+                log(&scope, &format!("visitor {conn} key exchange {kex:?}"));
                 let mut upstream = tokio::net::TcpStream::connect(&target).await.with_context(|| format!("connect {target}"))?;
                 let _ = upstream.set_nodelay(true);
                 let mut tls = tls;
@@ -585,9 +693,9 @@ impl BridgeState {
             };
             let (pumped, served) = tokio::join!(pump, serve);
             if let Err(e) = served {
-                log(&format!("visitor {conn} from {peer} closed: {e:#}"));
+                log(&scope, &format!("visitor {conn} from {peer} closed: {e:#}"));
             } else if let Err(e) = pumped {
-                log(&format!("visitor {conn} from {peer} closed: {e:?}"));
+                log(&scope, &format!("visitor {conn} from {peer} closed: {e:?}"));
             }
         });
     }
@@ -663,11 +771,30 @@ mod tests {
     }
 
     #[test]
-    fn a_server_takes_the_relay_only_where_one_is_named() {
-        assert_eq!(choose(None), None, "opentunnel until the switch-over");
-        assert_eq!(choose(Some("\n")), None, "an empty file is no choice");
-        assert_eq!(choose(Some("wss://r.test/?key=k\nnotes")).as_deref(), Some("wss://r.test/?key=k"));
-        assert_eq!(choose(Some(" OpenTunnel \n")), None, "the way back, by hand");
+    fn every_server_takes_the_relay_unless_one_is_named() {
+        assert_eq!(choose(None), DEFAULT);
+        assert_eq!(choose(Some("\n")), DEFAULT, "an empty file is no choice");
+        assert_eq!(choose(Some("wss://r.test/?key=k\nnotes")), "wss://r.test/?key=k");
+        assert_eq!(choose(Some(" OpenTunnel \n")), DEFAULT, "opentunnel is gone, so ours");
+    }
+
+    #[test]
+    fn a_token_derives_the_same_identity_and_hostname() {
+        use ring::signature::KeyPair;
+        let token = "a".repeat(64);
+        let seed = wain_relay::identity_seed(&token);
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let want = format!("{}.{}", wain_relay::server_id(pair.public_key().as_ref()).to_ascii_lowercase(), wain_relay::DEFAULT_ZONE);
+        assert_eq!(wain_relay::hostname_for_token(&token, wain_relay::DEFAULT_ZONE).as_deref(), Some(want.as_str()));
+        assert_ne!(wain_relay::identity_seed(&token), wain_relay::identity_seed(&"b".repeat(64)));
+        // The files a seeded bridge keeps reload to the same key.
+        let dir = std::env::temp_dir().join(format!("wain-relay-seed-{}", std::process::id()));
+        let files = Files::at(dir.clone(), Some(seed));
+        let made = files.identity().unwrap();
+        assert_eq!(made.public_key().as_ref(), pair.public_key().as_ref());
+        let again = Files::at(dir.clone(), None).identity().unwrap();
+        assert_eq!(again.public_key().as_ref(), pair.public_key().as_ref(), "kept on disk, seed or none");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -705,7 +832,7 @@ mod tests {
     #[test]
     fn a_fresh_certificate_that_will_not_load_is_asked_for_again() {
         let dir = std::env::temp_dir().join(format!("wain-relay-files-{}", std::process::id()));
-        let files = Files::at(dir.clone());
+        let files = Files::at(dir.clone(), None);
         let host = "abc.relay.localhost";
         // Issued for a key this home no longer holds.
         let mut params = rcgen::CertificateParams::new(vec![host.to_string()]).unwrap();
@@ -722,6 +849,7 @@ mod tests {
             tls_key,
             files,
             target: String::new(),
+            scope: "test".into(),
             acceptor: Arc::new(RwLock::new(None)),
             cert_wait: CERT_RETRY,
         };
@@ -781,7 +909,7 @@ mod tests {
     #[test]
     fn an_unreadable_key_is_never_replaced() {
         let dir = std::env::temp_dir().join(format!("wain-relay-key-{}", std::process::id()));
-        let files = Files::at(dir.clone());
+        let files = Files::at(dir.clone(), None);
         // A directory where the key should be: unreadable, and not missing.
         std::fs::create_dir_all(dir.join("identity.pk8")).unwrap();
         assert!(files.identity().is_err());

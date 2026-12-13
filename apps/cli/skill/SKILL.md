@@ -715,7 +715,7 @@ one they started takes `--user-asked`, which means they asked you to.
 ## Sharing a dev server
 
 ```bash
-wain share start 5173    # prints a public https://….opentunnel.xyz link
+wain share start 5173    # prints a public https://….relay.wainhq.com link
 wain share ls            # this project's live links; --all, --json
 wain share stop 5173
 ```
@@ -733,7 +733,7 @@ Sharing the same port from the same session again gives the same link.
 ```bash
 wain machine add vps root@203.0.113.7                   # or ssh -p 2222 …, or an ~/.ssh/config alias
 wain machine add --token-file t vps ws://127.0.0.1:7417  # a token from stdin works too
-wain machine add --token-file t mac wss://….opentunnel.xyz   # a Mac, by its Remote access address
+wain machine add --token-file t mac wss://….relay.wainhq.com   # a Mac, by its Remote access address
 wain machine ls                                          # name, address, connected or not; --json
 wain machine rename vps box                              # '' puts back the host
 wain machine disconnect vps                              # stays listed; requests to it are refused

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The server protocol version this build speaks; `serve.rs`'s `PROTOCOL`.
@@ -67,6 +68,9 @@ final class Connection {
     var via: String?
     /// Every event frame, whole, with its name. Decoded by the store, which knows the type.
     var onEvent: (String, Data) -> Void = { _, _ in }
+    /// The saved address moved to a new one the server now serves at (#423),
+    /// proved by its welcome: the store files it under the same server.
+    var onAddress: (String) -> Void = { _ in }
     var onState: (State) -> Void = { _ in }
     /// A watched browser tab's frame (`server_browser_watch`), whole; its watcher acks it.
     var onFrame: (Data) -> Void = { _ in }
@@ -85,6 +89,10 @@ final class Connection {
     private var ponged = 0
     private var framed = 0
     private var waiting: [Int: CheckedContinuation<Data, Error>] = [:]
+    /// Whether this round of tries has already dialled the relay name the
+    /// token derives, and the address that name replaced.
+    private var triedDerived = false
+    private var pendingOriginal: String?
 
     init(serverId: UUID, url: String, token: String) {
         self.serverId = serverId
@@ -159,6 +167,26 @@ final class Connection {
             }
             guard gen == generation else { return }
             self.welcome = try? JSONDecoder().decode(Welcome.self, from: welcome)
+            // A name derived from the token (#423) is only this server where
+            // its welcome hashes to that token; anywhere else the saved
+            // address stands and this socket is dropped.
+            if let original = pendingOriginal {
+                pendingOriginal = nil
+                if self.welcome?.identity != expectedIdentity(token) {
+                    url = original
+                    throw WainError("The server at the derived address is not this one")
+                }
+                onAddress(url)
+            } else if let served = self.welcome?.remoteAddress, via == nil, migratable(url),
+                      (self.welcome?.identity ?? expectedIdentity(token)) == expectedIdentity(token),
+                      served.lowercased() != url.lowercased() {
+                // Reached by any route, the server says where it now serves
+                // publicly: a saved address from its previous provider
+                // follows it, token and row unchanged (#423).
+                url = served
+                onAddress(served)
+            }
+            triedDerived = false
             connected = true
             retry = 1
             attempt = 0
@@ -177,6 +205,17 @@ final class Connection {
             guard problem.retries else {
                 stopped = true
                 return onState(.failed(problem))
+            }
+            // The saved address may be a previous provider's, already gone:
+            // the relay name this token derives is tried at once, and only
+            // its welcome adopts it (above) (#423).
+            if !triedDerived, via == nil, migratable(url), let derived = derivedRelayURL(token: token),
+               derived.lowercased() != url.lowercased() {
+                triedDerived = true
+                pendingOriginal = url
+                url = derived
+                connect()
+                return
             }
             let wait = retry
             retry = min(retry * 2, 30)
@@ -312,6 +351,47 @@ extension Connection {
 
     /// `via=` for a relayed server's `/file` and `/upload`, nothing for any other.
     var viaQuery: [URLQueryItem] { via.map { [URLQueryItem(name: "via", value: $0)] } ?? [] }
+}
+
+/// The global `serverId(token:)` (Store.swift), reached from inside
+/// `Connection`, whose own `serverId` property shadows it. A free function
+/// so the Island target, which compiles these files under another module
+/// name, resolves it the same way.
+func expectedIdentity(_ token: String) -> String { serverId(token: token) }
+
+/// Whether `url`'s host is one a server moved off with the relay switch
+/// (#423): the old tunnel provider's zone, or a relay name since replaced.
+/// Only those are ever rewritten under a saved server.
+func migratable(_ url: String) -> Bool {
+    guard let host = socketURL(url)?.host?.lowercased() else { return false }
+    return host.hasSuffix(".opentunnel.xyz") || host.contains(".relay.")
+}
+
+/// The relay address a server with no relay identity yet derives from its
+/// serve token, as `wss://` (#423): SHA-256 of `wain-relay-identity-v1\0`
+/// and the token is the Ed25519 seed; the hostname is that key's id
+/// (`server_id` in the relay wire) under the default zone. Must match
+/// `hostname_for_token` in crates/wain-relay.
+func derivedRelayURL(token: String) -> String? {
+    guard token.count == 64, token.allSatisfy(\.isHexDigit) else { return nil }
+    var seedInput = Data("wain-relay-identity-v1\0".utf8)
+    seedInput.append(Data(token.utf8))
+    let seed = SHA256.hash(data: seedInput)
+    guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: Data(seed)) else { return nil }
+    let pubkey = key.publicKey.rawRepresentation
+    let digest = SHA256.hash(data: pubkey).prefix(10)
+    let alphabet = Array("0123456789ABCDEFGHIJKLMNOPQRSTUV")
+    var id = ""
+    var buffer = 0, bits = 0
+    for byte in digest {
+        buffer = (buffer << 8) | Int(byte)
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            id.append(alphabet[(buffer >> bits) & 31])
+        }
+    }
+    return "wss://" + id.lowercased() + ".relay.wainhq.com"
 }
 
 /// An address as a reader types it — `host:port`, `http(s)://`, `ws(s)://` —

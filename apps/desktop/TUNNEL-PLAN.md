@@ -253,3 +253,59 @@ Measured locally through Traefik 3.7 with Coolify's flags and Pebble as the CA:
 the relay's own certificate and a server's each issued in 0.5s, a client
 admitted through the relay and answered, a relay restart drained and the
 server back on the same address in under a second.
+
+## Stage 10: relay by default, share links on the relay, OpenTunnel gone (#423)
+
+**The relay is now the default for Remote access and the only public
+provider.** `relay-url` (or `WAIN_RELAY`) naming `opentunnel` means ours, as
+an empty file does; `<home>/opentunnel` is deleted at Remote access start,
+since nothing reads it and a private key no one uses is one less to leak.
+`RemoteAccess` carries the transport actually serving (`relay` /
+`tailscale`; an older server's is read off its address), and the welcome
+carries the current public address, so Settings and Pair a phone show the
+endpoint in use, including a server still on the old provider.
+
+**Share links were the old provider's last other user**, so they moved to the
+relay and the crate went. A link is one more server to the relay: its own
+key, bridge and certificate in `<home>/share-links/<session>-<port>`
+([share.rs](src-tauri/src/share.rs), `relay::Bridge`), so sharing a port
+again is the same address and the relay needed no change.
+
+- **The relay issues no wildcards, so a link's name is in CT logs**, where the
+  old route labels never were. A link carries a key instead, `?wain=<128
+  bits>`, checked by the Host-rewriting proxy inside the TLS `wain-serve`
+  ends; the visitor gets a host-only cookie and later requests need nothing.
+  Without either, a 404 that never reaches the dev server.
+- **A new link waits ~20s on its certificate**, where the old wildcard made
+  every route after the first instant, and each new name spends from Let's
+  Encrypt's 50 a week for wainhq.com whenever the primary CA is down
+  (renewals are exempt). So addresses are reused: settle or delete moves a
+  session's link keys into `share-links/pool` with the link key deleted (8
+  kept, the rest deleted), and a new link renames one into place under a new
+  key, so whoever kept the old link reaches a 404. A home that has shared
+  also keeps one certified there, warmed under a `.warming-` name `claim`
+  never takes; not at every server's start, which would have ordered a
+  certificate for every server on release day. Certificate count: a fresh
+  install's Remote access name is 1; a first share link is 1 more (0 from
+  the pool or a reshare); they scale with links open at once.
+- **One bridge per link**: a stopped link drops its bridge, which ends every
+  visitor, and resets the bridge's streams on the way (a dropped bridge used
+  to leave each visitor's pump waiting forever).
+
+**Existing pairings move in place, with no re-pairing (#423).** A server that
+has never had a relay identity derives one from its serve token
+(`identity_seed` in `crates/wain-relay`: SHA-256 of
+`wain-relay-identity-v1\0` + token, the Ed25519 seed), so its relay hostname
+is recomputable by anyone holding that token — every paired phone, desktop
+and headless client. On connect failure to a saved old-provider address each
+client tries the derived name, adopts it only where the welcome's identity
+hashes to the held token, and rewrites its saved address in place (row,
+name and credential unchanged). A client that reaches the server by any
+route (SSH reads `tunnel-url` as before) also learns the current address
+from the welcome's `remoteAddress`. Explicit choices still win: a tailnet
+Remote access serves no bridge, and a named relay is used as named.
+
+Measured: a link through a local relay, the Host-echoing server reached only
+with the key, the link ending when its bridge dropped and coming back the
+same; a settled link's address taken by the next with no certificate, the
+old link answering 404.

@@ -165,6 +165,8 @@ struct Welcome: Decodable {
     let dev: Bool?
     /// A hash of the server's token, so the same machine reached two ways is one (`serverId`).
     let identity: String?
+    /// The public address the server currently serves at, where Remote access has attached one (#423).
+    let remoteAddress: String?
     /// Wain.app's own server, not a `wain-serve`. Absent before #137, when `dictation` alone said so.
     let app: Bool?
     /// Its sessions' browsers can be watched and driven (#168); absent from a server to update.

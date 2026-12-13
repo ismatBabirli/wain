@@ -1,5 +1,6 @@
 package com.wainhq.wain.net
 
+import com.wainhq.wain.store.serverId
 import com.wainhq.wain.wire.WainError
 import com.wainhq.wain.wire.SERVE_PROTOCOL
 import com.wainhq.wain.wire.Welcome
@@ -133,6 +134,8 @@ class Connection(
     var welcome: Welcome? = null
         private set
     var onEvent: (name: String, frame: JsonObject) -> Unit = { _, _ -> }
+    /** The saved address moved to a new one the server now serves at (#423), proved by its welcome. */
+    var onAddress: (String) -> Unit = {}
     var onState: (ConnState) -> Unit = {}
     /** A server browser's frame (#168): `0xFE`, then its header and JPEG, on the main thread. */
     var onFrame: (ByteArray) -> Unit = {}
@@ -153,6 +156,9 @@ class Connection(
     private var framed = 0
     /** Each probe's call id, to its number. */
     private val probes = mutableMapOf<Int, Int>()
+    /** Whether this round of tries has already dialled the relay name the token derives, and what it replaced. */
+    private var triedDerived = false
+    private var pendingOriginal: String? = null
 
     /**
      * Connects on launch and whenever the app comes back to the front. A socket reading connected
@@ -220,6 +226,31 @@ class Connection(
                     welcomed = true
                     frame["err"]?.let { return@launch failed(WainError(it.message)) }
                     welcome = decodeOrNull<Welcome>(frame)
+                    // A name derived from the token (#423) is only this server where
+                    // its welcome hashes to that token; anywhere else the saved
+                    // address stands and this socket is dropped.
+                    val original = pendingOriginal
+                    if (original != null && via == null) {
+                        pendingOriginal = null
+                        if (welcome?.identity != serverId(token)) {
+                            url = original
+                            return@launch failed(WainError("The server at the derived address is not this one"))
+                        }
+                        onAddress(url)
+                    } else if (via == null && migratable(url)) {
+                        val w = welcome
+                        val served = w?.remoteAddress
+                        if (served != null && (w?.identity == null || w.identity == serverId(token)) &&
+                            served.lowercase() != url.lowercase()) {
+                            // Reached by any route, the server says where it now
+                            // serves publicly: a saved address from its previous
+                            // provider follows it (#423).
+                            url = served
+                            onAddress(served)
+                        }
+                    }
+                    triedDerived = false
+                    pendingOriginal = null
                     connected = true
                     retry = 1.0
                     attempt = 0
@@ -266,6 +297,19 @@ class Connection(
             stopped = true
             onState(ConnState.Failed(problem))
             return
+        }
+        // The saved address may be a previous provider's, already gone: the
+        // relay name this token derives is tried at once, and only its
+        // welcome adopts it (above) (#423).
+        if (!triedDerived && via == null && migratable(url)) {
+            val derived = derivedRelayUrl(token)
+            if (derived != null && derived.lowercase() != url.lowercase()) {
+                triedDerived = true
+                pendingOriginal = url
+                url = derived
+                connect()
+                return
+            }
         }
         val wait = retry
         retry = minOf(retry * 2, 30.0)

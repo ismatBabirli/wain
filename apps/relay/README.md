@@ -1,9 +1,22 @@
 # Wain relay
 
-Remote access for every Wain server, in place of opentunnel. A phone or another
-Mac reaches a `wain-serve` at a stable address through one small service of
-ours, which sees nothing but ciphertext. It runs on Coolify, node 2, at
-`relay.wainhq.com`, behind the node's Traefik.
+Remote access and public links for every Wain server, in place of opentunnel.
+A phone or another Mac reaches a `wain-serve` at a stable address through one
+small service of ours, which sees nothing but ciphertext. It runs on Coolify,
+node 2, at `relay.wainhq.com`, behind the node's Traefik.
+
+**A public link (`wain share`) is one more server to the relay**: its own
+Ed25519 key in `<WAIN_HOME>/share-links/<session>-<port>/`, its own bridge
+and certificate, its own `<id>.relay.wainhq.com`, so nothing here tells it
+from Remote access. Its name is in CT logs like any other, so `wain-serve`
+checks a key the link carries (`?wain=…`, then a cookie) inside the TLS it
+ends, and the host alone reaches nothing. A settled session's link names go
+back to a pool under a fresh key, and a server that has shared keeps one
+certified there, so a new link usually costs no certificate and no wait:
+certificates grow with links open at once, not links ever made. Putting
+`relay.wainhq.com` on the Public Suffix List would also make Let's
+Encrypt's 50 a week count per server rather than for all of wainhq.com: a
+later option, not done.
 
 ## How it works
 
@@ -159,8 +172,8 @@ streams, naming nobody. Both also answer in plain HTTP on the health port,
 
 ## Choosing a relay
 
-Servers use opentunnel until the switch-over release. A server is sent to a
-relay by either:
+Every server uses this relay by default: `wss://relay.wainhq.com/`. A server
+is sent to another by either:
 
 - `WAIN_RELAY=wss://relay.wainhq.com/` in the server's environment, or
 - the same URL as the first line of `<WAIN_HOME>/relay-url` — `~/.wain/relay-url`
@@ -168,14 +181,17 @@ relay by either:
   environment of yours.
 
 Then Remote access off and on (`wain server tunnel off && wain server tunnel
-on`), or restart the server. The word `opentunnel` in either goes back to
-opentunnel. Nothing falls back on its own: the two are different addresses,
-and a paired phone knows only one. Deleting `<WAIN_HOME>/relay/` gives the
-server a new id, and a new address. Public links (`wain share`) stay on
-opentunnel.
+on`), or restart the server. Public links take the relay named when each is
+made. Deleting `<WAIN_HOME>/relay/` gives the server a new id, and a new
+address; deleting `<WAIN_HOME>/share-links/` does that for its links. The word
+`opentunnel`, once the way back to it, now means this relay.
 
-The release that makes the relay the default changes every server's address,
-so it must tell readers to pair their phones and other Macs again.
+A server that has never had a relay identity derives one from its serve
+token (`wain-relay-identity-v1` seed, in `crates/wain-relay`), so a client
+still holding that token — a phone paired through the old tunnel address,
+already unreachable — can compute the new hostname itself, connect, and move
+its saved address there in place (#423). Explicit choices still win: a
+tailnet Remote access serves no bridge, and a named relay is used as named.
 
 ## Deploy
 

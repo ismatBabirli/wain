@@ -45,6 +45,8 @@ data class Welcome(
     val dev: Boolean? = null,
     /** A hash of the server's token, so one machine reached two ways is one (`serverId`). */
     val identity: String? = null,
+    /** The public address the server currently serves at, where Remote access has attached one (#423). */
+    val remoteAddress: String? = null,
     /** Wain.app's own server, not a `wain-serve`. Absent before #137, when `dictation` alone said so. */
     val app: Boolean? = null,
     /** Its sessions' browsers can be watched and driven (#168); absent from a server to update. */

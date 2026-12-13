@@ -125,6 +125,37 @@ pub fn server_id(public_key: &[u8]) -> String {
     data_encoding::BASE32_DNSSEC.encode(&digest[..10])
 }
 
+/// The zone every server's address sits under, short of a relay naming
+/// another.
+pub const DEFAULT_ZONE: &str = "relay.wainhq.com";
+
+/// The Ed25519 seed a server derives from its serve token when it has no
+/// relay identity yet: SHA-256 of `wain-relay-identity-v1\0` and the token.
+/// Whoever holds the token can recompute it, and the token already admits
+/// them to the whole server, so the derivation exposes nothing new. It is
+/// what lets a client whose saved address is the old tunnel's — already
+/// unreachable — compute the server's relay hostname from the token it
+/// holds and move its saved address there (#423).
+pub fn identity_seed(token: &str) -> [u8; 32] {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"wain-relay-identity-v1\0");
+    hasher.update(token.as_bytes());
+    hasher.finalize().into()
+}
+
+/// `<id>.<zone>` for the identity [`identity_seed`] derives from `token`:
+/// the Ed25519 public key that seed makes, [`server_id`] of it, lowercased
+/// as DNS names are. iOS and Android recompute the same name from the token
+/// they hold, so the three implementations must not drift: CryptoKit's
+/// `Curve25519.Signing.PrivateKey(seed:)` on iOS, a pure-Kotlin RFC 8032
+/// derivation on Android.
+pub fn hostname_for_token(token: &str, zone: &str) -> Option<String> {
+    use ring::signature::KeyPair;
+    let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&identity_seed(token)).ok()?;
+    Some(format!("{}.{}", server_id(pair.public_key().as_ref()).to_ascii_lowercase(), zone))
+}
+
 /// Base64url without padding: what keys, signatures and nonces travel as in JSON.
 pub fn encode_key(bytes: &[u8]) -> String {
     data_encoding::BASE64URL_NOPAD.encode(bytes)
@@ -382,6 +413,17 @@ mod tests {
         assert_ne!(id, server_id(b"another key"));
         assert_eq!(id.len(), 16);
         assert!(is_label(&id), "{id}");
+    }
+
+    /// The vector iOS and Android pin their own derivations against: the
+    /// token of sixty-four `a`s derives this hostname on every platform.
+    #[test]
+    fn a_token_derives_a_known_hostname() {
+        assert_eq!(
+            hostname_for_token(&"a".repeat(64), DEFAULT_ZONE).as_deref(),
+            Some("96jau16ctc5cevul.relay.wainhq.com")
+        );
+        assert_eq!(hostname_for_token(&"a".repeat(64), "relay.example"), Some("96jau16ctc5cevul.relay.example".into()));
     }
 
     #[test]
