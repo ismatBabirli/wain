@@ -67,7 +67,13 @@ private fun items(): List<BotItem> {
     val phone = picture(390, 760, 0xFF1E3A8A.toInt(), "3 · phone")
     val settings = picture(900, 600, 0xFF4C1D95.toInt(), "settings")
     return listOf(
-        BotItem.User("u", "Is the sign-in page fixed?", listOf(sent), null, null),
+        BotItem.User(
+            "u",
+            "Check the Linear sync retry.\n1. Simulate a lost connection.\n2. Check that the cursor survives.\n3. Add a regression test.\n4. Open a PR with the results.",
+            listOf(sent),
+            null,
+            null,
+        ),
         BotItem.Assistant(
             "r1",
             "It is. Before the fix the button was clipped:\n\n![before]($before)\n\n" +
