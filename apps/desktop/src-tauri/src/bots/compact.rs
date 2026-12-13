@@ -266,7 +266,12 @@ fn claude_signals() -> ClaudeSignals {
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|h| h.join(".claude")));
     if let Some(dir) = dir {
-        if dir.join(".credentials.json").is_file() {
+        // A Mac keeps its interactive login in the Keychain, not this file
+        // (`commands.rs` reads the same fact for its own sign-in detection),
+        // so on macOS the absence of the file says nothing: what decides is
+        // whether an API key is in force instead, which `claude_lifetime`
+        // already ranks above the login.
+        if dir.join(".credentials.json").is_file() || cfg!(target_os = "macos") {
             signals.oauth = true;
         }
         if let Ok(text) = std::fs::read_to_string(dir.join("settings.json")) {
@@ -518,6 +523,13 @@ async fn consider(
     if chat.archived || chat.fork_from.is_some() || !compacts(chat.harness) {
         return Ok(());
     }
+    // A bot's older pre-switch chat is not its current one: judging it would
+    // send `/compact` to the current chat (via `send_review`'s `current_chat`)
+    // while this log never records the boundary, so it would re-fire every
+    // tick of the window at a chat it is not judging.
+    if crate::bots::current_chat(chat.clone()).await.session_id != *id {
+        return Ok(());
+    }
     if crate::cloud_held::holds(id) {
         return Ok(());
     }
@@ -560,6 +572,10 @@ enum WaitEnd {
 /// The wait's verdict on one poll. `ended` counts consecutive polls with no
 /// turn in flight, so a boundary still landing in the log gets its chance to
 /// be seen as `Compacted` rather than raced by the turn's own close.
+/// `turn_closed` is the tracker epoch having moved since kickoff: the
+/// compaction's own turn is over, whatever turn may have opened after it —
+/// and a timeout interrupt is only ever reached while it has not moved, so
+/// it can only stop the compaction's own turn.
 fn wait_verdict(
     compacted: bool,
     in_flight: bool,
@@ -567,9 +583,13 @@ fn wait_verdict(
     observed_in_flight: bool,
     ended_polls: u32,
     elapsed: Duration,
+    turn_closed: bool,
 ) -> Option<WaitEnd> {
     if compacted {
         return Some(WaitEnd::Compacted);
+    }
+    if turn_closed {
+        return Some(WaitEnd::TurnEnded);
     }
     if elapsed >= COMPACT_TIMEOUT {
         return Some(WaitEnd::TimedOut);
@@ -583,6 +603,28 @@ fn wait_verdict(
     None
 }
 
+/// Per-session mutexes serializing compact-first waits (see
+/// [`crate::session::SessionManager::compact_first_if_cold`]): one entry per
+/// session ever waited on, held by `Weak` so a dropped session's lock goes
+/// with its last holder.
+static COMPACT_FIRST_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Takes this session's compact-first hold.
+async fn compact_first_guard(session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = COMPACT_FIRST_LOCKS.lock().expect("compact-first locks poisoned");
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        locks.get(session_id).and_then(|weak| weak.upgrade()).unwrap_or_else(|| {
+            let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+            locks.insert(session_id.to_string(), std::sync::Arc::downgrade(&lock));
+            lock
+        })
+    };
+    lock.lock_owned().await
+}
+
 impl crate::session::SessionManager {
     /// Compacts a cold chat before the send that woke it (#515): a chat idle
     /// past its cache lifetime and over the threshold is compacted first,
@@ -593,9 +635,20 @@ impl crate::session::SessionManager {
     ///
     /// Called from `send_msg` ahead of the session's lifecycle lock, which
     /// the compaction's own send takes; the bounded wait holds no lock.
+    ///
+    /// A second send arriving while this one waits must not get ahead of it
+    /// or be mistaken for its compaction turn, so the whole check-and-wait
+    /// runs under this session's compact-first mutex: a later send queues
+    /// behind the wait here, not into the turn the wait is watching.
     pub async fn compact_first_if_cold(&self, session_id: &str, app: &Sink) {
+        let _hold = compact_first_guard(session_id).await;
         let Ok(Some(chat)) = crate::store::get_session_index_item(session_id).await else { return };
         if chat.archived || chat.fork_from.is_some() || !compacts(chat.harness) {
+            return;
+        }
+        // As on the timer: an old pre-switch bot chat must not judge (and
+        // compact) the bot's current one.
+        if crate::bots::current_chat(chat.clone()).await.session_id != chat.session_id {
             return;
         }
         if crate::cloud_held::holds(session_id) {
@@ -634,18 +687,22 @@ impl crate::session::SessionManager {
             reading.last.map(|t| t.to_rfc3339()).unwrap_or_default()
         );
         mark_reason(session_id, REASON_BEFORE_SENDING);
+        // Noted before the kickoff goes out: the epoch this turn was opened
+        // from. The wait ends when it moves, and only ever interrupts while
+        // it has not.
+        let epoch_before = self.turn_epoch(session_id).await;
         if let Err(e) = crate::orchestration::send_review(session_id.to_string(), COMPACT.to_string(), app.clone()).await {
             eprintln!("[compact first {session_id}] compaction did not start: {e:#}");
             return;
         }
-        self.wait_for_compaction(session_id, app).await;
+        self.wait_for_compaction(session_id, app, epoch_before).await;
     }
 
     /// Waits out the compaction just started, bounded by [`COMPACT_TIMEOUT`]
     /// and the start grace, polling the turn tracker and the log. pi reports
     /// no turn while it compacts (its send closes a turn the compaction then
     /// publishes over), so its own flag is polled beside the tracker.
-    async fn wait_for_compaction(&self, session_id: &str, app: &Sink) {
+    async fn wait_for_compaction(&self, session_id: &str, app: &Sink, epoch_before: Option<u64>) {
         let started = std::time::Instant::now();
         let mut observed = false;
         let mut ended_polls = 0u32;
@@ -660,9 +717,17 @@ impl crate::session::SessionManager {
             } else {
                 ended_polls += 1;
             }
+            // The compaction's own turn closed once the epoch moved past the
+            // one noted at kickoff — whatever turn opened after it is not
+            // this wait's to judge or interrupt. No live child at kickoff
+            // (the compaction spawned one) leaves this to the other signals.
+            let turn_closed = match (epoch_before, self.turn_epoch(session_id).await) {
+                (Some(before), Some(now)) => now != before,
+                _ => false,
+            };
             let pi_compacting = crate::harness::pi::desk::find(session_id)
                 .is_some_and(|desk| desk.compacting());
-            match wait_verdict(compacted, in_flight, pi_compacting, observed, ended_polls, started.elapsed()) {
+            match wait_verdict(compacted, in_flight, pi_compacting, observed, ended_polls, started.elapsed(), turn_closed) {
                 Some(WaitEnd::Compacted) => return,
                 Some(WaitEnd::TurnEnded | WaitEnd::NeverStarted) => {
                     eprintln!("[compact first {session_id}] compaction ended without a boundary; sending as-is");
@@ -856,35 +921,72 @@ mod tests {
         let grace = START_GRACE;
         // The boundary wins whenever it lands, even mid-turn.
         assert_eq!(
-            wait_verdict(true, true, false, true, 0, Duration::ZERO),
+            wait_verdict(true, true, false, true, 0, Duration::ZERO, false),
             Some(WaitEnd::Compacted)
         );
         // Still running: keep waiting.
-        assert_eq!(wait_verdict(false, true, true, true, 0, Duration::from_secs(30)), None);
+        assert_eq!(wait_verdict(false, true, true, true, 0, Duration::from_secs(30), false), None);
         // pi compacts with no turn open: its flag holds the wait open.
-        assert_eq!(wait_verdict(false, false, true, false, 9, Duration::from_secs(60)), None);
+        assert_eq!(wait_verdict(false, false, true, false, 9, Duration::from_secs(60), false), None);
         // A turn that opened and closed with no boundary: one ended poll is
         // the log settling, two is the verdict.
-        assert_eq!(wait_verdict(false, false, false, true, 1, Duration::from_secs(9)), None);
+        assert_eq!(wait_verdict(false, false, false, true, 1, Duration::from_secs(9), false), None);
         assert_eq!(
-            wait_verdict(false, false, false, true, 2, Duration::from_secs(9)),
+            wait_verdict(false, false, false, true, 2, Duration::from_secs(9), false),
             Some(WaitEnd::TurnEnded)
         );
         // Nothing ever opened: the grace is the verdict.
-        assert_eq!(wait_verdict(false, false, false, false, 9, grace - Duration::from_secs(1)), None);
+        assert_eq!(wait_verdict(false, false, false, false, 9, grace - Duration::from_secs(1), false), None);
         assert_eq!(
-            wait_verdict(false, false, false, false, 9, grace),
+            wait_verdict(false, false, false, false, 9, grace, false),
             Some(WaitEnd::NeverStarted)
         );
         // The timeout outranks everything but the boundary itself.
         assert_eq!(
-            wait_verdict(false, true, false, true, 0, COMPACT_TIMEOUT),
+            wait_verdict(false, true, false, true, 0, COMPACT_TIMEOUT, false),
             Some(WaitEnd::TimedOut)
         );
         assert_eq!(
-            wait_verdict(true, true, false, true, 0, COMPACT_TIMEOUT),
+            wait_verdict(true, true, false, true, 0, COMPACT_TIMEOUT, false),
             Some(WaitEnd::Compacted)
         );
+        // The compaction's own turn closed (epoch moved): the wait ends even
+        // though another turn is now in flight, and even at the timeout —
+        // the interrupt only ever lands on the still-open compaction turn.
+        assert_eq!(
+            wait_verdict(false, true, false, true, 0, Duration::from_secs(9), true),
+            Some(WaitEnd::TurnEnded)
+        );
+        assert_eq!(
+            wait_verdict(false, true, false, true, 0, COMPACT_TIMEOUT, true),
+            Some(WaitEnd::TurnEnded)
+        );
+    }
+
+    /// A second compact-first for the same session waits behind the first:
+    /// it cannot overtake the send whose compaction is still running.
+    #[tokio::test]
+    async fn the_compact_first_hold_serializes_one_session() {
+        let first = compact_first_guard("s").await;
+        let second = tokio::spawn(compact_first_guard("s"));
+        // The Weak upgrade inside needs the owned arc; give the task a beat
+        // to reach its lock, then prove it has not taken it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!second.is_finished());
+        drop(first);
+        let _second = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the second hold lands once the first drops")
+            .expect("the holder task");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_login_reads_as_oauth_even_without_the_credentials_file() {
+        // macOS keeps the login in the Keychain; the file's absence there
+        // cannot read as an API key. (An API key still wins in the lifetime,
+        // over this.)
+        assert!(claude_signals().oauth);
     }
 
     /// The stored setting defaults on, and a file that says off reads off:
