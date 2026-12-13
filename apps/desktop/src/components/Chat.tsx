@@ -47,6 +47,7 @@ import { botNewest, firstUnreadTurn, sessionNewest, type Place } from "@/lib/rea
 import { readerMessagesAfter } from "@/lib/mergeCard";
 import { isProvisional, rowId } from "@/lib/provisional";
 import { dropOlder, loadOlder } from "@/lib/olderPages";
+import { PictureRootContext, resyncPictures, type PictureRoot } from "@/lib/pictureRoot";
 import { readerReactions } from "@/lib/reactions";
 import { issueStarts, startsKey } from "@/lib/issueCard";
 import { invoke, serverOfPath } from "@/lib/transport";
@@ -550,6 +551,7 @@ export default function Chat({
     if (!node) return false;
     glide.current = null;
     el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - at.offset;
+    resyncPictures(el);
     return true;
   };
   // A session switched during a tab reveal waits out the browser's scroll reset.
@@ -720,6 +722,7 @@ export default function Chat({
       pin(el);
     } else if (anchor) {
       el.scrollTop += anchor.node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
+      resyncPictures(el);
     }
     noteAnchor();
     askOlder();
@@ -998,6 +1001,33 @@ export default function Chat({
   const settled = !!session?.archived;
   const issueCards = useMemo(() => ({ starts, closed: settled }), [startedKey, settled]);
 
+  // The scroller as the transcript's pictures see it. A picture whose height
+  // changes above the view asks to keep the reader's place through `shift`,
+  // so every write to `scrollTop` stays here; the restores above re-take the
+  // pictures' heights after moving the view, so one change is never applied
+  // twice ([pictureRoot]). Hidden is a scroller with no height, as a pane
+  // behind a tab has here.
+  const shiftState = useRef({ botFocus, note: noteAnchor });
+  shiftState.current = { botFocus, note: noteAnchor };
+  const pictureRoot = useMemo<PictureRoot>(
+    () => ({
+      scroller: () => scrollRef.current,
+      canShift: () => {
+        const el = scrollRef.current;
+        const focus = shiftState.current.botFocus;
+        const hunting = !!focus && focusedAt.current !== focus.at;
+        return !!el && el.clientHeight > 0 && !followRef.current && !glide.current && !hunting;
+      },
+      shift: (delta) => {
+        const el = scrollRef.current;
+        if (!el) return;
+        el.scrollTop += delta;
+        shiftState.current.note();
+      },
+    }),
+    [],
+  );
+
   if (!session) return null;
 
   // fx and OpenCode alone: each takes one prompt per turn, so a held message waits out the
@@ -1024,6 +1054,7 @@ export default function Chat({
       <MergeCardChatContext value={cardChat}>
       <IssueCardChatContext value={issueCards}>
       <ReactionsContext value={reactions}>
+      <PictureRootContext value={pictureRoot}>
       <div className="relative h-full">
         <div
           ref={scrollRef}
@@ -1228,6 +1259,7 @@ export default function Chat({
         )}
 
       </div>
+      </PictureRootContext>
       </ReactionsContext>
       </IssueCardChatContext>
       </MergeCardChatContext>
