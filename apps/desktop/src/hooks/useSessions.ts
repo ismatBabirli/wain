@@ -3581,7 +3581,14 @@ useEffect(() => {
     };
     const unlisten = await listen<AgentEvent>("agent_event", onEvent);
     // A card answered while its server is down closes here as a real answer would.
-    const unhold = onHeldClose((payload) => onEvent({ payload }));
+    // Stamped with the session's newest seq: `buildTranscript` sorts by seq, so
+    // the held close's `-1` would land ahead of the ask it answers and never
+    // retire it; an equal seq keeps its place after the ask.
+    const unhold = onHeldClose((e) => {
+      const events = sessionsRef.current.find((s) => s.sessionId === e.sessionId)?.events ?? [];
+      const seq = events.reduce((max, x) => Math.max(max, x.seq), 0);
+      onEvent({ payload: { ...e, seq } });
+    });
     return () => {
       unlisten();
       unhold();
