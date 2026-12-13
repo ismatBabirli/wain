@@ -11,7 +11,7 @@
 use crate::machines::{admit_with, credential_name, default_name, normalize, BoatLink, Saved, Socket, Welcome, ADMIT, REFUSED};
 use crate::{boat, cloud, sink::Sink, ssh, store};
 use chrono::{DateTime, Utc};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -869,15 +869,24 @@ fn set(id: &str, status: ServerStatus, stage: Option<ssh::Stage>, error: Option<
     announce();
 }
 
-/// How long a parked row waits before its loop starts again. A server that
-/// comes back on its own is reconnected to without the reader pressing
-/// connect; a server that is gone costs one attempt a [`REPARK`].
+/// How long an unexpectedly-ended loop waits before it starts again, so a
+/// server that comes back is reconnected to without the reader pressing
+/// connect, and a dying loop cannot spin.
 const REPARK: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(30) };
 
-/// [`run`], supervised: `run` returning used to park the row for good, until
-/// the reader said connect again. Now a row still on the list and turned on
-/// starts again after [`REPARK`]. A row removed, turned off, or marked a
-/// twin (its task cleared) ends the loop for good.
+/// How a connection loop ended. `Parked` is on purpose — a refusal only the
+/// reader can settle (a refused key, a lapsed tunnel address), a stopped
+/// machine, a twin — and is never retried on its own: retrying a refused key
+/// is what gets this machine banned. `Retry` is an unexpected end.
+enum Ended {
+    Retry,
+    Parked,
+}
+
+/// [`run`], supervised: a loop that ends unexpectedly, panic included, is
+/// logged and starts again after [`REPARK`] while its row is on the list and
+/// turned on. A loop that parks on purpose stays parked, its fix intact,
+/// until the reader acts.
 async fn supervise(id: String) {
     let again_id = id.clone();
     supervise_loop(move || run(id.clone()), move || wants_again(&again_id), REPARK).await;
@@ -889,14 +898,27 @@ fn wants_again(id: &str) -> bool {
     conns().iter().find(|c| c.saved.id == id).is_some_and(|c| !c.saved.off && c.task.is_some())
 }
 
-/// Runs `once` until `again` says stop, waiting `delay` between runs.
+/// Runs `once` until it parks or `again` says stop, waiting `delay` between
+/// runs. A panic is an unexpected end like any other: logged, never the
+/// row's last word.
 async fn supervise_loop<F, Fut>(mut once: F, again: impl Fn() -> bool, delay: Duration)
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future<Output = Ended>,
 {
     loop {
-        once().await;
+        match std::panic::AssertUnwindSafe(Box::pin(once())).catch_unwind().await {
+            Ok(Ended::Parked) => return,
+            Ok(Ended::Retry) => {}
+            Err(payload) => {
+                let why = payload
+                    .downcast_ref::<&str>()
+                    .map(|text| text.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown".into());
+                eprintln!("[servers] a connection loop panicked: {why}");
+            }
+        }
         if !again() {
             return;
         }
@@ -911,7 +933,7 @@ where
 /// token, so a cut pipe is this same loop plus one `ssh`. A failure retrying
 /// cannot fix — a refused key, an unknown host — parks the row instead, unless
 /// a tunnel address is saved: then only that is retried, [`wait_for_address`].
-async fn run(id: String) {
+async fn run(id: String) -> Ended {
     let mut backoff = Duration::from_secs(1);
     let mut back = crate::network::back();
     let via = conns().iter().find(|c| c.saved.id == id).and_then(|c| c.via.clone());
@@ -920,7 +942,7 @@ async fn run(id: String) {
     }
     loop {
         let Some(saved) = conns().iter().find(|c| c.saved.id == id).map(|c| c.saved.clone()) else {
-            return;
+            return Ended::Parked;
         };
         set(&id, ServerStatus::Connecting, saved.ssh.as_ref().map(|_| ssh::Stage::Connecting), None, None);
         if id == LOCAL {
@@ -962,7 +984,7 @@ async fn run(id: String) {
         let cloud = saved.cloud.is_some() || saved.cloud_machine.is_some();
         if cloud && cloud_parked(&id) {
             set(&id, ServerStatus::Disconnected, None, Some("Stopped".into()), None);
-            return;
+            return Ended::Parked;
         }
         let kept_token = crate::issues::credential(&credential_name(&id)).await.unwrap_or_default();
         // `admitted` is a socket the SSH fallback already opened, kept rather
@@ -1011,7 +1033,7 @@ async fn run(id: String) {
                     } else {
                         set(&id, ServerStatus::Disconnected, None, Some(failure.message), failure.fix);
                         if failure.permanent {
-                            return;
+                            return Ended::Parked;
                         }
                         pause(&mut backoff, &mut back).await;
                         continue;
@@ -1105,7 +1127,7 @@ async fn run(id: String) {
                     Some("The server's tunnel has a new address. Paste it here: wain service status on the server prints it.".into()),
                     Some(ssh::Fix::NewAddress),
                 );
-                return;
+                return Ended::Parked;
             }
             Err(e) => {
                 set_status(&id, ServerStatus::Disconnected, Some(said(e)));
@@ -1133,14 +1155,14 @@ async fn pause(backoff: &mut Duration, back: &mut tokio::sync::watch::Receiver<u
 /// A relayed machine's connection: its parent's address and token, the hello
 /// naming the machine. The relay lives inside the parent's server, so while
 /// the parent is down this waits for it rather than retrying.
-async fn run_relayed(id: String, via: Via) {
+async fn run_relayed(id: String, via: Via) -> Ended {
     let mut backoff = Duration::from_secs(1);
     let mut back = crate::network::back();
     loop {
         let parent = {
             let list = conns();
             if !list.iter().any(|c| c.saved.id == id) {
-                return;
+                return Ended::Parked;
             }
             list.iter().find(|c| c.saved.id == via.parent).and_then(|c| c.live.clone())
         };
@@ -1163,7 +1185,7 @@ async fn run_relayed(id: String, via: Via) {
                         conn.task = None;
                     }
                     set_status(&id, ServerStatus::Disconnected, None);
-                    return;
+                    return Ended::Parked;
                 }
                 backoff = Duration::from_secs(1);
                 if let Some(conn) = conns().iter_mut().find(|c| c.saved.id == id) {
@@ -2288,6 +2310,7 @@ async fn serve(id: &str, ws: Socket) {
     }
     // This Mac's server is loopback, which cannot die silently.
     let remote = id != LOCAL;
+    let (writer_done_tx, mut writer_done) = oneshot::channel::<()>();
     let writer = tokio::spawn(async move {
         let mut ping = tokio::time::interval(PING);
         loop {
@@ -2307,10 +2330,22 @@ async fn serve(id: &str, ws: Socket) {
                 _ => break,
             }
         }
-        write.close().await.ok();
+        // A peer that stopped reading stalls the close too: bound it, so the
+        // writer ends here and the read loop below stops `serve` with it,
+        // instead of the row staying Connected behind a dead writer.
+        let _ = tokio::time::timeout(Duration::from_secs(1), write.close()).await;
+        let _ = writer_done_tx.send(());
     });
     let silence = if remote { SILENCE } else { Duration::MAX };
-    while let Ok(Some(Ok(message))) = tokio::time::timeout(silence, read.next()).await {
+    loop {
+        let message = tokio::select! {
+            biased;
+            _ = &mut writer_done => break,
+            next = tokio::time::timeout(silence, read.next()) => match next {
+                Ok(Some(Ok(message))) => message,
+                _ => break,
+            },
+        };
         if matches!(message, Message::Close(_)) {
             break;
         }
@@ -3781,21 +3816,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_returned_loop_starts_again_until_its_row_says_stop() {
+    async fn a_returned_loop_starts_again_until_it_parks_on_purpose() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let runs = std::sync::Arc::new(AtomicUsize::new(0));
         let counting = runs.clone();
-        let watching = runs.clone();
         supervise_loop(
             move || {
-                counting.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(())
+                let n = counting.fetch_add(1, Ordering::SeqCst) + 1;
+                async move { if n < 3 { Ended::Retry } else { Ended::Parked } }
             },
-            move || watching.load(Ordering::SeqCst) < 3,
+            || true,
             Duration::from_millis(1),
         )
         .await;
-        assert_eq!(runs.load(Ordering::SeqCst), 3, "a parked loop restarted on its own, then stopped");
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "an unexpected end restarted on its own, then parked");
+    }
+
+    #[tokio::test]
+    async fn a_panicked_loop_is_started_again_not_abandoned() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let counting = runs.clone();
+        supervise_loop(
+            move || {
+                let n = counting.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        panic!("boom");
+                    }
+                    Ended::Parked
+                }
+            },
+            || true,
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "the panic restarted the loop once, then it parked");
     }
 
     #[tokio::test]

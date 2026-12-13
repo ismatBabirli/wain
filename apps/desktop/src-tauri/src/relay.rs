@@ -690,7 +690,11 @@ impl BridgeState {
                 return (None, false);
             };
             let fresh = matches!(check_cert(&pem, &host), Ok(Some(true)));
-            (acceptor(&pem, key.as_bytes()).ok(), fresh)
+            let loaded = acceptor(&pem, key.as_bytes()).ok();
+            // Fresh on disk but not loaded serves nobody, so it is asked for
+            // again at once, as `needs_certificate` has always said.
+            let serving = loaded.is_some();
+            (loaded, fresh && serving)
         })
         .await
         .unwrap_or((None, false))
@@ -985,6 +989,8 @@ mod tests {
             timeouts: Timeouts::default(),
         };
         assert!(bridge.needs_certificate(host).await, "fresh on disk, but nothing serves it");
+        let (loaded, fresh) = bridge.load_kept(host).await;
+        assert!(loaded.is_none() && !fresh, "and the session-start load asks again at once");
         let loaded = acceptor(cert.as_bytes(), other.serialize_pem().as_bytes()).unwrap();
         *bridge.acceptor.write().unwrap() = Some(loaded);
         assert!(!bridge.needs_certificate(host).await, "loaded and fresh");
