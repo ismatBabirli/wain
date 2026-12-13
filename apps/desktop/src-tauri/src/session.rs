@@ -3305,19 +3305,6 @@ impl SessionManager {
         }
     }
 
-    /// The live child's turn epoch, `None` with no live child: moves on
-    /// every send and every turn close. A compact-first wait (#515) notes it
-    /// at kickoff so it can tell its own compaction turn from whatever turn
-    /// follows it.
-    pub async fn turn_epoch(&self, session_id: &str) -> Option<u64> {
-        let slot = self.existing(session_id).await?;
-        let guard = slot.lock().await;
-        match guard.as_ref() {
-            Some(s) => Some(s.status.lock().await.epoch()),
-            None => None,
-        }
-    }
-
     /// Whether a live child holds a turn or a background task: the wider
     /// reading [`turn_in_flight`](Self::turn_in_flight) deliberately is not.
     /// fx compaction swaps the child, so it owes this one (#515).

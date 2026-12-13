@@ -367,6 +367,10 @@ struct Reading {
     compacted: bool,
     used: Option<u64>,
     max: Option<u64>,
+    /// The newest main-thread `turn_completed` seq in the page: the
+    /// compact-first wait's own-turn-ended signal, compared against the
+    /// kickoff prompt's seq.
+    last_turn_completed_seq: Option<u64>,
 }
 
 /// Whether an event is the chat doing something, as opposed to what a
@@ -387,9 +391,15 @@ fn read(events: &[AgentEvent]) -> Reading {
         .last()
         .and_then(|e| chrono::DateTime::parse_from_rfc3339(&e.ts).ok())
         .map(|t| t.with_timezone(&chrono::Utc));
-    let mut reading = Reading { last, compacted: false, used: None, max: None };
+    let mut reading = Reading { last, compacted: false, used: None, max: None, last_turn_completed_seq: None };
     let mut active = false;
     let mut used_settled = false;
+    for event in events.iter().rev().filter(|e| e.subagent.is_none()) {
+        if matches!(event.payload, AgentEventPayload::TurnCompleted { .. }) {
+            reading.last_turn_completed_seq = Some(event.seq);
+            break;
+        }
+    }
     for event in events.iter().rev().filter(|e| e.subagent.is_none()) {
         match &event.payload {
             AgentEventPayload::ContextCompacted { post_tokens, .. } => {
@@ -572,9 +582,9 @@ enum WaitEnd {
 /// The wait's verdict on one poll. `ended` counts consecutive polls with no
 /// turn in flight, so a boundary still landing in the log gets its chance to
 /// be seen as `Compacted` rather than raced by the turn's own close.
-/// `turn_closed` is the tracker epoch having moved since kickoff: the
+/// `turn_closed` is a `turn_completed` numbered past the kickoff's seq: the
 /// compaction's own turn is over, whatever turn may have opened after it —
-/// and a timeout interrupt is only ever reached while it has not moved, so
+/// and a timeout interrupt is only ever reached while it is still open, so
 /// it can only stop the compaction's own turn.
 fn wait_verdict(
     compacted: bool,
@@ -691,25 +701,29 @@ impl crate::session::SessionManager {
             eprintln!("[compact first {session_id}] compaction did not start: {e:#}");
             return;
         }
-        self.wait_for_compaction(session_id, app).await;
+        // The kickoff prompt's own seq, read back off the log: the first
+        // `turn_completed` numbered past it closes this compaction's turn,
+        // and only that turn's.
+        let kickoff_seq = crate::store::find_newest(session_id, |page| {
+            page.iter().rev().find_map(|e| match &e.payload {
+                AgentEventPayload::UserMessage { text, kickoff, .. } if *kickoff && text == COMPACT => Some(e.seq),
+                _ => None,
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        self.wait_for_compaction(session_id, app, kickoff_seq).await;
     }
 
     /// Waits out the compaction just started, bounded by [`COMPACT_TIMEOUT`]
     /// and the start grace, polling the turn tracker and the log. pi reports
     /// no turn while it compacts (its send closes a turn the compaction then
     /// publishes over), so its own flag is polled beside the tracker.
-    async fn wait_for_compaction(&self, session_id: &str, app: &Sink) {
+    async fn wait_for_compaction(&self, session_id: &str, app: &Sink, kickoff_seq: Option<u64>) {
         let started = std::time::Instant::now();
         let mut observed = false;
         let mut ended_polls = 0u32;
-        // The compaction turn's epoch, marked once it holds still for two
-        // polls with a turn in flight: the epoch moves when a turn opens
-        // (`TurnStarted`) as well as when it closes, so a single read at
-        // kickoff or first sight names the opening, not the turn. From the
-        // stable mark, the next move is that turn closing — whatever opens
-        // after it is not this wait's to judge or interrupt.
-        let mut epoch_mark: Option<u64> = None;
-        let mut prev_epoch: Option<u64> = None;
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let reading = crate::store::find_newest(session_id, |page| Some(read(page))).await.ok().flatten();
@@ -721,14 +735,19 @@ impl crate::session::SessionManager {
             } else {
                 ended_polls += 1;
             }
-            let epoch_now = self.turn_epoch(session_id).await;
-            if epoch_mark.is_none() && in_flight && prev_epoch.is_some() && epoch_now == prev_epoch {
-                epoch_mark = epoch_now;
-            }
-            let turn_closed = epoch_mark.is_some() && epoch_now != epoch_mark;
-            prev_epoch = epoch_now;
             let pi_compacting = crate::harness::pi::desk::find(session_id)
                 .is_some_and(|desk| desk.compacting());
+            // The compaction's own turn closed once a `turn_completed` is
+            // numbered past the kickoff's seq — whatever turn opened after
+            // it is not this wait's to judge or interrupt. pi's synthetic
+            // close at send time also lands past it, so its own flag holds
+            // the wait open instead. No kickoff seq found (a page cut)
+            // leaves this to the other signals.
+            let turn_closed = !pi_compacting
+                && match (kickoff_seq, reading.as_ref().and_then(|r| r.last_turn_completed_seq)) {
+                    (Some(kickoff), Some(ended)) => ended > kickoff,
+                    _ => false,
+                };
             match wait_verdict(compacted, in_flight, pi_compacting, observed, ended_polls, started.elapsed(), turn_closed) {
                 Some(WaitEnd::Compacted) => return,
                 Some(WaitEnd::TurnEnded | WaitEnd::NeverStarted) => {
@@ -897,6 +916,10 @@ mod tests {
         events.push(event(6, "2026-11-29T10:51:31Z", turn(0, 0)));
         let reading = read(&events);
         assert!(reading.compacted);
+        // The compaction turn's own close is the newest turn_completed, and
+        // it is numbered past the kickoff prompt's seq (4): the wait's
+        // own-turn-ended signal reads exactly this pair.
+        assert_eq!(reading.last_turn_completed_seq, Some(6));
         assert!(!due_timer(Harness::Codex, "gpt-5.6", &reading, at("2026-11-29T13:00:00Z"), None, Some(1)));
         assert!(!due_cold(Harness::Codex, "gpt-5.6", &reading, at("2026-11-29T13:00:00Z"), None, Some(1)));
 
