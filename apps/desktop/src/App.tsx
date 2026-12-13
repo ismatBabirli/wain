@@ -5394,6 +5394,7 @@ function App() {
                 sessionId={shownSession.sessionId}
                 agent={AGENT_LABELS[shownSession.harness]}
                 active={panelShown}
+                drawerOn={!pageOpen && viewTab === "chat"}
               />
             }
             // The way back to a dismissed PR while another is still attached

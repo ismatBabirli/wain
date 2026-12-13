@@ -18,11 +18,15 @@ export default function BackgroundTerminals({
   sessionId,
   agent,
   active,
+  drawerOn = false,
 }: {
   sessionId: string;
   agent: string;
   /// The panel is on screen. A hidden panel mounts no output pane.
   active: boolean;
+  /// The chat's drawer slot is mounted (chat view, no page over it): only
+  /// then can the drawer be showing a run this section must not also mount.
+  drawerOn?: boolean;
 }) {
   const terms = useSessionTerminals(sessionId);
   usePlaces();
@@ -38,7 +42,7 @@ export default function BackgroundTerminals({
   // The drawer shows its lit terminal (the first of its list when none is picked).
   const drawerHere = terms.filter((t) => !t.kept && placeOf(t.id) === "drawer" && (!t.background || t.needsYou));
   const drawerLit = drawerHere.find((t) => t.id === drawer.lit) ?? drawerHere[0];
-  const inDrawer = (t: Term) => t.background && drawer.open && drawerLit?.id === t.id;
+  const inDrawer = (t: Term) => t.background && drawerOn && drawer.open && drawerLit?.id === t.id;
   const summary = backgroundSummary(terms);
   const lit = runs.find((t) => t.id === litId) ?? null;
 
