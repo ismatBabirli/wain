@@ -32,6 +32,40 @@ const base: Term = {
   server: "local",
 };
 
+describe("stripFor background runs", () => {
+  const bg = { ...base, background: true, openedBy: "agent" as const };
+
+  it("says read only on its machine while the agent runs something", () => {
+    const t = { ...bg, command: { text: "pnpm test", by: "agent" as const, since: "x" } };
+    expect(stripFor(t, "me", "Claude Code", "worker-ai")).toEqual({
+      kind: "background",
+      text: "Read only · on worker-ai",
+      needsYou: false,
+    });
+  });
+
+  it("says it closes when idle once nothing runs", () => {
+    expect(stripFor(bg, "me", "Claude Code", "worker-ai")).toEqual({
+      kind: "background",
+      text: "Read only · still the agent's; it closes when idle",
+      needsYou: false,
+    });
+  });
+
+  it("words a password prompt by where the run is shown", () => {
+    const t = { ...bg, needsYou: true, waiting: "password" as const, command: { text: "sudo apt install ffmpeg", by: "agent" as const, since: "x" } };
+    expect(stripFor(t, "me", "Claude Code", "worker-ai", "panel")).toEqual({
+      kind: "background",
+      text: "Your password won't show",
+      needsYou: true,
+    });
+    expect(stripFor(t, "me", "Claude Code", "worker-ai", "drawer")).toMatchObject({
+      kind: "background",
+      text: "Background terminal · on worker-ai · type your password; it won't show",
+    });
+  });
+});
+
 describe("stripFor", () => {
   it("names the place while nothing runs", () => {
     expect(stripFor(base, "me", "Claude Code", "This Mac")).toEqual({

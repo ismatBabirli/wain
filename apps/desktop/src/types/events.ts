@@ -3581,8 +3581,9 @@ integrated: boolean,
 private: boolean,
 /**
  * Routine agent work (#425): opened by the agent without `--visible`
- * and never taken over by the reader. Clients still show it today; this
- * is the classification a later visibility change hides behind.
+ * and never taken over by the reader. Clients hide it behind Background
+ * terminals — out of tabs, counts and drawer items — until the reader
+ * takes it over.
  */
 background: boolean, };
 

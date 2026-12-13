@@ -6,7 +6,7 @@ import { TerminalIcon, TerminalMarks, terminalWords } from "@/components/termina
 import TerminalPane from "@/components/terminal/TerminalPane";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { closeTerminal } from "@/lib/terminalAsk";
-import { termTitle, useSessionTerminals } from "@/lib/terminals";
+import { takeoverTerminal, termTitle, useSessionTerminals } from "@/lib/terminals";
 import {
   newTerminal,
   placeOf,
@@ -28,11 +28,13 @@ const ICON_BUTTON =
 /// terminals in to Drawer. Collapsed it is one row that still wears every
 /// terminal's marks; open it takes the bottom of the sheet, one height for
 /// the whole app. Nothing at all while the session has no terminal here.
+/// A background run (#425) earns a drawer entry only while it needs the
+/// reader — "Needs you" — and loses it once answered or taken over.
 export default function TerminalDrawer({ sessionId, agent, active }: { sessionId: string; agent: string; active: boolean }) {
   usePlaces();
   useSeen();
   const all = useSessionTerminals(sessionId);
-  const here = all.filter((t) => !t.kept && placeOf(t.id) === "drawer");
+  const here = all.filter((t) => !t.kept && placeOf(t.id) === "drawer" && (!t.background || t.needsYou));
   const drawer = useDrawer(sessionId);
   const height = useDrawerHeight();
   const drag = useRef<{ y: number; h: number } | null>(null);
@@ -80,16 +82,22 @@ export default function TerminalDrawer({ sessionId, agent, active }: { sessionId
               >
                 <TerminalIcon t={t} className="size-3.5" />
                 <span className="truncate">{termTitle(t)}</span>
-                <TerminalMarks t={t} lit={isLit && active} />
+                {t.background ? (
+                  <span className="shrink-0 text-xs text-accent-command">Needs you</span>
+                ) : (
+                  <TerminalMarks t={t} lit={isLit && active} />
+                )}
               </button>
-              <button
-                type="button"
-                aria-label={`Close ${t.name}`}
-                className="hidden size-4 items-center justify-center rounded text-muted-foreground group-hover:flex hover:text-foreground"
-                onClick={() => closeTerminal(t.id)}
-              >
-                <X className="size-3" />
-              </button>
+              {!t.background && (
+                <button
+                  type="button"
+                  aria-label={`Close ${t.name}`}
+                  className="hidden size-4 items-center justify-center rounded text-muted-foreground group-hover:flex hover:text-foreground"
+                  onClick={() => closeTerminal(t.id)}
+                >
+                  <X className="size-3" />
+                </button>
+              )}
             </div>
           );
         })}
@@ -97,7 +105,20 @@ export default function TerminalDrawer({ sessionId, agent, active }: { sessionId
           <Plus className="size-3.5" />
         </button>
         <span className="flex-1" />
-        {open && (
+        {open && lit.background && (
+          <button
+            type="button"
+            className="flex h-6 shrink-0 items-center px-2 text-ui text-foreground transition-colors hover:bg-foreground/5"
+            onClick={() =>
+              void takeoverTerminal(lit.id)
+                .then(() => showTerminal(sessionId, lit.id))
+                .catch(() => {})
+            }
+          >
+            Take over
+          </button>
+        )}
+        {open && !lit.background && (
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -135,7 +156,7 @@ export default function TerminalDrawer({ sessionId, agent, active }: { sessionId
       </div>
       {open && (
         <div className="flex min-h-0 flex-col" style={{ height }}>
-          <TerminalPane key={lit.id} id={lit.id} active={active} agent={agent} />
+          <TerminalPane key={lit.id} id={lit.id} active={active} agent={agent} context="drawer" />
         </div>
       )}
     </section>

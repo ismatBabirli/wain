@@ -158,6 +158,28 @@ export function setDrawerHeight(px: number) {
 
 export const useDrawerHeight = () => useSyncExternalStore(drawerChanged.subscribe, () => drawerHeight);
 
+// ── background terminals (#425) ───────────────────────────────────────────────
+
+/// The right panel's Background terminals section, per session: collapsed
+/// until opened, and the run it shows. In memory like the drawer, since it
+/// is this window's looking, not a standing preference.
+type BackgroundSection = { open: boolean; lit: string | null };
+const backgroundSections = new Map<string, BackgroundSection>();
+const backgroundChanged = channel<void>();
+const BG_CLOSED: BackgroundSection = { open: false, lit: null };
+
+export function backgroundSectionOf(sessionId: string): BackgroundSection {
+  return backgroundSections.get(sessionId) ?? BG_CLOSED;
+}
+
+export function setBackgroundSection(sessionId: string, next: Partial<BackgroundSection>) {
+  backgroundSections.set(sessionId, { ...backgroundSectionOf(sessionId), ...next });
+  backgroundChanged.emit();
+}
+
+export const useBackgroundSection = (sessionId: string) =>
+  useSyncExternalStore(backgroundChanged.subscribe, () => backgroundSectionOf(sessionId));
+
 // ── what has not been seen ────────────────────────────────────────────────────
 
 /// Output past what was on screen last: a terminal's unread dot. By byte

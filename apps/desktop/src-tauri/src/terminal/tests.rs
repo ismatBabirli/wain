@@ -762,6 +762,29 @@ async fn a_shown_attach_promotes_a_background_terminal() {
     assert!(!term.info().background, "on screen is taken over");
 }
 
+/// Take over is explicit (#425 UI): its command promotes a background
+/// terminal at once, while typing an answer to a password prompt does not —
+/// answering keeps the run the agent's.
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_promotes_but_answering_a_password_does_not() {
+    let term = term();
+    {
+        let mut inner = lock(&term.inner);
+        inner.meta.opened_by = Who::Agent;
+        inner.meta.background = true;
+    }
+    let _keys = live(&term);
+    let _outbox = subscribe(&term, 9);
+    lock(&term.inner).waiting = Some(Waiting::Password);
+    input(&term, 9, 1, &[], b"secret\r").await.unwrap();
+    assert!(term.info().background, "answering a password prompt keeps the agent's run");
+
+    let outbox = Arc::new(Outbox::default());
+    let (replies, _answers) = tokio::sync::mpsc::unbounded_channel();
+    call(9, &outbox, &replies, "terminal_takeover", json!({ "id": term.id }), |_| String::new());
+    assert!(!term.info().background, "Take over makes it the reader's");
+}
+
 /// The sweep's process guard: a shell with a live child under it — a
 /// backgrounded server — is kept, however idle the prompt looks (#425).
 #[cfg(unix)]

@@ -252,6 +252,9 @@ struct TerminalHost: UIViewRepresentable {
     let id: String
     /// Connected and not ended: keys go out.
     let live: Bool
+    /// Attaching hidden (`show: false`) for a background run (#425): looking
+    /// and answering its password prompt never promotes it; Take over does.
+    var show = true
     /// This phone sets the size; else it fits the size the other device set.
     let driving: Bool
     let size: (cols: Int, rows: Int)?
@@ -260,7 +263,7 @@ struct TerminalHost: UIViewRepresentable {
     /// Nil on a Cloud agent's sign-in, whose screen holds nothing for the chat.
     let addToChat: ((String) -> Void)?
 
-    func makeCoordinator() -> Coordinator { Coordinator(hub: store.terminals, server: key.server, id: id, model: model) }
+    func makeCoordinator() -> Coordinator { Coordinator(hub: store.terminals, server: key.server, id: id, model: model, show: show) }
 
     func makeUIView(context: Context) -> UIView {
         let c = context.coordinator
@@ -373,6 +376,7 @@ struct TerminalHost: UIViewRepresentable {
         let server: UUID
         let id: String
         let model: TerminalHostModel
+        let show: Bool
         weak var view: WainTerminalView?
         weak var gutter: MarkGutter?
         var live = true
@@ -388,11 +392,12 @@ struct TerminalHost: UIViewRepresentable {
         private var sent: (Int, Int)?
         private var pinchStart: CGFloat = 13
 
-        init(hub: TerminalHub, server: UUID, id: String, model: TerminalHostModel) {
+        init(hub: TerminalHub, server: UUID, id: String, model: TerminalHostModel, show: Bool) {
             self.hub = hub
             self.server = server
             self.id = id
             self.model = model
+            self.show = show
         }
 
         /// This phone's size at the reader's own text, whatever the view draws at.
@@ -404,7 +409,7 @@ struct TerminalHost: UIViewRepresentable {
         func start() {
             guard !started, let size = natural ?? Optional(TerminalGrid.estimate()) else { return }
             started = true
-            Task { try? await hub.attach(server, id, feed: self, cols: size.cols, rows: size.rows, show: true) }
+            Task { try? await hub.attach(server, id, feed: self, cols: size.cols, rows: size.rows, show: show) }
         }
 
         func stop() { hub.detach(server, id, feed: self) }

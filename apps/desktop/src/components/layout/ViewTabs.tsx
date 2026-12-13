@@ -258,8 +258,9 @@ export type ChangesFileTabProps = {
 };
 
 /// The session's terminals drawn as tabs (#270). The list is the server's:
-/// every terminal not kept running behind a closed tab and not moved to the
-/// drawer, so an agent's new terminal shows up here, unlit, on its own.
+/// every shown terminal not kept running behind a closed tab and not moved
+/// to the drawer. A background agent run (#425) is not among them — it waits
+/// in Background terminals until the reader takes it over into a tab.
 export type TerminalTabsProps = {
   /// The terminal on screen, while the row's view is `terminal`.
   lit: string | null;
@@ -402,8 +403,10 @@ export default function ViewTabs({
   const sessionTerminals = useSessionTerminals(terminals ? sessionId : null);
   usePlaces();
   useSeen();
-  const tabTerminals = sessionTerminals.filter((t) => !t.kept && placeOf(t.id) === "tab");
-  const keptTerminals = sessionTerminals.filter((t) => t.kept && !t.ended);
+  // A background run (#425) is no tab and no Running terminals entry: it
+  // lives in the panel's Background terminals section until taken over.
+  const tabTerminals = sessionTerminals.filter((t) => !t.kept && !t.background && placeOf(t.id) === "tab");
+  const keptTerminals = sessionTerminals.filter((t) => t.kept && !t.ended && !t.background);
   const [, bump] = useReducer((n: number) => n + 1, 0);
   const fileLabels = tabLabels(files.map((f) => f.path));
   // A task lit in the row puts every view of the bot's own out of it, though

@@ -1,4 +1,5 @@
 import { CommandLineIcon, SignalSlashIcon, StopIcon } from "@heroicons/react/16/solid";
+import { Lock, Server } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import Orb from "@/components/Orb";
@@ -17,8 +18,8 @@ import { IS_MAC } from "@/lib/platform";
 import { serverName, useLocalServer, useServers } from "@/lib/servers";
 import { askPaste } from "@/lib/terminalAsk";
 import { closed, disposeScreen, screenFor, type ScreenHost } from "@/lib/terminalScreen";
-import { stripFor } from "@/lib/terminalStrip";
-import { CLIENT, openTerminal, stopTerminal, useTerminal, type Term } from "@/lib/terminals";
+import { stripFor, type StripContext } from "@/lib/terminalStrip";
+import { CLIENT, openTerminal, stopTerminal, takeoverTerminal, tookOver, useTerminal, type Term } from "@/lib/terminals";
 import { markSeen, quoteToChat, screenPrefs, showTerminal, useTerminalSettings } from "@/lib/terminalUi";
 import { invoke, LOCAL } from "@/lib/transport";
 import { cn } from "@/lib/utils";
@@ -41,6 +42,9 @@ type PaneProps = {
   /// The session's agent by name, for the strip.
   agent: string;
   className?: string;
+  /// Where a background run is shown (#425): the panel's box or the drawer,
+  /// whose strips word a password prompt differently. Absent for a tab.
+  context?: StripContext;
 };
 
 /// Nothing for a terminal kept behind + or gone: a render past this point
@@ -51,7 +55,7 @@ export default function TerminalPane(props: PaneProps) {
   return <OpenPane {...props} />;
 }
 
-function OpenPane({ id, active, agent, className }: PaneProps) {
+function OpenPane({ id, active, agent, className, context = "tab" }: PaneProps) {
   const t = useTerminal(id);
   const settings = useTerminalSettings();
   const host = useRef<HTMLDivElement>(null);
@@ -76,6 +80,9 @@ function OpenPane({ id, active, agent, className }: PaneProps) {
     ownsKey: appOwnsKey,
   };
   const screen = screenFor(id, screenPrefs(settings), screenHost);
+  // Before the mount effect attaches: a background run attaches hidden, so
+  // showing it never promotes it (#425).
+  screen.setBackgroundView(!!t?.background);
 
   useLayoutEffect(() => {
     const el = host.current;
@@ -102,6 +109,10 @@ function OpenPane({ id, active, agent, className }: PaneProps) {
     if (!connected) screen.setLive(false);
     else if (t?.ended) screen.setLive(false);
   }, [screen, connected, t?.ended]);
+  // A background run's pane is read-only bar its password prompt (#425):
+  // answering there keeps it the agent's; Take over is the strip's button.
+  useEffect(() => screen.setReadOnly(!!t?.background && !t?.needsYou), [screen, t?.background, t?.needsYou]);
+  useEffect(() => () => screen.setReadOnly(false), [screen]);
   useEffect(() => {
     if (active && t) markSeen(id, t.end);
   }, [active, id, t?.end, t]);
@@ -109,13 +120,23 @@ function OpenPane({ id, active, agent, className }: PaneProps) {
   const announce = useAnnouncer(t, agent);
 
   if (!t) return null;
-  const strip = stripFor(t, CLIENT, agent, machine);
+  const strip = stripFor(t, CLIENT, agent, machine, context);
+  const stripStop = (strip.kind === "place" || strip.kind === "agent") && strip.stop;
+  // Just taken over (#425): the strip says yours now, over whatever the
+  // agent is running in it.
+  const tookNow = tookOver(id) && (strip.kind === "place" || strip.kind === "agent");
   const stopWhat = t.command?.text ?? "the command";
 
   return (
     <div className={cn("relative flex min-h-0 flex-1 flex-col bg-(--term-bg)", className)}>
       <div className="flex h-8 shrink-0 items-center gap-2 border-b border-border/60 px-3 text-ui">
-        {strip.kind === "place" && (
+        {tookNow && (
+          <span className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+            <Server className="size-3.5 shrink-0" />
+            <span className="truncate">On {machine} · yours now; the agent won't close it</span>
+          </span>
+        )}
+        {strip.kind === "place" && !tookNow && (
           <span className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
             <CommandLineIcon className="size-3.5 shrink-0" />
             <span className="shrink-0 text-foreground">{strip.machine}</span>
@@ -123,7 +144,13 @@ function OpenPane({ id, active, agent, className }: PaneProps) {
             <span className="truncate font-mono text-[0.75rem]">{strip.path}</span>
           </span>
         )}
-        {strip.kind === "agent" && (
+        {strip.kind === "background" && (
+          <span className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
+            {strip.needsYou ? <Lock className="size-3.5 shrink-0" /> : <Server className="size-3.5 shrink-0" />}
+            <span className="truncate">{strip.text}</span>
+          </span>
+        )}
+        {strip.kind === "agent" && !tookNow && (
           <span className="flex min-w-0 items-center gap-1.5">
             <span aria-hidden className="shrink-0 text-muted-foreground">✳</span>
             <span className="shrink-0">{strip.text}</span>
@@ -133,7 +160,21 @@ function OpenPane({ id, active, agent, className }: PaneProps) {
         {strip.kind === "driver" && (
           <span className="ml-auto truncate text-muted-foreground">Typing on {strip.label}</span>
         )}
-        {strip.kind !== "driver" && strip.stop && connected && (
+        {strip.kind === "background" && context !== "drawer" && connected && !t.ended && (
+          <Button
+            variant="outline"
+            size="xs"
+            className="ml-auto shrink-0"
+            onClick={() =>
+              void takeoverTerminal(id)
+                .then(() => showTerminal(t.sessionId, id))
+                .catch(() => {})
+            }
+          >
+            Take over
+          </Button>
+        )}
+        {stripStop && connected && (
           <Button
             variant="ghost"
             size="xs"
@@ -204,7 +245,7 @@ function OpenPane({ id, active, agent, className }: PaneProps) {
             <span className="ml-auto pl-4 text-muted-foreground">{IS_MAC ? "⌘C" : "Ctrl+Shift+C"}</span>
           </ContextMenuItem>
           <ContextMenuItem
-            disabled={!connected || !!t.ended}
+            disabled={!connected || !!t.ended || (t.background && !t.needsYou)}
             onSelect={() => void navigator.clipboard.readText().then((text) => text && pasteInto(text))}
           >
             Paste
