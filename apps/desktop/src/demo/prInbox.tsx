@@ -125,6 +125,7 @@ const session = (sessionId: string, title: string, branch: string, over: Partial
     worktreeRemoved: false,
     archived: false,
     hidden: false,
+    created: ago(120),
     modified: ago(5),
     harness: "claude_code",
     model: "claude-opus-5-5",

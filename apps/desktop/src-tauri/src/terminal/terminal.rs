@@ -63,6 +63,13 @@ const LONG_RUN: Duration = Duration::from_secs(5);
 /// A command the agent left unwatched is reported this long after it ends,
 /// unless the agent read the terminal meanwhile.
 const REPORT_AFTER: Duration = Duration::from_secs(8);
+/// An idle agent background terminal with nothing left running closes this
+/// long after its last agent command ended and was read (#425): the report
+/// above lands well before it, so the agent has had its chance to read.
+const IDLE_CLOSE: Duration = Duration::from_secs(30);
+/// How often the sweep re-walks a candidate's process tree: a background
+/// server that keeps a terminal open is rechecked, not walked every tick.
+const SWEEP_RECHECK: Duration = Duration::from_secs(15);
 /// What the agent's typing paces itself at, so the reader sees it type.
 const TYPE_STEP: Duration = Duration::from_millis(10);
 const TYPE_STEPS: usize = 60;
@@ -73,6 +80,10 @@ static SINK: OnceLock<Sink> = OnceLock::new();
 static TERMS: LazyLock<Mutex<HashMap<String, Arc<Term>>>> = LazyLock::new(Default::default);
 /// The terminal each session's agent last used, which a verb naming none means.
 static LAST_USED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+/// Highest number the idle sweep has freed in each session (#425): a swept
+/// number is never handed out again in this run, so a stale numeric target
+/// cannot land in whichever terminal opens next.
+static SWEPT_MAX: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Default::default);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -238,6 +249,10 @@ pub struct TerminalInfo {
     /// An agent's own sign-in on a Wain Cloud machine (#257): the reader's
     /// alone, kept on no disk and out of the agent's reach.
     pub private: bool,
+    /// Routine agent work (#425): opened by the agent without `--visible`
+    /// and never taken over by the reader. Clients still show it today; this
+    /// is the classification a later visibility change hides behind.
+    pub background: bool,
 }
 
 /// What survives this process, beside the output log.
@@ -272,6 +287,10 @@ struct Meta {
     /// Never written, so a private terminal leaves nothing to load back.
     #[serde(skip)]
     private: bool,
+    /// Persisted, so the classification survives a restart; absent on a meta
+    /// written before #425, which reads as shown.
+    #[serde(default)]
+    background: bool,
 }
 
 /// Where the reader's line begins, as the shell's `133;B` left the screen.
@@ -524,6 +543,17 @@ struct Inner {
     waits: u32,
     /// Ending on purpose, so the shell's exit is not reported as one.
     ending: bool,
+    /// When the last command ended, and whether the agent ran it: the idle
+    /// sweep's clock (#425). Cleared when a command starts.
+    finished_at: Option<Instant>,
+    finished_by_agent: bool,
+    /// Output offset when that command ended: the sweep asks only that the
+    /// agent read up to here, since the prompt redraw after it is shell
+    /// furniture, not the command's output.
+    finished_end: u64,
+    /// Last process-tree walk by the idle sweep, so a kept-open candidate is
+    /// not re-walked every poll tick.
+    sweep_checked: Option<Instant>,
 }
 
 pub struct Term {
@@ -594,6 +624,7 @@ impl Inner {
             end: self.end,
             integrated: self.integrated,
             private: self.meta.private,
+            background: self.meta.background,
         }
     }
 
@@ -603,6 +634,48 @@ impl Inner {
 
     fn needs_you(&self) -> bool {
         self.waiting == Some(Waiting::Password) && self.command.as_ref().is_some_and(|c| c.by == Who::Agent)
+    }
+
+    /// Whether this terminal is an idle agent background terminal the sweep
+    /// may close (#425), process tree aside — that walk is the sweep's, off
+    /// this lock. Every summary the reader's own recent work would leave
+    /// (a subscription, their line, a wait, submitted work) holds it open,
+    /// and an agent command's output holds it until the agent has read it:
+    /// closing deletes the log, so unread output is never the price.
+    fn idle_to_close(&self) -> bool {
+        let meta = &self.meta;
+        if !meta.background
+            || meta.private
+            || meta.kept
+            || meta.ended.is_some()
+            || meta.opened_by != Who::Agent
+            || self.running.is_none()
+            || self.ending
+            || self.command.is_some()
+            || self.pending.is_some()
+            || self.waiting.is_some()
+            || self.stop.is_some()
+            || self.waits > 0
+            || !self.subs.is_empty()
+            || !self.submitted.is_empty()
+            || self.user_line_dirty()
+        {
+            return false;
+        }
+        // The agent's own recent use counts too: a terminal it just opened,
+        // read or typed into is still in hand between its steps.
+        if self.agent_seen.is_some_and(|at| at.elapsed() < IDLE_CLOSE) {
+            return false;
+        }
+        if self.finished_by_agent {
+            self.agent_read >= self.finished_end && self.finished_at.is_some_and(|at| at.elapsed() >= IDLE_CLOSE)
+        } else {
+            // Nothing ever ran here: an opened-and-left shell, no output of
+            // anyone's to preserve beyond its own banner. A named one stays:
+            // the name was chosen for work not started yet, and closing it
+            // would strand the next command addressed to that name.
+            self.last_done.is_none() && meta.last_command.is_none() && meta.name.is_none() && self.opened.elapsed() >= IDLE_CLOSE
+        }
     }
 
     fn marks_after(&self, seq: u64) -> impl Iterator<Item = &Mark> {
@@ -1031,6 +1104,9 @@ impl Inner {
         }
         self.at_prompt = false;
         self.user_typed = false;
+        self.finished_at = None;
+        self.finished_by_agent = false;
+        self.finished_end = 0;
         // They describe the last command to finish. One a restart cuts off
         // never finishes, and the one before's failure would read as its own,
         // so the clearing is saved too.
@@ -1064,6 +1140,9 @@ impl Inner {
         // A Stop's 130 is no failure: clients mark a nonzero exit as one.
         self.meta.last_exit = if stopped.is_some() { None } else { code };
         self.waiting = None;
+        self.finished_at = Some(Instant::now());
+        self.finished_by_agent = command.by == Who::Agent;
+        self.finished_end = self.end;
         let stopper = stopped.as_ref().map(|s| s.by.clone());
         if command.by == Who::Agent {
             self.agent = None;
@@ -1125,6 +1204,9 @@ impl Inner {
         self.pending_missed_start = None;
         self.submitted.retain(|entry| entry.agent_id.as_deref() != Some(&pending.id));
         self.agent = None;
+        self.finished_at = Some(Instant::now());
+        self.finished_by_agent = true;
+        self.finished_end = self.end;
         fx.logs.push(AgentEventPayload::TerminalCommandEnded {
             command_id: pending.id.clone(),
             terminal_id: id.to_string(),
@@ -1323,6 +1405,12 @@ impl Inner {
         // no delivery or failure bookkeeping ever seeing it.
         if self.writer_closed {
             anyhow::bail!("this terminal's writer has closed");
+        }
+        // Ending is claimed under this lock by `end` and the idle sweep: a
+        // write racing either lands nowhere, instead of in a shell being
+        // taken down under it.
+        if self.ending {
+            anyhow::bail!("this terminal has ended");
         }
         let running = self.running.as_ref().context("this terminal has ended")?;
         running.input.send((seqs.to_vec(), bytes.to_vec(), reserved)).ok().context("this terminal has ended")
@@ -1534,6 +1622,22 @@ impl Term {
                 let _ = write_atomic(&path, &serde_json::to_vec(&meta).unwrap_or_default());
             }
         });
+    }
+
+    /// The reader took this terminal over — opened it on screen, typed in
+    /// it, renamed it — or asked for its work by name: it is shown from
+    /// here on and the idle sweep leaves it alone (#425).
+    fn show_to_user(self: &Arc<Self>) {
+        let moved = {
+            let mut inner = lock(&self.inner);
+            let moved = inner.meta.background;
+            inner.meta.background = false;
+            moved
+        };
+        if moved {
+            self.save();
+            self.changed();
+        }
     }
 
     /// The agent typed into this terminal or looked at it.
@@ -1767,6 +1871,10 @@ impl Term {
                 log_len,
                 waits: 0,
                 ending: false,
+                finished_at: None,
+                finished_by_agent: false,
+                finished_end: 0,
+                sweep_checked: None,
             }),
             changed: Notify::new(),
             disk: Mutex::new(false),
@@ -1774,8 +1882,10 @@ impl Term {
     }
 }
 
-/// Opens a terminal in the session's folder, on this machine.
-pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<(u16, u16)>) -> Result<Arc<Term>> {
+/// Opens a terminal in the session's folder, on this machine. An agent's
+/// opens are background routine work unless `visible` says the user asked
+/// for this work by name (#425); the reader's own opens are always shown.
+pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<(u16, u16)>, visible: bool) -> Result<Arc<Term>> {
     let _admission = crate::cloud_retirement::admit().await?;
     let _lifecycle = crate::session_processes::lock(session_id).await;
     let item = store::get_session_index_item(session_id).await?.with_context(|| format!("no session {session_id}"))?;
@@ -1802,7 +1912,7 @@ pub async fn open(session_id: &str, by: Who, name: Option<String>, size: Option<
     let (cols, rows) = size.unwrap_or(DEFAULT_SIZE);
     let (cols, rows) = (cols.clamp(10, 500), rows.clamp(2, 300));
     let spawned = pty::spawn(&cwd, cols, rows, session_id).await?;
-    Ok(launch(session_id, by, name, cwd, (cols, rows), spawned, false))
+    Ok(launch(session_id, by, name, cwd, (cols, rows), spawned, false, by == Who::Agent && !visible))
 }
 
 /// Runs one program on a pty of its own, as the reader's private terminal in
@@ -1815,7 +1925,7 @@ pub async fn open_private(session_id: &str, cwd: &str, program: portable_pty::Co
     let _admission = crate::cloud_retirement::admit().await?;
     let (cols, rows) = DEFAULT_SIZE;
     let spawned = pty::spawn_program(program, cwd, cols, rows).await?;
-    Ok(launch(session_id, Who::User, None, cwd.to_string(), (cols, rows), spawned, true))
+    Ok(launch(session_id, Who::User, None, cwd.to_string(), (cols, rows), spawned, true, false))
 }
 
 /// Sign-in PTYs have no session process scope while waiting for their first prompt.
@@ -1827,10 +1937,18 @@ pub(crate) fn has_private_terminal() -> bool {
     })
 }
 
+/// The next free terminal number in a session, never at or below a number
+/// the sweep has closed there: replies name a terminal by number, and a
+/// reused number would put the agent's next command in a different shell.
+fn next_number(session_id: &str, taken: &[u32]) -> u32 {
+    let floor = lock(&SWEPT_MAX).get(session_id).copied().unwrap_or(0);
+    (floor + 1..).find(|n| !taken.contains(n)).unwrap_or(floor + 1)
+}
+
 /// Registers a spawned pty as a terminal and starts its loops.
-fn launch(session_id: &str, by: Who, name: Option<String>, cwd: String, (cols, rows): (u16, u16), spawned: pty::Spawned, private: bool) -> Arc<Term> {
+fn launch(session_id: &str, by: Who, name: Option<String>, cwd: String, (cols, rows): (u16, u16), spawned: pty::Spawned, private: bool, background: bool) -> Arc<Term> {
     let taken: Vec<u32> = of_session(session_id).iter().map(|t| lock(&t.inner).meta.number).collect();
-    let number = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
+    let number = next_number(session_id, &taken);
     let id = uuid::Uuid::now_v7().to_string();
     let meta = Meta {
         id: id.clone(),
@@ -1850,6 +1968,7 @@ fn launch(session_id: &str, by: Who, name: Option<String>, cwd: String, (cols, r
         cols,
         rows,
         private,
+        background,
     };
     let pty::Spawned { master, reader, writer, child, pid } = spawned;
     let (input, inputs) = std::sync::mpsc::channel::<(Vec<u64>, Vec<u8>, usize)>();
@@ -2059,6 +2178,7 @@ pub async fn end_session(session_id: &str) -> usize {
         let _ = end(&term.id).await;
     }
     lock(&LAST_USED).remove(session_id);
+    lock(&SWEPT_MAX).remove(session_id);
     ended
 }
 
@@ -2110,6 +2230,81 @@ pub fn turn_stopped(session_id: &str) {
             tokio::spawn(async move {
                 let _ = stop(&term, Stopper::User(None), false).await;
             });
+        }
+    }
+}
+
+/// Closes idle agent background terminals (#425): short commands over many
+/// turns must not pile up shells. The predicate holds a terminal open for
+/// anything the reader touched, anything still running, and any output the
+/// agent has not read; this walk adds the last guard — nothing alive under
+/// the shell, so a backgrounded dev server or watcher is never the price of
+/// closing its tab, and a reply finishing never kills a process. The shell
+/// itself is the only thing ended, through the same `end` a reader's close
+/// takes.
+async fn sweep_idle() {
+    let mut candidates: Vec<(Arc<Term>, u32)> = Vec::new();
+    for term in lock(&TERMS).values() {
+        let mut inner = lock(&term.inner);
+        if !inner.idle_to_close() {
+            continue;
+        }
+        let now = Instant::now();
+        if inner.sweep_checked.is_some_and(|at| now.duration_since(at) < SWEEP_RECHECK) {
+            continue;
+        }
+        inner.sweep_checked = Some(now);
+        // No pid, no walk: unverifiable stays open, as anywhere else here.
+        if let Some(pid) = inner.running.as_ref().and_then(|r| r.pid) {
+            candidates.push((term.clone(), pid));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let busy: Vec<bool> = tokio::task::spawn_blocking({
+        let roots: Vec<u32> = candidates.iter().map(|(_, pid)| *pid).collect();
+        move || {
+            roots
+                .iter()
+                // Unverifiable (the listing itself failed) keeps the terminal
+                // open, exactly as a child under the shell does.
+                .map(|root| crate::local_servers::descendants_checked(*root).map_or(true, |d| d.iter().any(|p| p != root)))
+                .collect::<Vec<_>>()
+        }
+    })
+    .await
+    .unwrap_or_default();
+    // A failed walk answers empty and the zip closes nothing: unverifiable
+    // stays open.
+    for ((term, _pid), has_descendants) in candidates.into_iter().zip(busy) {
+        if has_descendants {
+            continue;
+        }
+        // Rechecked under the lock, and claimed by `ending` before the lock
+        // drops: keys typed or lines submitted in between land nowhere
+        // (`write_seqs` and `input` refuse an ending terminal), and a
+        // reader attach in between promotes it out of the sweep's reach.
+        let claimed = {
+            let mut inner = lock(&term.inner);
+            if inner.idle_to_close() && inner.meta.background {
+                inner.ending = true;
+                // Retire its number with it: the next terminal opened in
+                // this session must not take a number the agent may still
+                // address by (`read 2`), swept or not.
+                let number = inner.meta.number;
+                drop(inner);
+                let mut swept = lock(&SWEPT_MAX);
+                let floor = swept.entry(term.session_id.clone()).or_insert(0);
+                *floor = (*floor).max(number);
+                true
+            } else {
+                false
+            }
+        };
+        if claimed {
+            crate::analytics::track("feature_used", json!({ "feature": "terminal_idle_closed" }));
+            let _ = end(&term.id).await;
         }
     }
 }
@@ -2259,6 +2454,7 @@ async fn poll() {
                 }
             }
         }
+        sweep_idle().await;
     }
 }
 
@@ -2613,7 +2809,7 @@ pub fn call(
             let replies = replies.clone();
             tokio::spawn(async move {
                 let size = a.cols.zip(a.rows);
-                let answer = open(&a.session_id, Who::User, a.name, size)
+                let answer = open(&a.session_id, Who::User, a.name, size, true)
                     .await
                     .map(|t| serde_json::to_value(t.info()).unwrap_or_default())
                     .map_err(|e| format!("{e:#}"));
@@ -2643,7 +2839,7 @@ pub fn call(
                 Ok(t) => t,
                 Err(e) => return send!(Err(e)),
             };
-            let moved = {
+            let (moved, promoted) = {
                 let mut inner = lock(&term.inner);
                 let mut items = Vec::new();
                 let start = inner.start;
@@ -2669,6 +2865,12 @@ pub fn call(
                     Sub { outbox: outbox.clone(), client: a.client.client, label: a.client.label, name: a.client.name, cols, rows, generation, paste, line, line_unknown, line_in_foreground },
                 );
                 let moved = (a.show && inner.running.is_some()) && inner.drive(conn);
+                // On screen now is the reader taking this terminal over:
+                // shown from here on, whatever opened it (#425).
+                let promoted = a.show && inner.meta.background;
+                if promoted {
+                    inner.meta.background = false;
+                }
                 let info = inner.info(&term.id);
                 // Queued before the pending entry: `take` drains entries first,
                 // so any entry it finds has its reply waiting to go ahead.
@@ -2682,9 +2884,12 @@ pub fn call(
                 }
                 drop(pending);
                 outbox.ready.notify_one();
-                moved
+                (moved, promoted)
             };
-            if moved {
+            if promoted {
+                term.save();
+            }
+            if moved || promoted {
                 term.changed();
             }
         }
@@ -2808,7 +3013,11 @@ pub fn call(
             };
             match term_arg(&a.id) {
                 Ok(term) => {
-                    lock(&term.inner).meta.name = a.name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                    let mut inner = lock(&term.inner);
+                    inner.meta.name = a.name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                    // The reader naming it is taking it over, as in attach.
+                    inner.meta.background = false;
+                    drop(inner);
                     term.save();
                     term.changed();
                     send!(Ok(Value::Null));
@@ -2851,7 +3060,7 @@ async fn input(term: &Arc<Term>, conn: u64, generation: u64, seqs: &[u64], bytes
     let _lifecycle = crate::session_processes::lock(&term.session_id).await;
     let (moved, stop_by) = {
         let mut inner = lock(&term.inner);
-        if inner.running.is_none() {
+        if inner.running.is_none() || inner.ending {
             return Err("This terminal has ended.".into());
         }
         // Checked after the lifecycle wait above, not when the frame was
@@ -2863,6 +3072,9 @@ async fn input(term: &Arc<Term>, conn: u64, generation: u64, seqs: &[u64], bytes
             return Err("This connection is gone.".into());
         }
         let moved = inner.drive(conn);
+        // Typing in it is the reader taking it over, as in attach (#425).
+        let promoted = inner.meta.background;
+        inner.meta.background = false;
         inner.user_key_at = Some(Instant::now());
         for &b in bytes {
             match b {
@@ -2882,7 +3094,7 @@ async fn input(term: &Arc<Term>, conn: u64, generation: u64, seqs: &[u64], bytes
             entry.handed = true;
         }
         inner.write_seqs(bytes, seqs, bytes.len()).map_err(|e| e.to_string())?;
-        (moved, stop_by)
+        (moved || promoted, stop_by)
     };
     crate::idle::touch(crate::idle::Kind::Terminal);
     if moved {
@@ -2950,8 +3162,19 @@ fn answer(output: impl Into<String>, data: Value) -> Response {
     Response::Terminal { output: text::mask(&output.into()), data: masked.unwrap_or(data) }
 }
 
+/// Whether the terminal the agent used last is gone for good — swept after
+/// going idle (#425), ended by the agent, or closed by the reader. A stale
+/// `LAST_USED` entry is the signal: `remove` deliberately leaves it in
+/// place, so a default lookup can tell "closed" from "never had one".
+fn last_used_gone(session_id: &str) -> bool {
+    lock(&LAST_USED).get(session_id).is_some_and(|id| get(id).is_none())
+}
+
 /// Finds the terminal a verb names: a number, a name, an id or its start, or
-/// with none the one the agent used last, or the session's only one.
+/// with none the one the agent used last, or the session's only one. When
+/// the one used last is gone, that is an error rather than a guess at
+/// whichever terminal survives: typing into the reader's terminal because
+/// the agent's was swept is never the default's to choose.
 fn find(session_id: &str, which: Option<&str>) -> Result<Arc<Term>> {
     let terms = shared(session_id);
     if let Some(which) = which.map(str::trim).filter(|w| !w.is_empty()) {
@@ -2967,8 +3190,12 @@ fn find(session_id: &str, which: Option<&str>) -> Result<Arc<Term>> {
             .cloned()
             .with_context(|| format!("no terminal {which} in this session. {}", listing(&terms)));
     }
-    if let Some(last) = lock(&LAST_USED).get(session_id).and_then(|id| terms.iter().find(|t| &t.id == id)) {
+    let last_id = lock(&LAST_USED).get(session_id).cloned();
+    if let Some(last) = last_id.as_deref().and_then(|id| terms.iter().find(|t| t.id == id)) {
         return Ok(last.clone());
+    }
+    if last_id.is_some() {
+        bail!("The terminal you used last is gone. Open one with `wain terminal new`, or name one. {}", listing(&terms));
     }
     let live: Vec<&Arc<Term>> = terms.iter().filter(|t| lock(&t.inner).running.is_some()).collect();
     match live.as_slice() {
@@ -2993,6 +3220,9 @@ fn describe(info: &TerminalInfo) -> String {
         Who::Agent => "  opened by you",
         Who::User => "  opened by the user",
     });
+    if info.background {
+        line.push_str("  background");
+    }
     if let Some(ended) = &info.ended {
         line.push_str(match ended.reason {
             EndReason::Exit => "  ended",
@@ -3364,8 +3594,8 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             };
             Ok(answer(text, serde_json::to_value(infos)?))
         }
-        TerminalAction::New { name } => {
-            let term = open(session, Who::Agent, name, None).await?;
+        TerminalAction::New { name, visible } => {
+            let term = open(session, Who::Agent, name, None, visible).await?;
             term.agent_touched();
             let info = term.info();
             Ok(answer(
@@ -3387,7 +3617,7 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             };
             Ok(answer(format!("{}\n{}", describe(&info), body), json!({ "terminal": info, "text": body })))
         }
-        TerminalAction::Run { terminal, command, new, name, wait_for, wait_exit, timeout_secs } => {
+        TerminalAction::Run { terminal, command, new, name, visible, wait_for, wait_exit, timeout_secs } => {
             may_type(session).await?;
             let command = command.trim().to_string();
             if command.is_empty() {
@@ -3397,17 +3627,26 @@ pub async fn agent(request: TerminalRequest) -> Result<Response> {
             if command.contains('\n') {
                 bail!("`run` takes one command line. Join commands with `&&` or `;`, or put them in a script.");
             }
+            // The one used last was closed (the idle sweep, or the reader):
+            // a fresh terminal, as `run` promises, never whichever other
+            // terminal happens to be live — often the reader's.
+            let last_gone = terminal.is_none() && last_used_gone(session);
             let term = match (new, terminal) {
-                (true, _) => open(session, Who::Agent, name, None).await?,
+                (true, _) => open(session, Who::Agent, name, None, visible).await?,
                 (false, Some(t)) => find(session, Some(&t))?,
                 (false, None) => match find(session, None) {
                     Ok(t) => t,
-                    Err(_) if shared(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
-                        open(session, Who::Agent, name, None).await?
+                    Err(_) if last_gone || shared(session).iter().all(|t| lock(&t.inner).running.is_none()) => {
+                        open(session, Who::Agent, name, None, visible).await?
                     }
                     Err(e) => return Err(e),
                 },
             };
+            // `--visible` on work already running names it for the user, the
+            // same takeover a reader's own attach makes (#425).
+            if visible {
+                term.show_to_user();
+            }
             term.agent_touched();
             let idle = |term: &Term| -> Result<()> {
                 not_a_password(term)?;

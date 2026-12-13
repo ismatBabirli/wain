@@ -34,7 +34,9 @@ export async function startSurveys(): Promise<void> {
     // Loaded only on a yes: it is ~300KB, parsed otherwise on every launch of a
     // build that sends nothing.
     if (!identity) return;
-    const posthog = (await import("posthog-js")).default;
+    // The survey renderer rides along: the SDK would fetch it as a remote
+    // <script>, which the CSP refuses.
+    const [{ default: posthog }] = await Promise.all([import("posthog-js"), import("posthog-js/dist/surveys")]);
 
     posthog.init(identity.key, {
       api_host: identity.host,
@@ -55,6 +57,7 @@ export async function startSurveys(): Promise<void> {
       capture_pageview: false,
       capture_pageleave: false,
       disable_session_recording: true,
+      disable_external_dependency_loading: true,
       loaded: (ph) => {
         // Rust has said yes, so an opt-out the SDK saved in an earlier run, when
         // the switch was off, is stale. Without this it drops every capture.

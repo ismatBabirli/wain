@@ -24,6 +24,10 @@ enum TerminalCommand {
     New {
         #[arg(long)]
         name: Option<String>,
+        /// The user explicitly asked for work to watch or use here: show it,
+        /// instead of holding it back as routine agent background.
+        #[arg(long)]
+        visible: bool,
     },
     /// Read a terminal: the screen as it stands, everything since you last
     /// read with --new, or the last N lines with --lines.
@@ -46,6 +50,11 @@ enum TerminalCommand {
         /// The new terminal's name, like "dev server".
         #[arg(long, requires = "new")]
         name: Option<String>,
+        /// The user explicitly asked for work to watch or use, like running
+        /// the app for them to try: show it, instead of holding it back as
+        /// routine agent background.
+        #[arg(long)]
+        visible: bool,
         /// Wait until this text appears, like "ready on".
         #[arg(long, value_name = "TEXT")]
         wait_for: Option<String>,
@@ -116,13 +125,14 @@ pub fn run(args: TerminalArgs) -> Result<(), String> {
         .ok_or("which session's terminals? Pass --session <id>, or run this from inside a Wain session.")?;
     let action = match args.command {
         TerminalCommand::Ls => TerminalAction::List,
-        TerminalCommand::New { name } => TerminalAction::New { name },
+        TerminalCommand::New { name, visible } => TerminalAction::New { name, visible },
         TerminalCommand::Read { terminal, new, lines } => TerminalAction::Read { terminal, new, lines },
-        TerminalCommand::Run { terminal, new, name, wait_for, wait_exit, timeout, command } => TerminalAction::Run {
+        TerminalCommand::Run { terminal, new, name, visible, wait_for, wait_exit, timeout, command } => TerminalAction::Run {
             terminal,
             command: command.join(" "),
             new,
             name,
+            visible,
             wait_for,
             wait_exit,
             timeout_secs: timeout,
@@ -181,6 +191,12 @@ mod tests {
         let cli = Cli::try_parse_from(["wain", "terminal", "key", "Ctrl+C", "--user-asked"]).unwrap();
         let Top::Terminal(args) = cli.command;
         assert!(matches!(args.command, TerminalCommand::Key { user_asked: true, ref keys, .. } if keys == &["Ctrl+C"]));
+        let cli = Cli::try_parse_from(["wain", "terminal", "run", "--new", "--visible", "npm", "run", "dev"]).unwrap();
+        let Top::Terminal(args) = cli.command;
+        assert!(matches!(args.command, TerminalCommand::Run { new: true, visible: true, .. }));
+        let cli = Cli::try_parse_from(["wain", "terminal", "new", "--visible"]).unwrap();
+        let Top::Terminal(args) = cli.command;
+        assert!(matches!(args.command, TerminalCommand::New { visible: true, .. }));
         let cli = Cli::try_parse_from(["wain", "terminal", "read", "dev server", "--new"]).unwrap();
         let Top::Terminal(args) = cli.command;
         assert!(matches!(args.command, TerminalCommand::Read { new: true, terminal: Some(ref t), .. } if t == "dev server"));

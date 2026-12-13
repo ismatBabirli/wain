@@ -60,6 +60,7 @@ const term = (sessionId: string): TerminalInfo =>
     end: LOGIN.length,
     integrated: false,
     private: true,
+    background: false,
   }) as TerminalInfo;
 
 const log = (what: string) => {

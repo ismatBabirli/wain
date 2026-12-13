@@ -715,15 +715,17 @@ fn prune(list: &mut Vec<Conn>) -> Vec<String> {
 /// `share_machines` answers and `machines_shared` carries: `{on, machines:
 /// [{id, name}]}`. A machine the list no longer names goes, kept rows and all.
 fn follow(parent: &str, sharing: &Value) {
-    let listed: Vec<(&str, &str)> = sharing["machines"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let Some(machines) = sharing["machines"].as_array() else { return };
+    let listed: Vec<(&str, &str)> = machines.iter()
         .filter_map(|m| Some((m["id"].as_str()?, m["name"].as_str().unwrap_or_default())))
         .collect();
     let mut dropped = Vec::new();
     {
         let mut list = conns();
+        // A share read for a parent since turned off cannot name this parent's machines.
+        if !list.iter().any(|c| c.saved.id == parent && c.via.is_none() && !c.saved.off) {
+            return;
+        }
         list.retain_mut(|conn| {
             let gone = conn.via.as_ref().is_some_and(|v| v.parent == parent && !listed.iter().any(|(m, _)| *m == v.machine));
             if gone {
@@ -764,6 +766,15 @@ pub async fn start(sink: Sink) {
     crate::network::start(sink.clone());
     let _ = SINK.set(sink);
     let saved = crate::machines::load().await;
+    let remembered = remembered_relays().await.unwrap_or_default();
+    let mut direct = std::collections::HashSet::new();
+    for id in std::iter::once(LOCAL).chain(saved.iter().filter(|s| !s.off).map(|s| s.id.as_str())) {
+        if let Some(identity) = saved_identity(id).await {
+            direct.insert(identity);
+        }
+    }
+    let mut parents: std::collections::HashSet<_> = saved.iter().filter(|s| !s.off).map(|s| s.id.clone()).collect();
+    parents.insert(LOCAL.into());
     {
         let mut list = conns();
         let this_mac = Saved {
@@ -782,6 +793,18 @@ pub async fn start(sink: Sink) {
         };
         list.push(Conn::new(this_mac));
         list.extend(saved.into_iter().map(Conn::new));
+        for relay in remembered.into_values().filter(|relay| parents.contains(&relay.parent)) {
+            let mut conn = Conn::relayed(&relay.parent, &relay.machine, &relay.name);
+            if relay.welcome.identity.as_ref().is_some_and(|id| direct.contains(id)) {
+                conn.twin = true;
+                conn.status = ServerStatus::Disconnected;
+                if let Some(task) = conn.task.take() {
+                    task.abort();
+                }
+            }
+            conn.met = Some(relay.welcome);
+            list.push(conn);
+        }
     }
     announce();
     tokio::spawn(watch_boats());
@@ -1147,6 +1170,9 @@ async fn run_relayed(id: String, via: Via) {
                     conn.live = Some((url, token));
                     conn.met = Some(welcome);
                 }
+                if let Err(error) = remember_relay(&id).await {
+                    eprintln!("[relayed cache write err] {error:#}");
+                }
                 serve(&id, ws).await;
                 set_status(&id, ServerStatus::Disconnected, Some("connection lost".into()));
             }
@@ -1171,16 +1197,24 @@ async fn is_twin(welcome: &Welcome) -> bool {
         .collect();
     for (id, met, live) in direct {
         // A server not connected yet still has the token it was saved with.
-        let kept = match id == LOCAL {
-            true => local_address().await.ok().map(|(_, token, _)| token),
-            false => crate::issues::credential(&credential_name(&id)).await,
-        };
-        let hashed = [live, kept].into_iter().flatten().map(|t| crate::serve::server_id(&t));
-        if met.into_iter().chain(hashed).any(|i| i == identity) {
+        if met.as_deref() == Some(identity)
+            || live.as_deref().is_some_and(|token| crate::serve::server_id(token) == identity)
+            || saved_identity(&id).await.as_deref() == Some(identity)
+        {
             return true;
         }
     }
     false
+}
+
+/// Identifies a known direct twin even before its connection opens.
+async fn saved_identity(id: &str) -> Option<String> {
+    let token = if id == LOCAL {
+        local_address().await.ok().map(|(_, token, _)| token)
+    } else {
+        crate::issues::credential(&credential_name(id)).await
+    };
+    token.map(|token| crate::serve::server_id(&token))
 }
 
 /// Puts away the relayed copies of a server this app was just admitted to
@@ -2583,15 +2617,73 @@ async fn cache_path(id: &str) -> Option<std::path::PathBuf> {
 }
 
 async fn forget_cache(id: &str) {
+    let _guard = SERVER_CACHE.lock().await;
+    if id.starts_with("via-") {
+        // A fresh share list can re-add a relay before the removal task runs.
+        if conns().iter().any(|c| c.saved.id == id) {
+            return;
+        }
+        if let Err(error) = edit_remembered_relays(|relays| relays.remove(id).is_some()).await {
+            eprintln!("[relayed cache removal err] {error:#}");
+        }
+    }
     if let Some(path) = cache_path(id).await {
         let _ = tokio::fs::remove_file(path).await;
     }
+}
+
+/// Only a relay that welcomed this app can restore its client connection.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct RememberedRelay {
+    parent: String,
+    machine: String,
+    name: String,
+    welcome: Welcome,
+}
+
+static SERVER_CACHE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn relay_cache_path() -> anyhow::Result<std::path::PathBuf> {
+    Ok(store::get_home_app_dir().await?.join("relayed.json"))
+}
+
+async fn remembered_relays() -> anyhow::Result<HashMap<String, RememberedRelay>> {
+    store::read_json(&relay_cache_path().await?).await
+}
+
+/// Rewrites the relay registry while the caller holds `SERVER_CACHE`.
+async fn edit_remembered_relays(edit: impl FnOnce(&mut HashMap<String, RememberedRelay>) -> bool) -> anyhow::Result<()> {
+    let mut relays = remembered_relays().await?;
+    if edit(&mut relays) {
+        store::write_atomic(&relay_cache_path().await?, serde_json::to_vec(&relays)?).await?;
+    }
+    Ok(())
+}
+
+/// Saves a relay's welcome, without adding it to the server's machine list.
+async fn remember_relay(id: &str) -> anyhow::Result<()> {
+    let _guard = SERVER_CACHE.lock().await;
+    let relay = conns().iter().find(|c| c.saved.id == id && !c.twin).and_then(|conn| {
+        let via = conn.via.as_ref()?;
+        Some(RememberedRelay { parent: via.parent.clone(), machine: via.machine.clone(), name: conn.saved.name.clone(), welcome: conn.met.clone()? })
+    });
+    if let Some(relay) = relay {
+        edit_remembered_relays(|relays| {
+            if relays.get(id) == Some(&relay) {
+                return false;
+            }
+            relays.insert(id.into(), relay);
+            true
+        }).await?;
+    }
+    Ok(())
 }
 
 /// Keeps `cache` as `server`'s last known lists. A server no longer on the
 /// list is refused, or a write racing its removal would bring the file back.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn save_server_cache(server: String, cache: Value) -> Result<(), String> {
+    let _guard = SERVER_CACHE.lock().await;
     if !conns().iter().any(|c| c.saved.id == server) {
         return Err(format!("no server named {server}"));
     }
@@ -2608,10 +2700,12 @@ pub async fn save_server_cache(server: String, cache: Value) -> Result<(), Strin
 /// list every cache would go.
 #[cfg_attr(feature = "desktop", tauri::command)]
 pub async fn server_caches() -> HashMap<String, Value> {
+    let _guard = SERVER_CACHE.lock().await;
     // A file that failed to read must not count as "all removed".
     let read = crate::machines::try_load().await;
     let prune = read.is_ok();
     let listed: Vec<String> = read.unwrap_or_default().into_iter().map(|s| s.id).collect();
+    let relays = remembered_relays().await;
     let mut out = HashMap::new();
     let Ok(dir) = store::app_subdir("server-cache").await else { return out };
     let Ok(mut entries) = tokio::fs::read_dir(&dir).await else { return out };
@@ -2620,7 +2714,13 @@ pub async fn server_caches() -> HashMap<String, Value> {
         let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else {
             continue;
         };
-        if prune && !listed.iter().any(|l| l == id) {
+        let orphan = match relays.as_ref().ok().and_then(|relays| relays.get(id)) {
+            Some(relay) => relay.parent != LOCAL && !listed.contains(&relay.parent),
+            // An older app cached rows before recording the route. Keep those
+            // until a live share can identify the relay again.
+            None => !id.starts_with("via-") && !listed.iter().any(|l| l == id),
+        };
+        if prune && orphan {
             let _ = tokio::fs::remove_file(&path).await;
             continue;
         }
@@ -3633,6 +3733,51 @@ mod tests {
         assert_eq!(id, relayed_id("4f2a", "3c749e49"));
         assert_ne!(id, relayed_id("4f2b", "3c749e49"));
         assert!(file_safe(&id) && !id.contains('/'));
+    }
+
+    /// A relay-only machine's kept list survives a restart: its cache is
+    /// pruned only once the parent it was remembered through is gone too.
+    #[test]
+    fn a_remembered_relays_cache_survives_until_its_parent_goes() {
+        const TEST: &str = "servers::tests::a_remembered_relays_cache_survives_until_its_parent_goes";
+        crate::tests::in_disposable_home(TEST, async {
+            let welcome = Welcome { identity: Some("fixture-identity".into()), ..Default::default() };
+            let kept = relayed_id(LOCAL, "shared-one");
+            let orphaned = relayed_id("gone-parent", "shared-two");
+            let legacy = relayed_id("gone-parent", "shared-three");
+            for id in [&kept, &orphaned, &legacy] {
+                let path = cache_path(id).await.unwrap();
+                tokio::fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+                tokio::fs::write(&path, "{}").await.unwrap();
+            }
+            edit_remembered_relays(|relays| {
+                relays.insert(kept.clone(), RememberedRelay {
+                    parent: LOCAL.into(), machine: "shared-one".into(), name: "One".into(), welcome: welcome.clone(),
+                });
+                relays.insert(orphaned.clone(), RememberedRelay {
+                    parent: "gone-parent".into(), machine: "shared-two".into(), name: "Two".into(), welcome,
+                });
+                true
+            }).await.unwrap();
+
+            let caches = server_caches().await;
+            assert!(caches.contains_key(&kept), "a relay through This Mac keeps its list");
+            assert!(caches.contains_key(&legacy), "a cache from before relay remembering is kept");
+            assert!(!caches.contains_key(&orphaned), "a relay whose parent is gone is pruned with its list");
+            assert!(cache_path(&orphaned).await.unwrap().exists() == false);
+
+            // Forgetting a relay that is back on the list keeps its entry.
+            let mut conn = Conn::relayed(LOCAL, "shared-one", "One");
+            conn.task.take().unwrap().abort();
+            let id = conn.saved.id.clone();
+            conns().push(conn);
+            forget_cache(&id).await;
+            assert!(remembered_relays().await.unwrap().contains_key(&id));
+            conns().retain(|c| c.saved.id != id);
+            forget_cache(&id).await;
+            assert!(!remembered_relays().await.unwrap().contains_key(&id));
+            assert!(cache_path(&id).await.unwrap().exists() == false);
+        });
     }
 
     #[tokio::test]

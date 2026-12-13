@@ -37,6 +37,7 @@ wain terminal stop
 | `--session <id>` | every verb | The session whose terminals to use. Defaults to the session running the command. |
 | `--json` | every verb | Answer as JSON instead of text. |
 | `--new` | `run` | Runs in a new terminal of the agent's own. |
+| `--visible` | `new`, `run` | The user explicitly asked for this work to watch or use, like running the app for them to try: shown, not held back as routine agent background. |
 | `--name <name>` | `new`, `run --new` | The new terminal's name, like "dev server". |
 | `--wait-for <text>` | `run` | Waits until this text appears, like "ready on". |
 | `--wait-exit` | `run` | Waits until the command ends. |
@@ -51,3 +52,4 @@ wain terminal stop
 - **The user's commands are theirs.** Stopping or ending what the user started, or sending it `Ctrl-C` or `Ctrl-D`, needs `--user-asked`.
 - **Secrets stay hidden.** `read` drops colours and replaces values from the [Vault](/cli/secrets#the-vault) and known token shapes, like `[secret GITHUB_TOKEN]`.
 - A command the agent runs shows in the chat, with its exit code once it ends. One the agent did not wait on is reported to it shortly after it ends.
+- A terminal the agent opens without `--visible` is routine background. Once the agent has read its output and it has sat idle for half a minute, Wain closes it, so short commands over many turns do not pile up idle tabs. It never closes a terminal the user opened or took over, never stops anything still running in one, and never closes one whose output the agent has not yet read.
