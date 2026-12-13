@@ -317,7 +317,7 @@ import {
   closePickTab,
   closePicksOn,
   closeTaskTab,
-  newestSession,
+  newPickTarget,
   openTaskTab,
   pickFilesKey,
   repickTab,
@@ -1886,7 +1886,9 @@ function App() {
   const offlineRepo = useCallback(
     (item: SessionIndexItem) => {
       void allServers; // re-made on every server change, so callers re-read
-      if (!shownOffline(serverOfPath(item.cwd))) return undefined;
+      // A stopped Boat or Cloud machine is down here too, though never drawn
+      // offline: it answers nothing until a send wakes it.
+      if (serverConnected(serverOfPath(item.cwd))) return undefined;
       return prRepoSlug(keptPrMark(item.projectPath, sessionBranch(item))?.url) ?? keptRepo(item);
     },
     [allServers],
@@ -1924,9 +1926,9 @@ function App() {
   const pullsPlan = pullsReads(
     pullsWanted.filter((key) => {
       const remote = projects.find((p) => p.path === key)?.remote;
-      return !remote || remote.startsWith("github.com/") || !shownOffline(serverOfPath(key)) || !!knownRepo(key);
+      return !remote || remote.startsWith("github.com/") || serverConnected(serverOfPath(key)) || !!knownRepo(key);
     }),
-    (key) => shownOffline(serverOfPath(key)),
+    (key) => !serverConnected(serverOfPath(key)),
     (key) => {
       const remote = projects.find((p) => p.path === key)?.remote;
       const task = sessionIndexItems.find((i) => i.projectPath === key && offlineRepo(i));
@@ -1940,7 +1942,10 @@ function App() {
   const pullsKeyList = pullsPlan.keys.join("\n");
   const pullsKeys = useMemo(() => (pullsKeyList ? pullsKeyList.split("\n") : []), [pullsKeyList]);
   // Machines holding a project whose repo nothing here can name, said once.
-  const pullsOffline = [...new Set(pullsPlan.unnamed.map((key) => serverName(serverOfPath(key))))];
+  // A stopped task machine is expected, not offline, so it goes unnamed.
+  const pullsOffline = [
+    ...new Set(pullsPlan.unnamed.map(serverOfPath).filter(shownOffline).map(serverName)),
+  ];
   // The repo the composer's `#` menu is listing pull requests from, while it is.
   const prMentionKey = useSyncExternalStore(subscribePrMentionKey, readPrMentionKey);
   const listedKeys = useMemo(
@@ -2234,9 +2239,15 @@ function App() {
   const pullsErrors = pullsSearch
     ? prSearch.error?.kind === "other" ? [{ name: "GitHub search", error: prSearch.error }] : []
     : pullsKeys.flatMap((key) => {
+        // A machine that dropped since its read failed is the offline line's
+        // business, never a red row.
+        if (!serverConnected(serverOfPath(key))) return [];
         const error = prMarks.errorFor(key);
-        const name = projects.find((p) => p.path === key)?.name ?? slugOf(key) ?? key.split("/").pop() ?? key;
-        return error?.kind === "other" ? [{ name, error }] : [];
+        const project = projects.find((p) => p.path === key);
+        const name = project?.name ?? slugOf(key) ?? key.split("/").pop() ?? key;
+        const remote = project?.remote?.startsWith("github.com/") ? project.remote : undefined;
+        const repo = (slugOf(key) ?? knownRepo(key) ?? remote)?.replace(/^github\.com\//i, "");
+        return error?.kind === "other" ? [{ name, repo, error }] : [];
       });
   const pullsLoaded =
     pullsSearch
@@ -5138,9 +5149,7 @@ function App() {
                       canDiff: botTasks.length > 0,
                       onPick: (id) => showPick(strip.bot, strip.owner, id),
                       onAdd: (kind) => {
-                        // The task last at work, which is most often the one
-                        // the reader came to look at.
-                        const target = newestSession(botTasks) ?? (kind === "files" ? strip.bot : null);
+                        const target = newPickTarget(kind, strip.bot, botTasks);
                         if (!target) return null;
                         const id = crypto.randomUUID();
                         setPickTabs((prev) => addPickTab(prev, strip.bot, { id, kind, target }));

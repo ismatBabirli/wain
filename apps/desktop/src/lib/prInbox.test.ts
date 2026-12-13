@@ -10,6 +10,7 @@ import {
   plainComment,
   prPrompt,
   sessionsForPr,
+  shownPullsErrors,
   unresolvedKeys,
   type InboxRow,
 } from "./prInbox";
@@ -350,5 +351,19 @@ describe("pullsReads", () => {
       keys: ["github:ghe.example.com/o/r"],
       unnamed: ["wain://box/b"],
     });
+  });
+});
+
+describe("shownPullsErrors", () => {
+  const missing = { name: "stale", repo: "Acme/Gone", error: { kind: "other" as const, detail: "GraphQL: Could not resolve to a Repository with the name 'Acme/Gone'. (repository)" } };
+  const limit = { name: "web", repo: "acme/web", error: { kind: "other" as const, detail: "API rate limit exceeded" } };
+
+  it("hides a repo that does not exist across every repo", () => {
+    expect(shownPullsErrors([missing, limit], null)).toEqual([limit]);
+  });
+
+  it("says it once that repo is the one picked, case aside", () => {
+    expect(shownPullsErrors([missing, limit], "acme/gone")).toEqual([missing, limit]);
+    expect(shownPullsErrors([missing], "acme/web")).toEqual([]);
   });
 });
