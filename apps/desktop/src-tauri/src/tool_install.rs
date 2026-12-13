@@ -74,7 +74,9 @@ pub fn gh_terminal_line() -> Option<String> {
 /// progress and the UAC prompt sits in front of the reader.
 #[cfg(windows)]
 pub fn gh_terminal_line() -> Option<String> {
-    Some(format!("winget install {}", winget_args("GitHub.cli").join(" ")))
+    // No winget, no line: the caller opens GitHub's page instead of a
+    // PowerShell console printing "winget is not recognized".
+    winget().map(|_| format!("winget install {}", winget_args("GitHub.cli").join(" ")))
 }
 
 #[cfg(target_os = "macos")]
