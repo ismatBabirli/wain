@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { configDefaults, defineConfig, type Plugin } from "vitest/config";
 import react from "@vitejs/plugin-react";
@@ -42,6 +43,38 @@ function fileIcons(): Plugin {
   return { name: "wain-file-icons", buildStart: stage };
 }
 
+/// `tauri dev` loads the page straight off this server, so Tauri puts no CSP
+/// on it at all. This gives the dev window the release's own policy as a
+/// `<meta>`, so a load the policy blocks fails in dev before it fails in a
+/// release. Read from tauri.conf.json, never restated; dev adds only its HMR
+/// socket and the hashes of the page's inline scripts.
+function devCsp(): Plugin {
+  const tauri = !!process.env.TAURI_ENV_PLATFORM;
+  return {
+    name: "wain-dev-csp",
+    apply: "serve",
+    transformIndexHtml: {
+      order: "post",
+      handler(html, ctx) {
+        if (!tauri || (ctx.path !== "/" && ctx.path !== "/index.html")) return html;
+        const conf = JSON.parse(readFileSync(url("./src-tauri/tauri.conf.json"), "utf8"));
+        const policy: Record<string, string> = { ...conf.app.security.csp };
+        const hashes = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(
+          ([, body]) => `'sha256-${createHash("sha256").update(body).digest("base64")}'`,
+        );
+        policy["script-src"] += ` ${hashes.join(" ")}`;
+        policy["connect-src"] += host ? ` ws://${host}:${devPort + 1}` : ` ws://localhost:${devPort}`;
+        const changelog = process.env.VITE_WAIN_CHANGELOG_URL;
+        if (changelog) policy["connect-src"] += ` ${new URL(changelog).origin}`;
+        const content = Object.entries(policy)
+          .map(([directive, sources]) => `${directive} ${sources}`)
+          .join("; ");
+        return html.replace("<head>", `<head>\n    <meta http-equiv="Content-Security-Policy" content="${content}" />`);
+      },
+    },
+  };
+}
+
 /// The branch this dev server was started on, for the dev badge to name.
 ///
 /// Read here rather than over the Tauri bridge so `define` can fold it to a
@@ -68,7 +101,7 @@ function devBranch(): string | null {
 
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss(), fileIcons()],
+  plugins: [react(), tailwindcss(), fileIcons(), devCsp()],
 
   define: { __DEV_BRANCH__: JSON.stringify(devBranch()) },
 

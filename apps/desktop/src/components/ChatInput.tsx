@@ -1098,6 +1098,7 @@ export default function ChatInput({
                 onPick={pickSession}
                 onHover={setActiveIndex}
                 bare={isNewTask}
+                faces={!!bots}
               />
             ) : (
               <SlashCommandMenu
