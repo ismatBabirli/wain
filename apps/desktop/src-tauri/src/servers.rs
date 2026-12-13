@@ -849,20 +849,35 @@ fn set(id: &str, status: ServerStatus, stage: Option<ssh::Stage>, error: Option<
 /// How long a parked row waits before its loop starts again. A server that
 /// comes back on its own is reconnected to without the reader pressing
 /// connect; a server that is gone costs one attempt a [`REPARK`].
-const REPARK: Duration = Duration::from_secs(30);
+const REPARK: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(30) };
 
 /// [`run`], supervised: `run` returning used to park the row for good, until
 /// the reader said connect again. Now a row still on the list and turned on
 /// starts again after [`REPARK`]. A row removed, turned off, or marked a
 /// twin (its task cleared) ends the loop for good.
 async fn supervise(id: String) {
+    let again_id = id.clone();
+    supervise_loop(move || run(id.clone()), move || wants_again(&again_id), REPARK).await;
+}
+
+/// Whether a returned loop starts again: the row is still on the list,
+/// turned on, and its task not cleared (a twin's is).
+fn wants_again(id: &str) -> bool {
+    conns().iter().find(|c| c.saved.id == id).is_some_and(|c| !c.saved.off && c.task.is_some())
+}
+
+/// Runs `once` until `again` says stop, waiting `delay` between runs.
+async fn supervise_loop<F, Fut>(mut once: F, again: impl Fn() -> bool, delay: Duration)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     loop {
-        run(id.clone()).await;
-        let again = conns().iter().find(|c| c.saved.id == id).is_some_and(|c| !c.saved.off && c.task.is_some());
-        if !again {
+        once().await;
+        if !again() {
             return;
         }
-        tokio::time::sleep(REPARK).await;
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -3618,6 +3633,60 @@ mod tests {
         assert_eq!(id, relayed_id("4f2a", "3c749e49"));
         assert_ne!(id, relayed_id("4f2b", "3c749e49"));
         assert!(file_safe(&id) && !id.contains('/'));
+    }
+
+    #[tokio::test]
+    async fn a_returned_loop_starts_again_until_its_row_says_stop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let counting = runs.clone();
+        let watching = runs.clone();
+        supervise_loop(
+            move || {
+                counting.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(())
+            },
+            move || watching.load(Ordering::SeqCst) < 3,
+            Duration::from_millis(1),
+        )
+        .await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "a parked loop restarted on its own, then stopped");
+    }
+
+    #[tokio::test]
+    async fn a_row_wants_again_only_while_on_and_holding_its_task() {
+        let id = format!("again-{}", uuid::Uuid::new_v4().simple());
+        let saved = Saved {
+            id: id.clone(),
+            name: "Again".into(),
+            url: String::new(),
+            ssh: None,
+            off: true,
+            beta: false,
+            ignored: None,
+            boat: None,
+            cloud: None,
+            cloud_machine: None,
+            os: None,
+            unknown: Default::default(),
+        };
+        let mut conn = Conn::new(saved);
+        assert!(conn.task.is_none(), "made off, so no loop");
+        conns().push(conn);
+        assert!(!wants_again(&id), "turned off");
+        {
+            let mut list = conns();
+            let conn = list.iter_mut().find(|c| c.saved.id == id).unwrap();
+            conn.saved.off = false;
+            conn.restart();
+        }
+        assert!(wants_again(&id), "on, with its loop running");
+        if let Some(task) = conns().iter_mut().find(|c| c.saved.id == id).and_then(|c| c.task.take()) {
+            task.abort();
+        }
+        assert!(!wants_again(&id), "its task cleared");
+        conns().retain(|c| c.saved.id != id);
+        assert!(!wants_again(&id), "the row is gone");
     }
 
     #[tokio::test]
