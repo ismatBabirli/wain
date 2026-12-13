@@ -76,6 +76,7 @@ pub mod files;
 pub mod git;
 pub mod cleanup;
 pub mod github;
+pub mod tool_install;
 pub mod idle;
 #[path = "harness/harness.rs"]
 pub mod harness;
@@ -1916,6 +1917,7 @@ pub fn run() {
             accounts::run_agent_login,
             agent_updates::update_agent_in_terminal,
             agent_updates::install_agent_in_terminal,
+            github::install_gh_in_terminal,
             transcription::transcription_status,
             transcription::recorder::select_transcription_device,
             transcription::recorder::set_transcription_mute,

@@ -2834,6 +2834,7 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         mark_pr_ready(cwd: String, number: u64) => github::mark_pr_ready(cwd, number).await;
         recheck_gh() => ok(github::recheck_gh().await);
         install_gh() => github::install_gh().await;
+        ensure_git() => crate::tool_install::ensure_git().await;
         merge_access(cwd: String) => ok(github::merge_access(cwd).await);
         get_integrations() => ok(issues::get_integrations().await);
         github_repo(cwd: String) => ok(issues::github_repo(cwd).await);
