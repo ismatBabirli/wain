@@ -50,6 +50,8 @@ class TerminalTest {
         assertTrue(bare.isEnded)
         assertFalse(bare.isPrivate)
         assertTrue("a Cloud sign-in's terminal", info("""{"id":"t3","sessionId":"s","private":true}""").isPrivate)
+        assertFalse("absent on an older server reads as shown", bare.background)
+        assertTrue("routine agent work (#425)", info("""{"id":"t4","sessionId":"s","openedBy":"agent","background":true}""").background)
     }
 
     @Test fun theBarSaysWhatMattersMost() {
