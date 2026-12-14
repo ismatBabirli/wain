@@ -168,6 +168,11 @@ struct Tab {
     /// Woken and not yet finished loading, so a verb waits for the page
     /// even when the pane started the wake.
     waking: bool,
+    /// Restored from a strip written while this tab was still loading, so
+    /// the app may have died on this page: `wake` leaves it discarded until
+    /// the reader or an agent picks the tab (`activate` clears this), which
+    /// is what stops a crash-loop at launch (#531).
+    held: bool,
     /// Closed by the reader or the session going. A close landing while the
     /// tab is mid-discard or mid-wake has no browser to act on, so the
     /// callbacks read this instead: `on_before_close` drops the entry rather
@@ -705,6 +710,14 @@ wrap_app! {
             let is_browser = process_type.map(|p| p.to_string().is_empty()).unwrap_or(true);
             let Some(command_line) = command_line.filter(|_| is_browser) else { return };
             command_line.append_switch(Some(&CefString::from("disable-backgrounding-occluded-windows")));
+            // FedCM's account chooser is Chrome UI code: in an Alloy browser
+            // it dereferences a null tab interface and takes the app down
+            // (#531). No sign-in dialog can be drawn here anyway, so the
+            // feature stays off and `credentials.get({identity})` fails.
+            command_line.append_switch_with_value(
+                Some(&CefString::from("disable-features")),
+                Some(&CefString::from("FedCM,FedCm")),
+            );
             #[cfg(target_os = "macos")]
             if cfg!(debug_assertions) {
                 command_line.append_switch(Some(&CefString::from("use-mock-keychain")));
@@ -772,6 +785,7 @@ fn restore(session: &str) {
         return;
     }
     let Some(strip) = history::read_strip(session) else { return };
+    let mut held: Vec<bool> = Vec::with_capacity(strip.tabs.len());
     let ids: Vec<i32> = {
         let mut tabs = TABS.lock().unwrap();
         strip
@@ -779,6 +793,7 @@ fn restore(session: &str) {
             .into_iter()
             .map(|saved| {
                 let id = NEXT_TAB.fetch_add(1, Ordering::SeqCst);
+                held.push(saved.loading);
                 tabs.push(Tab {
                     id,
                     session: session.to_string(),
@@ -799,6 +814,7 @@ fn restore(session: &str) {
                     discarded: true,
                     opener: None,
                     waking: false,
+                    held: saved.loading,
                     closing: false,
                 });
                 id
@@ -806,8 +822,23 @@ fn restore(session: &str) {
             .collect()
     };
     if active_id(session).is_none() {
-        set_active(session, strip.active.and_then(|i| ids.get(i)).or(ids.last()).copied());
+        set_active(session, restore_active(&ids, &held, strip.active));
     }
+}
+
+/// Which restored tab starts active: the saved one, unless it was loading
+/// when the strip was written — a held tab is never woken by presentation
+/// (`wake`), so activating it would only draw an empty pane. The first
+/// unheld tab stands in; none, when every tab was loading.
+fn restore_active(ids: &[i32], held: &[bool], saved: Option<usize>) -> Option<i32> {
+    if let Some(i) = saved {
+        if !held.get(i).copied().unwrap_or(true) {
+            if let Some(id) = ids.get(i) {
+                return Some(*id);
+            }
+        }
+    }
+    ids.iter().zip(held).find(|(_, h)| !**h).map(|(id, _)| *id)
 }
 
 /// Queues the session's strip for disk. Tabs on their way out are left off,
@@ -820,7 +851,12 @@ fn remember(session: &str) {
         active: mine.iter().position(|t| Some(t.id) == active),
         tabs: mine
             .iter()
-            .map(|t| history::SavedTab { url: t.url.clone(), title: t.title.clone(), favicon: t.favicon.clone() })
+            .map(|t| history::SavedTab {
+                url: t.url.clone(),
+                title: t.title.clone(),
+                favicon: t.favicon.clone(),
+                loading: t.loading,
+            })
             .collect(),
     };
     drop(tabs);
@@ -1200,6 +1236,11 @@ fn wake(id: i32) {
     let target = {
         let mut tabs = TABS.lock().unwrap();
         let Some(t) = tabs.iter_mut().find(|t| t.id == id && t.discarded && t.browser.is_none()) else { return };
+        // A held tab reloads only on a pick (`activate` clears `held`); the
+        // launch presentation waking it is the crash-loop #531 closes.
+        if t.held {
+            return;
+        }
         t.discarded = false;
         t.waking = true;
         t.loading = true;
@@ -1431,8 +1472,49 @@ wrap_client! {
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
             Some(WainKeyboard::new())
         }
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(WainPermission::new())
+        }
         fn focus_handler(&self) -> Option<FocusHandler> {
             Some(WainFocus::new(self.session.clone()))
+        }
+    }
+}
+
+// Every page permission request is denied, with no prompt (#531): Wain has
+// no UI to answer one, and leaving the handler out let requests hang
+// unanswered (a `Notification.requestPermission` that never resolved).
+// FedCM never reaches this handler — its chooser is Chromium-internal —
+// which is why the feature itself is disabled on the command line above.
+wrap_permission_handler! {
+    struct WainPermission;
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _requesting_origin: Option<&CefString>,
+            _requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(cb) = callback {
+                cb.cancel();
+            }
+            1
+        }
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            _requesting_origin: Option<&CefString>,
+            _requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(cb) = callback {
+                cb.cont(PermissionRequestResult::DENY);
+            }
+            1
         }
     }
 }
@@ -1510,6 +1592,7 @@ wrap_life_span_handler! {
                         discarded: false,
                         opener: self.opener,
                         waking: false,
+                        held: false,
                         closing: false,
                     });
                     None
@@ -2634,6 +2717,11 @@ pub(crate) fn activate(session_id: String, id: i32, focus: bool) -> Result<(), S
         }
         let focus = focus || browser_holds_focus(&session_id);
         set_active(&session_id, Some(id));
+        // Picking the tab is the reader (or agent) asking for its page, held
+        // or not: only the launch presentation must not reload it (#531).
+        if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.id == id) {
+            t.held = false;
+        }
         apply_layout();
         // Never into a recorded tab, or the reader's keys land in the film.
         let focus = focus && automation::parked(id).is_none();
@@ -2682,7 +2770,7 @@ fn move_among<T>(v: &mut Vec<T>, from: usize, to: usize, mine: impl Fn(&T) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::move_among;
+    use super::{move_among, restore_active};
 
     #[test]
     fn moves_within_one_session_only() {
@@ -2698,6 +2786,23 @@ mod tests {
         let mut solo = vec!["a1"];
         move_among(&mut solo, 0, 0, a);
         assert_eq!(solo, ["a1"]);
+    }
+
+    #[test]
+    fn a_held_tab_never_starts_active() {
+        let ids = [10, 11, 12];
+        // The saved active tab was loading at the last write: held, and the
+        // first unheld tab stands in.
+        assert_eq!(restore_active(&ids, &[false, true, false], Some(1)), Some(10));
+        // An unheld saved tab stays active.
+        assert_eq!(restore_active(&ids, &[true, false, true], Some(1)), Some(11));
+        // Every tab loading: no active tab, so presentation wakes nothing.
+        assert_eq!(restore_active(&ids, &[true, true, true], Some(0)), None);
+        assert_eq!(restore_active(&ids, &[true, true, true], None), None);
+        // No saved active: the first unheld tab.
+        assert_eq!(restore_active(&ids, &[true, false, false], None), Some(11));
+        // A saved index past the end falls back the same way.
+        assert_eq!(restore_active(&ids, &[true, false, false], Some(9)), Some(11));
     }
 }
 

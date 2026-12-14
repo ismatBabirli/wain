@@ -794,6 +794,10 @@ async fn launch(session: &str, browser: &download::Browser, sandboxed: bool) -> 
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg(format!("--window-size={},{}", WINDOW.0, WINDOW.1))
         .args(["--no-first-run", "--no-default-browser-check", "--mute-audio"])
+        // FedCM's chooser dereferences a null tab interface in embedded
+        // Chromium and kills the process (#531); no dialog can be answered
+        // here either, so the feature stays off, as in the CEF browser.
+        .arg("--disable-features=FedCM,FedCm")
         // The cookie key in a plain file. Otherwise Chromium asks the keyring
         // for it before any request goes out, and on a server with a session
         // bus that starts gnome-keyring's unlock prompt, which nobody answers:
