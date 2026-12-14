@@ -66,13 +66,6 @@ fn expired(cookie: &Value, now_secs: f64) -> bool {
     cookie["expires"].as_f64().is_some_and(|e| e > 0.0 && e < now_secs)
 }
 
-/// Whether `cookie` carries a real expiry, as opposed to a session cookie's
-/// none (CDP and CEF both answer those with `expires: -1`).
-#[cfg_attr(not(feature = "cef"), allow(dead_code))]
-pub(crate) fn persistent(cookie: &Value) -> bool {
-    cookie["expires"].as_f64().is_some_and(|e| e > 0.0)
-}
-
 /// Google's rotating sign-in family: short-lived cookies the site reissues
 /// while a session browses, sometimes landing under a new partition key.
 /// A rotation in flight at a diff reads as the old copy gone, so these are
@@ -204,8 +197,9 @@ pub(crate) struct Merged {
 /// late never brings back a login a reader removed. Rotating cookies are
 /// never tombstoned and never overwrite a live entry with an expired copy;
 /// a rotating set also drops same-name copies left under other partitions.
-/// Expired live cookies are dropped on the way; tombstones stay until a
-/// login replaces them.
+/// Expired live cookies are dropped on the way, as is a tombstone past the
+/// expiry it carried; a tombstone with no expiry — a session cookie's
+/// sign-out — stays until a login replaces it.
 pub(crate) fn merge_in(path: &Path, sets: &[(u64, Value)], removed_cookies: &[Value], removed_at: u64) -> std::io::Result<Merged> {
     let _one = JAR.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
@@ -238,7 +232,10 @@ pub(crate) fn merge_in(path: &Path, sets: &[(u64, Value)], removed_cookies: &[Va
         jar.insert(k, (now, cookie.clone()));
         applied.set.push(cookie.clone());
     }
-    let mut cookies: Vec<(u64, Value)> = jar.into_values().filter(|(_, c)| removed(c) || !expired(c, now_secs)).collect();
+    let mut cookies: Vec<(u64, Value)> = jar
+        .into_values()
+        .filter(|(_, c)| !expired(c, now_secs) || (removed(c) && c.get("expires").is_none()))
+        .collect();
     cookies.sort_by_key(|(_, c)| key(c));
     let count = cookies.iter().filter(|(_, c)| !removed(c)).count();
     let file = json!({ "cookies": cookies.into_iter().map(|(saved, cookie)| json!({ "saved": saved, "cookie": cookie })).collect::<Vec<_>>() });
@@ -362,7 +359,13 @@ pub(super) async fn all_stable(session: &str) -> Result<Vec<Value>, String> {
 /// baseline, or every cookie it holds would read as its browsing's work.
 pub(super) async fn merge_on_close(session: &str, cookies: &[Value]) {
     let Some(before) = take_baseline(session) else { return };
-    let changes = changes(&before, cookies);
+    let mut changes = changes(&before, cookies);
+    // Browsing changes include this session's dev-server cookies, which are
+    // its own: cookies ignore ports, so sharing them would sign every other
+    // session in as this one's dev app. A reader's drive keeps what it
+    // changed unfiltered, as before; an agent's browsing does not.
+    changes.set.retain(shared);
+    changes.removed.retain(shared);
     if changes.is_empty() {
         return;
     }

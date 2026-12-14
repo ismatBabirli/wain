@@ -6,8 +6,9 @@
 //! reads the session's cookies (`browser_login_begin`), Done reads them again
 //! and keeps what changed (`browser_login_done`): in the jar, and in every
 //! profile open now. A profile closing merges what browsing refreshed back
-//! the same way (#529, `merge_closed` at context removal), newest creation
-//! winning over the jar's saved stamp. A profile opening later takes what
+//! the same way (#529, `merge_closed` at context removal), diffed against
+//! the cookies it held when it last took the jar (`BASELINE`). A profile
+//! opening later takes what
 //! the jar learned since it last looked (`load`), told by the jar's own
 //! clock in a mark beside its cookies, so a cookie a session rotated after a
 //! login is never set back to the jar's older copy.
@@ -29,6 +30,22 @@ use crate::headless::logins::{self as jar, Changes};
 
 /// Each session's cookies at its Log in, until its Done.
 static BEFORE: Mutex<BTreeMap<String, Vec<Value>>> = Mutex::new(BTreeMap::new());
+
+/// Each open profile's cookies as it last took the jar (at open, at a
+/// spread, at its own Done): what its close diffs against, so only what
+/// browsing changed merges back. A cookie the jar set into the profile
+/// carries the set's time as its creation, so creation alone cannot tell a
+/// rotation from a load — the baseline can.
+static BASELINE: Mutex<BTreeMap<String, Vec<Value>>> = Mutex::new(BTreeMap::new());
+
+/// Records `session`'s cookies as they stand, for its close merge.
+fn capture_baseline(session: String, ctx: RequestContext) {
+    tauri::async_runtime::spawn(async move {
+        if let Ok(cookies) = all(ctx).await {
+            BASELINE.lock().unwrap().insert(session, cookies.iter().map(|c| jar::param(c)).collect());
+        }
+    });
+}
 
 static SEEDED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
@@ -192,6 +209,9 @@ pub(super) fn load(session: &str, ctx: &RequestContext) {
         let _ = std::fs::create_dir_all(super::browser_dir().join(session));
         mark_seen(session, newest);
     }
+    // What the profile starts with, load applied: its close merges only
+    // what browsing changed since.
+    capture_baseline(session.to_string(), ctx.clone());
 }
 
 /// Hands what the jar just kept, at `at`, to every profile open now but
@@ -203,10 +223,17 @@ fn spread(from: Option<String>, changes: Changes, at: u64) -> Result<(), String>
         let open: Vec<(String, RequestContext)> =
             super::CONTEXTS.lock().unwrap().iter().flatten().map(|(s, c)| (s.clone(), c.clone())).collect();
         for (session, ctx) in open {
-            if from.as_deref() != Some(session.as_str()) {
+            let own = from.as_deref() == Some(session.as_str());
+            if !own {
                 apply(&ctx, &changes);
             }
             mark_seen(&session, at);
+            // A recipient's baseline moves with what it just took, or its
+            // close would merge the spread back as its own browsing's work.
+            // The source profile's baseline is set by its own Done instead.
+            if !own {
+                capture_baseline(session.clone(), ctx);
+            }
         }
     })
 }
@@ -261,33 +288,31 @@ pub async fn browser_login_done(session_id: String) -> Result<(), String> {
     let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
     let merged =
         jar::merge_in(&jar::app_jar_path(), &sets, &changes.removed, u64::MAX).map_err(|e| format!("could not keep the login: {e}"))?;
+    BASELINE.lock().unwrap().insert(session_id.clone(), after.iter().map(|c| jar::param(c)).collect());
     spread(Some(session_id), merged.applied, merged.at)
 }
 
 /// Merges a closing profile's refreshed cookies back into the jar (#529):
-/// a cookie whose creation is newer than the jar's saved copy of it wins,
-/// and a persistent jar cookie this profile had taken but no longer holds
-/// reads as removed there, at the profile's own jar clock — so a sign-out
-/// made by browsing, with no card, still sticks. Spawns its own task: the
-/// caller is the main thread, taking the context out of the map.
+/// what browsing changed since the profile last took the jar, against its
+/// recorded baseline. Untouched copies — jar-loaded ones carry the load's
+/// time as their creation — are not merged, so a closing profile never
+/// spreads its older copies over another profile's newer rotations, and a
+/// sign-out made by browsing, with no card, still sticks. Nothing without
+/// a baseline. Spawns its own task: the caller is the main thread, taking
+/// the context out of the map.
 pub(super) fn merge_closed(session: String, ctx: RequestContext) {
     tauri::async_runtime::spawn(async move {
+        let Some(before) = BASELINE.lock().unwrap().remove(&session) else { return };
         let Ok(cookies) = all(ctx).await else { return };
         seeded().await;
-        let path = jar::app_jar_path();
-        let seen_at = seen(&session);
-        let present: std::collections::HashSet<jar::Key> = cookies.iter().map(|c| jar::key(&jar::param(c))).collect();
-        let removed: Vec<Value> = jar::read_jar(&path)
-            .into_iter()
-            .filter(|(saved, c)| !jar::removed(c) && *saved <= seen_at && jar::persistent(c) && !present.contains(&jar::key(c)))
-            .map(|(_, c)| c)
-            .collect();
-        let sets: Vec<(u64, Value)> = cookies
-            .iter()
-            .map(|c| ((c["creation"].as_f64().unwrap_or(0.0) * 1000.0) as u64, jar::param(c)))
-            .filter(|(_, c)| jar::shared(c))
-            .collect();
-        match jar::merge_in(&path, &sets, &removed, seen_at) {
+        let mut changes = jar::changes(&before, &cookies);
+        changes.set.retain(jar::shared);
+        changes.removed.retain(jar::shared);
+        if changes.is_empty() {
+            return;
+        }
+        let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
+        match jar::merge_in(&jar::app_jar_path(), &sets, &changes.removed, u64::MAX) {
             Ok(merged) => {
                 if !merged.applied.is_empty() {
                     let _ = spread(Some(session), merged.applied, merged.at);
