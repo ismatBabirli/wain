@@ -228,10 +228,11 @@ pub(crate) fn merge_in_at(
             continue;
         }
         let k = key(cookie);
-        // A live jar copy unlike the one being removed is a login saved
-        // since this session launched (or a different account's): losing
-        // this cookie must not erase it.
-        if jar.get(&k).is_some_and(|(at, c)| *at > removed_at || (!removed(c) && c["value"] != cookie["value"])) {
+        // On a close merge, a live jar copy unlike the one being removed is
+        // a login saved since this session launched (or a different
+        // account's): losing this cookie must not erase it. A drive's
+        // sign-out always tombstones: the reader just made it.
+        if jar.get(&k).is_some_and(|(at, c)| *at > removed_at || (by_expiry && !removed(c) && c["value"] != cookie["value"])) {
             continue;
         }
         jar.insert(k, (now, tombstone(cookie, now_secs)));
@@ -530,6 +531,9 @@ pub(super) async fn push(from: &str, changes: &Changes) {
     }
     for session in super::running().into_iter().filter(|s| s != from) {
         set(&session, &all).await;
+        // Its baseline moves by what it was sent, or its close would merge
+        // the pushed login back as its own browsing's work.
+        advance_baseline(&session, changes);
     }
 }
 
@@ -718,6 +722,19 @@ mod tests {
         // for close merges racing each other.
         keep_in(&jar, &Changes { set: vec![lasting("token", "account-b")], removed: vec![] }).unwrap();
         assert_eq!(saved_cookie(&jar, "token").unwrap().1["value"], "account-b");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_drives_sign_out_tombstones_even_when_its_copy_differs_from_the_jars() {
+        let (dir, jar) = temp_jar();
+        keep_in(&jar, &Changes { set: vec![lasting("sid", "jar-copy")], removed: vec![] }).unwrap();
+        // The session's own browsing refreshed its copy, then the reader
+        // signed out on a card: the drive's removal tombstones regardless of
+        // the value, unlike a close merge.
+        keep_in(&jar, &Changes { set: vec![], removed: vec![lasting("sid", "refreshed-copy")] }).unwrap();
+        let (_, kept) = saved_cookie(&jar, "sid").unwrap();
+        assert_eq!(kept["removed"], true);
         let _ = std::fs::remove_dir_all(dir);
     }
 

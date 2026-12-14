@@ -166,15 +166,35 @@ wrap_cookie_visitor! {
 /// what closes the channel. A read cut short is an error, never a short list:
 /// read at Done, every missing cookie would look like a sign-out.
 async fn all(ctx: RequestContext) -> Result<Vec<Value>, String> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (visiting, mut rx) = start_read(ctx)?;
+    if !visiting.await.unwrap_or(false) {
+        return Err("Chromium could not read the cookies".into());
+    }
+    collect(rx).await
+}
+
+/// Starts a cookie read on the main thread and answers its visiting flag and
+/// the stream it delivers on. Split from [`all`] so `load` can queue the
+/// read ahead of the sets it applies right after, still on the main thread:
+/// the cookie manager answers in the order it was called, so the read sees
+/// the profile as it stood before those sets.
+fn start_read(
+    ctx: RequestContext,
+) -> Result<
+    (tokio::sync::oneshot::Receiver<bool>, tokio::sync::mpsc::UnboundedReceiver<Value>),
+    String,
+> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (started, visiting) = tokio::sync::oneshot::channel();
     super::on_main(move || {
         let visiting = ctx.cookie_manager(None).is_some_and(|m| m.visit_all_cookies(Some(&mut Collect::new(tx))) == 1);
         let _ = started.send(visiting);
     })?;
-    if !visiting.await.unwrap_or(false) {
-        return Err("Chromium could not read the cookies".into());
-    }
+    Ok((visiting, rx))
+}
+
+/// Drains a started cookie read, bounded.
+async fn collect(mut rx: tokio::sync::mpsc::UnboundedReceiver<Value>) -> Result<Vec<Value>, String> {
     let mut cookies = Vec::new();
     let read = async {
         while let Some(cookie) = rx.recv().await {
@@ -200,47 +220,61 @@ fn apply(ctx: &RequestContext, changes: &Changes) {
 }
 
 /// A session's profile opening (`context_for`): what the jar learned since
-/// it last looked, applied in a task of its own. The profile's own cookies
-/// are read first and a jar copy is dropped where the profile already holds
-/// a persistent copy with a later expiry — a fresher rotation of its own
-/// that never merged (the app quit before its close, say) must not be set
-/// back to the jar's older one. The baseline its close diffs against is
-/// taken from that same read, with what was applied folded in.
+/// it last looked, applied on the main thread ahead of the first page, as
+/// before. A read of the profile's own cookies is queued just before those
+/// sets, so it answers what the profile held before them; in a follow-up
+/// task, any jar copy the read shows the profile already beating on expiry
+/// — a fresher rotation of its own that never merged, the app having quit
+/// before its close — is set back to the profile's copy, and the baseline
+/// the close diffs against is taken from that read with what was applied
+/// (and not corrected) folded in.
 pub(super) fn load(session: &str, ctx: &RequestContext) {
+    let seen_before = seen(session);
+    let (changes, newest) = jar::since(&jar::app_jar_path(), seen_before);
+    let reading = start_read(ctx.clone());
+    if !changes.is_empty() {
+        apply(ctx, &changes);
+    }
+    if newest > seen_before {
+        // A new profile's directory is not there until Chromium writes it, and
+        // a lost mark would set the whole jar over the profile next time.
+        let _ = std::fs::create_dir_all(super::browser_dir().join(session));
+        mark_seen(session, newest);
+    }
     let ctx = ctx.clone();
     let session = session.to_string();
     tauri::async_runtime::spawn(async move {
-        let seen_before = seen(&session);
-        let held = all(ctx.clone()).await;
-        let (mut changes, newest) = jar::since(&jar::app_jar_path(), seen_before);
-        if let Ok(held) = &held {
-            let held_expiry: std::collections::HashMap<jar::Key, f64> = held
+        let Ok((visiting, rx)) = reading else { return };
+        if !visiting.await.unwrap_or(false) {
+            return;
+        }
+        let Ok(held) = collect(rx).await else { return };
+        let held_expiry: std::collections::HashMap<jar::Key, f64> = held
+            .iter()
+            .filter_map(|c| Some((jar::key(&jar::param(c)), c["expires"].as_f64().filter(|e| *e > 0.0)?)))
+            .collect();
+        let beaten = |c: &Value| {
+            matches!((held_expiry.get(&jar::key(c)), c["expires"].as_f64()), (Some(h), Some(i)) if *h > i)
+        };
+        let beaten_sets: Vec<Value> = changes.set.iter().filter(|c| beaten(c)).cloned().collect();
+        if !beaten_sets.is_empty() {
+            // Set the profile's own fresher copies back over the jar's.
+            let restore: Vec<Value> = held
                 .iter()
-                .filter_map(|c| Some((jar::key(&jar::param(c)), c["expires"].as_f64().filter(|e| *e > 0.0)?)))
+                .filter(|c| beaten_sets.iter().any(|s| jar::key(s) == jar::key(&jar::param(c))))
+                .map(jar::param)
                 .collect();
-            changes.set.retain(|c| !matches!((held_expiry.get(&jar::key(c)), c["expires"].as_f64()), (Some(h), Some(i)) if *h > i));
-        }
-        if !changes.is_empty() {
+            let correction = Changes { set: restore, removed: Vec::new() };
             let ctx = ctx.clone();
-            let to_apply = changes.clone();
-            let _ = super::on_main(move || apply(&ctx, &to_apply));
+            let _ = super::on_main(move || apply(&ctx, &correction));
         }
-        if newest > seen_before {
-            // A new profile's directory is not there until Chromium writes it, and
-            // a lost mark would set the whole jar over the profile next time.
-            let _ = std::fs::create_dir_all(super::browser_dir().join(&session));
-            mark_seen(&session, newest);
-        }
-        // What the profile starts with: what it held, with what was applied
-        // folded in and what was removed taken out.
-        if let Ok(held) = held {
-            let mut base: Vec<Value> = held.iter().map(|c| jar::param(c)).collect();
-            let gone: std::collections::HashSet<jar::Key> =
-                changes.removed.iter().chain(changes.set.iter()).map(jar::key).collect();
-            base.retain(|c| !gone.contains(&jar::key(c)));
-            base.extend(changes.set.iter().cloned());
-            BASELINE.lock().unwrap().insert(session, base);
-        }
+        let kept_sets: Vec<Value> = changes.set.iter().filter(|c| !beaten(c)).cloned().collect();
+        let mut base: Vec<Value> = held.iter().map(|c| jar::param(c)).collect();
+        let gone: std::collections::HashSet<jar::Key> =
+            changes.removed.iter().chain(kept_sets.iter()).map(jar::key).collect();
+        base.retain(|c| !gone.contains(&jar::key(c)));
+        base.extend(kept_sets);
+        BASELINE.lock().unwrap().insert(session, base);
     });
 }
 
