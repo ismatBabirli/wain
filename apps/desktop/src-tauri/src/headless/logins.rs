@@ -202,6 +202,20 @@ pub(crate) struct Merged {
 /// expiry it carried; a tombstone with no expiry — a session cookie's
 /// sign-out — stays until a login replaces it.
 pub(crate) fn merge_in(path: &Path, sets: &[(u64, Value)], removed_cookies: &[Value], removed_at: u64) -> std::io::Result<Merged> {
+    merge_in_at(path, sets, removed_cookies, removed_at, true)
+}
+
+/// [`merge_in`] with expiry ordering of live copies switched per caller:
+/// true for a close merge, where two sessions' rotations race; false for
+/// a drive's Done, whose reader just made the login and must always win,
+/// whatever expiry the site gave it.
+pub(crate) fn merge_in_at(
+    path: &Path,
+    sets: &[(u64, Value)],
+    removed_cookies: &[Value],
+    removed_at: u64,
+    by_expiry: bool,
+) -> std::io::Result<Merged> {
     let _one = JAR.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
     let now_secs = now as f64 / 1000.0;
@@ -214,7 +228,10 @@ pub(crate) fn merge_in(path: &Path, sets: &[(u64, Value)], removed_cookies: &[Va
             continue;
         }
         let k = key(cookie);
-        if jar.get(&k).is_some_and(|(at, _)| *at > removed_at) {
+        // A live jar copy unlike the one being removed is a login saved
+        // since this session launched (or a different account's): losing
+        // this cookie must not erase it.
+        if jar.get(&k).is_some_and(|(at, c)| *at > removed_at || (!removed(c) && c["value"] != cookie["value"])) {
             continue;
         }
         jar.insert(k, (now, tombstone(cookie, now_secs)));
@@ -241,9 +258,11 @@ pub(crate) fn merge_in(path: &Path, sets: &[(u64, Value)], removed_cookies: &[Va
             .filter(|(_, c)| !removed(c))
             .and_then(|(_, c)| c["expires"].as_f64())
             .zip(cookie["expires"].as_f64());
-        if let Some((held, incoming)) = later {
-            if held > incoming {
-                continue;
+        if by_expiry {
+            if let Some((held, incoming)) = later {
+                if held > incoming {
+                    continue;
+                }
             }
         }
         if rotating(cookie) {
@@ -275,14 +294,14 @@ fn triple_of(k: &Key) -> (String, String, String) {
 /// Folds a drive's changes into the server jar.
 pub(super) fn keep(changes: &Changes) -> std::io::Result<Merged> {
     let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
-    merge_in(&jar_path(), &sets, &changes.removed, u64::MAX)
+    merge_in_at(&jar_path(), &sets, &changes.removed, u64::MAX, false)
 }
 
-/// [`merge_in`] a whole [`Changes`] into the jar at `path`, also answering
-/// when it saved them.
+/// [`merge_in_at`] a whole [`Changes`] into the jar at `path`, also answering
+/// when it saved them, with no expiry ordering: a drive's login always wins.
 pub(crate) fn keep_in(path: &Path, changes: &Changes) -> std::io::Result<(usize, u64)> {
     let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
-    merge_in(path, &sets, &changes.removed, u64::MAX).map(|m| (m.count, m.at))
+    merge_in_at(path, &sets, &changes.removed, u64::MAX, false).map(|m| (m.count, m.at))
 }
 
 /// What the jar at `path` learned after `seen` (ms), sign-outs included, and
@@ -403,7 +422,8 @@ pub(super) fn merge_on_close(session: &str, cookies: &[Value]) {
     if changes.is_empty() {
         return;
     }
-    if let Err(e) = keep(&changes) {
+    let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
+    if let Err(e) = merge_in(&jar_path(), &sets, &changes.removed, u64::MAX) {
         eprintln!("[headless] could not merge {session}'s cookies back: {e}");
     }
 }
@@ -670,6 +690,34 @@ mod tests {
         let merged = merge_in(&jar, &[(u64::MAX, lasting("token", "older"))], &[], u64::MAX).unwrap();
         assert!(merged.applied.set.is_empty());
         assert_eq!(saved_cookie(&jar, "token").unwrap().1["value"], "fresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_close_removal_never_erases_a_newer_different_login() {
+        let (dir, jar) = temp_jar();
+        keep_in(&jar, &Changes { set: vec![lasting("sid", "newer-login")], removed: vec![] }).unwrap();
+        // This session launched with the old login and lost it while running:
+        // tombstoning it must not take the jar's different, newer one with it.
+        let merged = merge_in(&jar, &[], &[lasting("sid", "launched-with")], u64::MAX).unwrap();
+        assert!(merged.applied.is_empty());
+        let (_, kept) = saved_cookie(&jar, "sid").unwrap();
+        assert_eq!(kept["value"], "newer-login");
+        assert_ne!(kept["removed"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_drives_login_always_wins_over_the_jars_expiry_ordering() {
+        let (dir, jar) = temp_jar();
+        let mut held = lasting("token", "account-a");
+        held["expires"] = json!(2_000_100_000.0);
+        keep_in(&jar, &Changes { set: vec![held], removed: vec![] }).unwrap();
+        // The reader just signed in as another account, on a card: that login
+        // wins whatever expiry the site issued, expiry ordering being only
+        // for close merges racing each other.
+        keep_in(&jar, &Changes { set: vec![lasting("token", "account-b")], removed: vec![] }).unwrap();
+        assert_eq!(saved_cookie(&jar, "token").unwrap().1["value"], "account-b");
         let _ = std::fs::remove_dir_all(dir);
     }
 

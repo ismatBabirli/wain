@@ -298,8 +298,8 @@ pub async fn browser_login_done(session_id: String) -> Result<(), String> {
     // After the seed, which skips a jar already on disk.
     seeded().await;
     let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
-    let merged =
-        jar::merge_in(&jar::app_jar_path(), &sets, &changes.removed, u64::MAX).map_err(|e| format!("could not keep the login: {e}"))?;
+    let merged = jar::merge_in_at(&jar::app_jar_path(), &sets, &changes.removed, u64::MAX, false)
+        .map_err(|e| format!("could not keep the login: {e}"))?;
     advance_baseline(&session_id, &merged.applied);
     spread(Some(session_id), merged.applied, merged.at)
 }
