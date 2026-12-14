@@ -170,7 +170,7 @@ struct Tab {
     waking: bool,
     /// Restored from a strip written while this tab was still loading, so
     /// the app may have died on this page: `wake` leaves it discarded until
-    /// the tab becomes active (`set_active` clears this), which is what
+    /// the tab is picked or split into a pane (`unhold`), which is what
     /// stops a crash-loop at launch (#531).
     held: bool,
     /// Closed by the reader or the session going. A close landing while the
@@ -777,9 +777,15 @@ fn set_active(session: &str, id: Option<i32>) {
     // under this one — is the tab being asked for, so its restore hold ends
     // here rather than in every caller (#531).
     if let Some(id) = id {
-        if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.id == id) {
-            t.held = false;
-        }
+        unhold(id);
+    }
+}
+
+/// Ends a tab's restore hold (#531): the tab was asked for, by a pick or by
+/// being split into a pane, so it may load again.
+fn unhold(id: i32) {
+    if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.id == id) {
+        t.held = false;
     }
 }
 
@@ -2636,10 +2642,21 @@ pub struct Pin {
 /// while it is its session's active tab.
 #[tauri::command]
 pub fn browser_pins(pins: Vec<Pin>) -> Result<(), String> {
+    let mut held: Vec<i32> = Vec::new();
     *PINNED.lock().unwrap() = pins
         .into_iter()
-        .map(|p| (p.tab, Layout { x: p.x, y: p.y, width: p.width, height: p.height, visible: true }))
+        .map(|p| {
+            held.push(p.tab);
+            (p.tab, Layout { x: p.x, y: p.y, width: p.width, height: p.height, visible: true })
+        })
         .collect();
+    // Splitting a tab into a pane is the reader asking for its page, as a
+    // pick is: pins do not survive a relaunch, so none arrives here except
+    // by that action, and a held tab left held could never load in its pane
+    // (#531).
+    for id in held {
+        unhold(id);
+    }
     on_main(apply_layout)
 }
 
