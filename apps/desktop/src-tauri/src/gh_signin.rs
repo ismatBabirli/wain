@@ -190,14 +190,23 @@ fn start_blocking(bin: &std::path::Path) -> Result<GhLoginStart> {
             answered += 1;
         }
         // "Authenticate Git with your GitHub credentials?" defaults to Yes;
-        // Enter takes it, which sets gh up as git's credential helper.
-        let asked = plain(&raw).matches(GIT_ASK).count();
+        // Enter takes it, which sets gh up as git's credential helper. Capped
+        // at one: gh redraws the question with its answer, and a second Enter
+        // left queued would answer whatever gh asks next.
+        let asked = plain(&raw).matches(GIT_ASK).count().min(1);
         for _ in git_asked..asked {
             run.writer.write_all(b"\r")?;
             run.writer.flush()?;
             git_asked += 1;
         }
         if let Some(start) = ready(&raw) {
+            // Interactive gh shows the code, then waits on Enter ("Press Enter
+            // to open …") before it opens anything or polls GitHub. One Enter,
+            // answered here once, where the code and link are both drawn.
+            if plain(&raw).contains("Press Enter") {
+                run.writer.write_all(b"\r")?;
+                run.writer.flush()?;
+            }
             run.code = start.code.clone();
             *RUN.lock().unwrap() = Some(run);
             return Ok(start);
@@ -264,6 +273,17 @@ mod tests {
         let start = ready(raw).unwrap();
         assert_eq!(start.url, "https://github.com/login/device");
         assert_eq!(start.code, "1A2B-3C4D");
+    }
+
+    /// Interactive gh draws the code and link, then waits on Enter before
+    /// polling; the parse must see through that line, not wait past it.
+    #[test]
+    fn reads_the_code_before_the_press_enter_line() {
+        let raw = "? Authenticate Git with your GitHub credentials? Yes\r\n! First copy your one-time code: 1A2B-3C4D\r\nPress Enter to open https://github.com/login/device in your browser... \r\n";
+        let start = ready(raw).unwrap();
+        assert_eq!(start.url, "https://github.com/login/device");
+        assert_eq!(start.code, "1A2B-3C4D");
+        assert!(plain(raw).contains("Press Enter"));
     }
 
     /// As gh 2.107.0 draws it, the code in brackets, the clipboard named.
