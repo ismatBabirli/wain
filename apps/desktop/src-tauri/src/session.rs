@@ -4349,11 +4349,22 @@ impl Session {
         if !self.stdin.one_prompt_per_turn() {
             let earlier = std::mem::take(&mut *self.queued.lock().await);
             if !earlier.is_empty() {
-                save_queue(&self.id, &[]);
+                // Behind a drained pi `/compact` stays queued for its
+                // close, like the flush path (#532).
+                let (earlier, suffix) = split_at_pi_compact(earlier, &self.stdin, true);
                 let mut delivered = 0;
                 drained_compact =
                     deliver_batch(earlier, &self.id, self.harness, &self.seq, &self.stdin, None, app, &mut delivered)
                         .await;
+                if suffix.is_empty() {
+                    save_queue(&self.id, &[]);
+                } else {
+                    let mut now = self.queued.lock().await;
+                    let mut restored = suffix;
+                    restored.extend(now.drain(..));
+                    *now = restored;
+                    save_queue(&self.id, &now);
+                }
                 publish_queue(&self.id, &self.queued, app).await;
             }
         }
@@ -6576,6 +6587,34 @@ pub async fn flush_queued(
     flush_queued_admitted(session_id, harness, queued, seq, transport, status, baseline, previous_finished, app).await;
 }
 
+/// Splits a drained batch at its first pi `/compact` (#532): what is
+/// delivered, and what stays queued behind the compaction.
+///
+/// A prompt batched after the `/compact` must not run beside it — the
+/// compaction's synthetic close would end that prompt's turn while pi is
+/// still running it. With the compact itself included the caller runs it
+/// and the suffix flushes at its close; with it excluded (a turn still
+/// running) the compact travels with the suffix to the turn's end.
+fn split_at_pi_compact(
+    batch: Vec<QueuedMessage>,
+    transport: &Transport,
+    include_compact: bool,
+) -> (Vec<QueuedMessage>, Vec<QueuedMessage>) {
+    if !matches!(transport, Transport::Pi(_)) {
+        return (batch, Vec::new());
+    }
+    let Some(at) = batch
+        .iter()
+        .position(|m| crate::bots::compact::is_compact(&m.text, &m.attachment_paths))
+    else {
+        return (batch, Vec::new());
+    };
+    let cut = if include_compact { at + 1 } else { at };
+    let mut batch = batch;
+    let held_back = batch.split_off(cut);
+    (batch, held_back)
+}
+
 async fn flush_queued_admitted(
     session_id: &str,
     harness: Harness,
@@ -6625,20 +6664,14 @@ async fn flush_queued_admitted(
     // boundary (#532): this flush runs at tool boundaries too, and a
     // compaction started there would close a turn pi is still running.
     // Read before the queue lock, keeping the status → queue order.
-    let hold_compact = matches!(transport, Transport::Pi(_))
+    let turn_running = matches!(transport, Transport::Pi(_))
         && status.lock().await.turn_in_flight();
     let mut held = queued.lock().await;
     if held.is_empty() {
         return;
     }
     let batch = std::mem::take(&mut *held);
-    let (batch, held_back): (Vec<QueuedMessage>, Vec<QueuedMessage>) = if hold_compact {
-        batch
-            .into_iter()
-            .partition(|m| !crate::bots::compact::is_compact(&m.text, &m.attachment_paths))
-    } else {
-        (batch, Vec::new())
-    };
+    let (batch, held_back) = split_at_pi_compact(batch, transport, !turn_running);
     if !held_back.is_empty() {
         // Back ahead of anything queued meanwhile, in the order drained.
         let mut restored = held_back;
@@ -8273,6 +8306,47 @@ mod tests {
         flush_queued_admitted(&id, Harness::Pi, &queued, &seq, &transport, &status, None, None, &sink).await;
         assert!(queued.lock().await.is_empty(), "the turn's end flushes it");
         assert_eq!(bubbles(&shown), 1, "and its bubble lands with that flush");
+
+        // A prompt queued after the `/compact` in one batch waits behind
+        // it too: sent beside the compaction, its turn would be closed by
+        // the compaction's synthetic end while pi is still running it.
+        let idle = Arc::new(Mutex::new(StatusTracker::default()));
+        {
+            let mut held = queued.lock().await;
+            held.push(QueuedMessage {
+                id: Uuid::now_v7().to_string(),
+                session_id: id.clone(),
+                text: "/compact".to_string(),
+                attachment_paths: Vec::new(),
+                from: None,
+                issues: Vec::new(),
+                hidden: false,
+                origin: None,
+            });
+            held.push(QueuedMessage {
+                id: Uuid::now_v7().to_string(),
+                session_id: id.clone(),
+                text: "after".to_string(),
+                attachment_paths: Vec::new(),
+                from: None,
+                issues: Vec::new(),
+                hidden: false,
+                origin: None,
+            });
+        }
+        flush_queued_admitted(&id, Harness::Pi, &queued, &seq, &transport, &idle, None, None, &sink).await;
+        assert_eq!(bubbles(&shown), 2, "the /compact itself flushes");
+        let waiting = queued.lock().await;
+        assert_eq!(waiting.len(), 1, "the prompt behind it stays queued for the compaction's close");
+        assert_eq!(waiting[0].text, "after");
+        drop(waiting);
+        let after_bubbles = shown
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["payload"]["type"] == "user_message" && e["payload"]["text"] == "after")
+            .count();
+        assert_eq!(after_bubbles, 0, "and never reaches pi beside the compaction");
 
         pump.abort();
         let log = crate::store::get_home_app_dir().await.unwrap().join("sessions").join(format!("{id}.jsonl"));
