@@ -800,6 +800,15 @@ pub enum AgentEventPayload {
         /// written before the field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// The harness's sentence for a compaction that produced nothing
+        /// (#532): pi's "Auto-compaction failed: …", or the mapper's word for
+        /// a cancelled one. Present is the whole signal — the counts are
+        /// absent on a failure, so a reader drawing "Compacted" off them
+        /// alone was reporting failures as successes. Absent on every
+        /// compaction that landed, and on every log written before the field
+        /// existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Error {
         source: ErrorSource,

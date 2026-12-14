@@ -477,6 +477,17 @@ export default function EventRow({
     // it is: work the harness did on the conversation, reported after the fact.
     // No caret; there is nothing underneath to open.
     case "context_compacted": {
+      // A compaction that produced nothing (#532), in the harness's own
+      // sentence — pi's counts are absent here, and a row drawn off them
+      // alone reported every failure as a success. The destructive notice
+      // is the failed-turn row's, since that is what this is.
+      if (payload.error) {
+        return (
+          <Notice tone="destructive" wrap>
+            {payload.error}
+          </Notice>
+        );
+      }
       const saved =
         payload.preTokens != null && payload.postTokens != null
           ? payload.preTokens - payload.postTokens

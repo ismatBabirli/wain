@@ -121,6 +121,13 @@ pub struct Mapper {
     /// leaves the reader settling on that compaction's own absent count, which
     /// blanks the gauge outright.
     compacted_since_usage: bool,
+    /// Whether this run already announced a failed compaction (#532).
+    ///
+    /// pi retries a threshold compaction after every tool batch while the
+    /// context stays full, so one stuck run produced a column of failures —
+    /// thirty in the captured session. One notice per run says the same
+    /// thing; a fresh run, or a compaction that lands, re-arms it.
+    compaction_failure_announced: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +193,7 @@ impl Mapper {
             retry_unmeasured: false,
             context_window,
             compacted_since_usage: false,
+            compaction_failure_announced: false,
         }
     }
 
@@ -242,6 +250,7 @@ impl Mapper {
                 // report the old failure a second time.
                 self.outcome = None;
                 self.usage = None;
+                self.compaction_failure_announced = false;
                 vec![self.event(AgentEventPayload::TurnStarted(SessionInfo::default()))]
             }
 
@@ -469,6 +478,11 @@ impl Mapper {
                 Vec::new()
             }
 
+            // Skipped while this run's failure is already announced: the
+            // matching end is dropped as a repeat, and a start with no end
+            // leaves the compacting indicator on for the rest of the run.
+            PiEvent::CompactionStart if self.compaction_failure_announced => Vec::new(),
+
             PiEvent::CompactionStart => {
                 vec![self.event(AgentEventPayload::ContextCompactionStarted)]
             }
@@ -480,11 +494,29 @@ impl Mapper {
                 reason,
                 result,
                 aborted,
+                will_retry: _,
+                error_message,
             } => {
+                // The failure, in pi's own sentence where it gave one. An
+                // abort carries no sentence, so the mapper supplies the word
+                // for it; an `error` on the event is what stops every client
+                // drawing this as the success its absent counts used to read
+                // as (#532).
+                let failure = error_message.filter(|m| !m.trim().is_empty()).or_else(|| {
+                    aborted.then(|| "Compaction cancelled.".to_string())
+                });
+                if failure.is_some() && self.compaction_failure_announced {
+                    // Already told this run, and pi will keep retrying while
+                    // the context stays full. The indicator this end would
+                    // close is busy-gated, so the next turn's events settle
+                    // it; a column of identical notices says less than one.
+                    return Vec::new();
+                }
+                self.compaction_failure_announced = failure.is_some();
                 // Dropped where the compaction did not finish: the numbers
                 // describe a context that was kept, and reporting a saving for
                 // one that was thrown away is worse than reporting none.
-                let saved = result.filter(|_| !aborted);
+                let saved = result.filter(|_| !aborted && failure.is_none());
 
                 // Whatever the mapper is holding describes the context a
                 // compaction that *landed* has just replaced, so it must not
@@ -507,6 +539,7 @@ impl Mapper {
                     // UI would draw as one that took no time at all.
                     duration_ms: None,
                     reason: None,
+                    error: failure,
                 })]
             }
 
@@ -1425,6 +1458,7 @@ mod tests {
                 post_tokens: Some(18000),
                 duration_ms: None,
                 reason: None,
+                error: None,
             } if reason == "threshold"
         ));
     }
@@ -1446,9 +1480,67 @@ mod tests {
             AgentEventPayload::ContextCompacted {
                 pre_tokens: None,
                 post_tokens: None,
+                error: Some(ref why),
                 ..
-            }
+            } if why == "Compaction cancelled."
         ));
+    }
+
+    /// A failed compaction reads as a failure with pi's reason, never as the
+    /// success its absent counts used to draw (#532): the captured session
+    /// accumulated thirty of these as "Compacted" rows.
+    #[test]
+    fn a_failed_compaction_is_drawn_as_a_failure_with_pis_reason() {
+        let events = map_one(
+            r#"{"type":"compaction_end","reason":"threshold","aborted":false,
+                "willRetry":false,"errorMessage":"Auto-compaction failed: prompt is too long"}"#,
+        );
+
+        assert!(matches!(
+            events[0].payload,
+            AgentEventPayload::ContextCompacted {
+                trigger: Some(ref t),
+                pre_tokens: None,
+                post_tokens: None,
+                error: Some(ref why),
+                ..
+            } if t == "threshold" && why == "Auto-compaction failed: prompt is too long"
+        ));
+    }
+
+    /// One run's repeated failures announce once; a landing compaction or a
+    /// fresh run re-arms the notice, so the next failure is news again.
+    #[test]
+    fn repeated_failures_in_one_run_announce_once() {
+        let mut mapper = Mapper::new(
+            "s".into(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let failed = r#"{"type":"compaction_end","reason":"threshold","aborted":false,
+            "willRetry":false,"errorMessage":"Auto-compaction failed: still too long"}"#;
+        let landed = r#"{"type":"compaction_end","reason":"threshold","aborted":false,
+            "willRetry":true,"result":{"tokensBefore":120000,"estimatedTokensAfter":18000}}"#;
+
+        let count = |mapper: &mut Mapper, line: &str| {
+            mapper
+                .map(super::super::parser::parse_line(line).unwrap())
+                .iter()
+                .filter(|e| matches!(e.payload, AgentEventPayload::ContextCompacted { .. }))
+                .count()
+        };
+
+        assert_eq!(count(&mut mapper, failed), 1, "the first failure announces");
+        assert_eq!(count(&mut mapper, failed), 0, "the retry does not repeat it");
+        // Nor does the retry's start draw: its end is dropped, so a start
+        // would leave the compacting indicator on for the rest of the run.
+        let starts = mapper.map(super::super::parser::PiEvent::CompactionStart);
+        assert!(starts.is_empty(), "a suppressed retry does not reopen the indicator");
+        assert_eq!(count(&mut mapper, landed), 1, "the overflow success still reports");
+        assert_eq!(count(&mut mapper, failed), 1, "a landed compaction re-arms it");
+        assert_eq!(count(&mut mapper, failed), 0);
+        mapper.map(super::super::parser::PiEvent::AgentStart);
+        assert_eq!(count(&mut mapper, failed), 1, "a fresh run announces again");
     }
 
     /// An extension that throws gets a row, because nothing else would say so.

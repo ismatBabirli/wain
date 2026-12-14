@@ -413,6 +413,7 @@ impl Mapper {
                     post_tokens: None,
                     duration_ms: None,
                     reason: None,
+                    error: None,
                 },
                 _ => AgentEventPayload::Error {
                     source: crate::events::ErrorSource::Harness,

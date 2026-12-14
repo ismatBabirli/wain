@@ -40,6 +40,17 @@ class CompactPhaseTest {
     }
 
     @Test
+    fun failedCompactionIsTheFallbackAtOnce() {
+        val started = CompactSend.step(CompactSend(), kickoff(), 0).first!!
+        val failedBoundary = Payload.ContextCompacted(null, null, "before_sending", error = "Auto-compaction failed: too long")
+        val (failed, announced) = CompactSend.step(started, failedBoundary, 3_000)
+        assertEquals(CompactPhase.Failed, failed?.phase)
+        assertEquals(CompactPhase.Failed, announced)
+        val (done, _) = CompactSend.step(failed!!, own(), 6_000)
+        assertNull(done)
+    }
+
+    @Test
     fun piInstantCloseIsNotAFailure() {
         val started = CompactSend.step(CompactSend(), kickoff(), 1_000).first!!
         val (next, _) = CompactSend.step(started, Payload.TurnCompleted(false, null), 1_050)

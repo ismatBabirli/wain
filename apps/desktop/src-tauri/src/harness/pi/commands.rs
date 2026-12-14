@@ -95,11 +95,16 @@ async fn probe(cwd: &str) -> Result<Vec<SlashCommand>> {
 /// extends later must cost one field, never the whole list — and an empty
 /// picker looks exactly like a reader having no commands at all.
 fn read_rows(data: &Value) -> Vec<SlashCommand> {
+    // An answer with no list in it is an unreadable one, not an empty
+    // command set: it costs the picker below, synthetic row included.
+    if !data["commands"].is_array() {
+        return Vec::new();
+    }
     let Ok(answer) = serde_json::from_value::<CommandsData>(data.clone()) else {
         return Vec::new();
     };
 
-    answer
+    let mut rows: Vec<SlashCommand> = answer
         .commands
         .into_iter()
         .map(|command| SlashCommand {
@@ -111,7 +116,24 @@ fn read_rows(data: &Value) -> Vec<SlashCommand> {
             argument_hint: String::new(),
             aliases: Vec::new(),
         })
-        .collect()
+        .collect();
+
+    // `/compact` is pi's own built-in, so `get_commands` never lists it
+    // (measured: the answer carries extension, prompt and skill commands
+    // only) — but Wain routes a typed `/compact` to pi's compaction, so the
+    // picker offers it like every other harness does (#532). Pi's own row
+    // wins where a future pi lists it, hence the absence check.
+    if !rows.iter().any(|row| row.name == "compact") {
+        rows.push(SlashCommand {
+            name: "compact".to_string(),
+            // pi's own wording for the built-in (`slash-commands.js`).
+            description: "Manually compact the session context".to_string(),
+            argument_hint: String::new(),
+            aliases: Vec::new(),
+        });
+    }
+
+    rows
 }
 
 #[cfg(test)]
@@ -142,6 +164,25 @@ mod tests {
         );
     }
 
+    /// `/compact` is offered although pi never lists its own built-in: the
+    /// live answer carries extension, prompt and skill commands only, and
+    /// Wain routes the typed command itself (#532). Pi's own row, where a
+    /// future pi sends one, is not duplicated.
+    #[test]
+    fn compact_is_offered_even_though_pi_never_lists_it() {
+        let rows = read_rows(&json!({
+            "commands": [{"name": "mcp", "source": "extension"}]
+        }));
+        assert_eq!(rows.iter().filter(|r| r.name == "compact").count(), 1);
+        assert_eq!(rows.last().unwrap().name, "compact");
+
+        let listed = read_rows(&json!({
+            "commands": [{"name": "compact", "description": "Pi's own row"}]
+        }));
+        assert_eq!(listed.len(), 1, "pi's own row stands alone: {listed:?}");
+        assert_eq!(listed[0].description, "Pi's own row");
+    }
+
     /// A shape this build cannot read costs the list, never the connection.
     ///
     /// The picker is an accelerator, so an empty one is a smaller failure than
@@ -169,7 +210,7 @@ mod tests {
             "commands": [{"name": "novel", "source": "something_new"}]
         }));
 
-        assert_eq!(rows.len(), 1);
+        // The novel command, and pi's unlisted built-in beside it.
         assert_eq!(rows[0].name, "novel");
     }
 }

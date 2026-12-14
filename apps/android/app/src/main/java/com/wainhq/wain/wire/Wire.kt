@@ -559,7 +559,13 @@ sealed interface Payload {
      * cache-expiry timer, `before_sending` for compact-first on a cold send;
      * absent on a manual `/compact` and in logs predating it.
      */
-    data class ContextCompacted(val preTokens: Long?, val postTokens: Long?, val reason: String?) : Payload {
+    data class ContextCompacted(
+        val preTokens: Long?,
+        val postTokens: Long?,
+        val reason: String?,
+        /** A compaction that produced nothing (#532), in the harness's sentence. */
+        val error: String? = null,
+    ) : Payload {
         val saved: Long? get() = if (preTokens != null && postTokens != null) preTokens - postTokens else null
     }
     /** A sentence for the transcript; on a bot on Cloud, a line its machine posts, with the routine it skipped (#258). */
@@ -660,7 +666,7 @@ sealed interface Payload {
             "subagent_completed" -> SubagentCompleted(o["agentId"].str ?: "")
             "error" -> Error(o["message"].str ?: return null)
             "notice" -> Notice(o["text"].str ?: return null, decodeOrNull<RoutineNote>(o["routine"]))
-            "context_compacted" -> ContextCompacted(o["preTokens"].long, o["postTokens"].long, o["reason"].str)
+            "context_compacted" -> ContextCompacted(o["preTokens"].long, o["postTokens"].long, o["reason"].str, o["error"].str)
             "merge_card" -> MergeCardPosted(wireJson.decodeFromJsonElement(MergeCard.serializer(), o))
             "issue_card" -> IssueCardPosted(wireJson.decodeFromJsonElement(IssueCard.serializer(), o))
             "issue_approved" -> IssueApproved(o["cardId"].str ?: return null, o["number"].int ?: return null)

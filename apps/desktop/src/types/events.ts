@@ -566,7 +566,17 @@ trigger: string | null, preTokens: number | null, postTokens: number | null, dur
  * for a manual `/compact`, a harness auto-compaction, and every log
  * written before the field existed.
  */
-reason?: string | null, } | { "type": "error", source: ErrorSource, message: string, fatal: boolean, } | { "type": "unrecognized" };
+reason?: string | null,
+/**
+ * The harness's sentence for a compaction that produced nothing
+ * (#532): pi's "Auto-compaction failed: …", or the mapper's word for
+ * a cancelled one. Present is the whole signal — the counts are
+ * absent on a failure, so a reader drawing "Compacted" off them
+ * alone was reporting failures as successes. Absent on every
+ * compaction that landed, and on every log written before the field
+ * existed.
+ */
+error?: string | null, } | { "type": "error", source: ErrorSource, message: string, fatal: boolean, } | { "type": "unrecognized" };
 
 export type AgentState = "typing" | "running" | "waiting_for_user";
 

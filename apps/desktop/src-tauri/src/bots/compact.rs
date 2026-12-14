@@ -402,7 +402,10 @@ fn read(events: &[AgentEvent]) -> Reading {
     }
     for event in events.iter().rev().filter(|e| e.subagent.is_none()) {
         match &event.payload {
-            AgentEventPayload::ContextCompacted { post_tokens, .. } => {
+            // A failed compaction (#532) kept what it kept nothing of: it
+            // neither settles the reading nor counts as the compaction that
+            // lowered it.
+            AgentEventPayload::ContextCompacted { post_tokens, error: None, .. } => {
                 if !active {
                     reading.compacted = true;
                 }
@@ -805,6 +808,7 @@ mod tests {
             post_tokens: Some(post),
             duration_ms: None,
             reason: None,
+            error: None,
         }
     }
 

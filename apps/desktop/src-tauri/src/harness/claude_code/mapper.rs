@@ -540,6 +540,7 @@ impl Mapper {
                     post_tokens: compact_metadata.post_tokens,
                     duration_ms: compact_metadata.duration_ms,
                     reason: None,
+                    error: None,
                 }))
             }
             // The notice channel is general and keyed, like `status` above, so
@@ -2085,6 +2086,7 @@ mod tests {
                     post_tokens: Some(1318),
                     duration_ms: Some(6681),
                     reason: None,
+                    error: None,
                 },
             ] if trigger == "manual"
         ));

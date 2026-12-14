@@ -61,6 +61,15 @@ export function compactPhaseStep(
   }
   if (cur.phase === "compacting" || cur.phase === "failed") {
     if (payload.type === "context_compacted") {
+      // A compaction that failed (#532) is not the boundary that lets the
+      // send proceed compacted — it proceeds full, which is the `failed`
+      // phase's whole sentence.
+      if (payload.error) {
+        return {
+          next: { phase: "failed", kickoffAt: cur.kickoffAt },
+          announcement: cur.phase === "compacting" ? "failed" : undefined,
+        };
+      }
       return {
         next: { phase: "sending", kickoffAt: cur.kickoffAt },
         announcement: cur.phase === "compacting" ? "sending" : undefined,

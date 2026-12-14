@@ -78,6 +78,7 @@ pub fn for_request(event: &PiEvent) -> Option<(String, PendingRequest, Vec<Quest
         title,
         message,
         options,
+        ..
     } = event
     else {
         return None;
@@ -188,6 +189,34 @@ pub fn response(method: &str, id: &str, answers: &HashMap<String, String>) -> Va
     }
 }
 
+/// What an extension told the reader, where the line is a `notify` with words
+/// in it: the words, and whether they draw as a failure.
+///
+/// `notify` is the one announcement that is a message rather than chrome —
+/// `setStatus` and `setTitle` dress the window pi does not have here, and an
+/// extension whose `input` handler swallows a prompt reports the failure that
+/// way ("Auto-compact failed: … Prompt not sent"), so dropping it left an
+/// empty turn with nothing saying why (#532). `error` draws red; `warning`
+/// and `info` draw plain, the same split the transcript already makes.
+pub fn announcement(event: &PiEvent) -> Option<(String, bool)> {
+    let PiEvent::ExtensionUiRequest {
+        method,
+        message: Some(message),
+        notify_type,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if method != "notify" || message.trim().is_empty() {
+        return None;
+    }
+    Some((
+        message.clone(),
+        notify_type.as_deref() == Some("error"),
+    ))
+}
+
 /// The `cancelled` answer, which every dialog understands and resolves to the
 /// default it was built with.
 pub fn cancel(id: &str) -> Value {
@@ -204,6 +233,7 @@ mod tests {
             method: method.to_string(),
             title: title.map(str::to_string),
             message: None,
+            notify_type: None,
             options: options.map(|o| o.into_iter().map(|s| json!(s)).collect()),
         }
     }
@@ -287,6 +317,7 @@ mod tests {
             method: "confirm".to_string(),
             title: Some("Overwrite?".to_string()),
             message: Some("file exists".to_string()),
+            notify_type: None,
             options: None,
         };
 
@@ -444,6 +475,35 @@ mod tests {
             "three blocking dialogs get cards; the two announcements beside \
              them get none"
         );
+    }
+
+    /// A `notify` is a message to the reader, and an error one draws as a
+    /// failure; the chrome announcements stay chrome.
+    #[test]
+    fn a_notify_reaches_the_reader_and_an_error_one_draws_red() {
+        fn notify(kind: Option<&str>, words: &str) -> PiEvent {
+            PiEvent::ExtensionUiRequest {
+                id: "n-1".to_string(),
+                method: "notify".to_string(),
+                title: None,
+                message: Some(words.to_string()),
+                notify_type: kind.map(str::to_string),
+                options: None,
+            }
+        }
+
+        assert_eq!(
+            announcement(&notify(Some("error"), "Auto-compact failed: too long. Prompt not sent")),
+            Some(("Auto-compact failed: too long. Prompt not sent".to_string(), true))
+        );
+        assert!(announcement(&notify(Some("info"), "saved")).is_some_and(|(_, red)| !red));
+        assert_eq!(announcement(&notify(Some("error"), "  ")), None, "a notify with no words draws nothing");
+
+        let mut status = notify(None, "context 90%");
+        if let PiEvent::ExtensionUiRequest { method, .. } = &mut status {
+            *method = "setStatus".to_string();
+        }
+        assert_eq!(announcement(&status), None, "status chrome is not a message");
     }
 
     /// A dialog that names nothing still says what it is.
