@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 /// Subagents keep the whole body where a task list takes only the height it
 /// needs: a run list is browsed and a checklist is read at a glance.
 export default function MorePanel({
+  shown,
   todos,
   live,
   attachments,
@@ -25,6 +26,9 @@ export default function MorePanel({
   routines,
   library,
 }: {
+  /// Whether the tab is on screen: the attachment grid draws its thumbnails
+  /// then alone.
+  shown: boolean;
   todos: Todo[] | null;
   /// The logs the attachment grid reads, newest first — see `AttachmentGrid`.
   /// `null` where none holds a picture or recording.
@@ -94,7 +98,7 @@ export default function MorePanel({
         )}
 
         {/* Untitled: a grid of pictures names itself. */}
-        {attachments && <AttachmentGrid logs={attachments} />}
+        {attachments && <AttachmentGrid logs={attachments} shown={shown && !openDoc} />}
 
         {/* Under the pictures, so Load more pushes it down; kept below on purpose. */}
         {routines && routines.routines.length > 0 && <RoutinesSection {...routines} onOpen={setOpenRoutineId} />}

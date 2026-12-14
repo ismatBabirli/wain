@@ -87,6 +87,7 @@ function Bot({ title, seed, sessionId }: { title: string; seed: Library; session
       {/* The side panel's width, as a bot chat's More tab draws it. */}
       <div data-panel className="flex h-[560px] w-[22rem] shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-background">
         <MorePanel
+          shown
           todos={null}
           live={false}
           attachments={null}

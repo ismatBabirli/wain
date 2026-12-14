@@ -86,6 +86,7 @@ function Demo() {
         {/* The side panel's width, as a bot chat's More tab draws it. */}
         <div data-panel className="flex h-[640px] w-[26rem] shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-background">
           <MorePanel
+            shown
             todos={null}
             live={false}
             attachments={null}
