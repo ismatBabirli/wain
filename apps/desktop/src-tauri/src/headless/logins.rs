@@ -5,12 +5,12 @@
 //! **Two files, one rule.** A session's own cookies go into its profile
 //! (`wain-cookies.json`) as its Chromium closes, so a cookie with no expiry
 //! outlives the process, and they go with the profile when the session is
-//! settled. The login jar (`browser/logins/cookies.json`) holds only what
-//! changed while a reader drove, and settle never touches it. A launch loads
-//! both, and where the two hold one cookie the one saved later wins: a jar
-//! written after a session closed is a login newer than anything that session
-//! knew, and a session closed after the login may hold the site's rotated
-//! copy of it.
+//! settled. The login jar (`browser/logins/cookies.json`) holds what a
+//! reader's drive changed, and — since #529 — what a session's browsing
+//! refreshed: at close or settle the session's cookies are merged back
+//! (newest wins), so a site's rotating cookies (Google's PSIDTS/SIDCC
+//! family) reach the jar instead of dying with the profile. A launch loads
+//! both files, and where the two hold one cookie the one saved later wins.
 //!
 //! **Merged, never replaced.** Every vendor with saved profiles warns that
 //! the last writer wins; here a drive changes the cookies it changed. A
@@ -29,13 +29,13 @@
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 /// What a cookie is known by: two with the same key are one cookie to
 /// Chromium, and the newer replaces the older.
-type Key = (String, String, String, String);
+pub(crate) type Key = (String, String, String, String);
 
-fn key(cookie: &Value) -> Key {
+pub(crate) fn key(cookie: &Value) -> Key {
     let field = |name: &str| cookie[name].as_str().unwrap_or_default().to_string();
     let partition = cookie["partitionKey"]["topLevelSite"].as_str().unwrap_or_default().to_string();
     (field("name"), field("domain"), field("path"), partition)
@@ -66,20 +66,49 @@ fn expired(cookie: &Value, now_secs: f64) -> bool {
     cookie["expires"].as_f64().is_some_and(|e| e > 0.0 && e < now_secs)
 }
 
+/// Whether `cookie` carries a real expiry, as opposed to a session cookie's
+/// none (CDP and CEF both answer those with `expires: -1`).
+#[cfg_attr(not(feature = "cef"), allow(dead_code))]
+pub(crate) fn persistent(cookie: &Value) -> bool {
+    cookie["expires"].as_f64().is_some_and(|e| e > 0.0)
+}
+
+/// Google's rotating sign-in family: short-lived cookies the site reissues
+/// while a session browses, sometimes landing under a new partition key.
+/// A rotation in flight at a diff reads as the old copy gone, so these are
+/// never tombstoned and an expired copy never replaces a live jar entry —
+/// the failure behind #529's stale logins.
+fn rotating(cookie: &Value) -> bool {
+    let name = cookie["name"].as_str().unwrap_or_default();
+    name.ends_with("PSIDTS") || name.ends_with("PSIDCC") || name.ends_with("SIDCC")
+}
+
+/// Name, domain and path alone: the parts of a key a rotation keeps while
+/// its partition key moves.
+fn triple(cookie: &Value) -> (String, String, String) {
+    let (name, domain, path, _) = key(cookie);
+    (name, domain, path)
+}
+
 /// A removed cookie as the jar keeps it: its key and expiry, never its value.
-/// It lasts as long as the cookie would have; a login on the site again
-/// replaces it, so the jar never holds more than one entry per cookie.
-fn tombstone(cookie: &Value) -> Value {
+/// A login on the site again replaces it, so the jar never holds more than
+/// one entry per cookie. An expiry already past is not copied: carrying the
+/// dead cookie's own expiry made the tombstone expire with it, so the write
+/// dropped both the tombstone and the live entry it had just replaced.
+fn tombstone(cookie: &Value, now_secs: f64) -> Value {
     let mut gone = json!({ "removed": true });
-    for name in ["name", "domain", "path", "partitionKey", "expires"] {
+    for name in ["name", "domain", "path", "partitionKey"] {
         if let Some(value) = cookie.get(name) {
             gone[name] = value.clone();
         }
     }
+    if cookie["expires"].as_f64().is_some_and(|e| e > now_secs) {
+        gone["expires"] = cookie["expires"].clone();
+    }
     gone
 }
 
-fn removed(cookie: &Value) -> bool {
+pub(crate) fn removed(cookie: &Value) -> bool {
     cookie["removed"] == true
 }
 
@@ -106,7 +135,15 @@ pub(crate) fn changes(before: &[Value], after: &[Value]) -> Changes {
     let before: HashMap<Key, Value> = before.iter().map(|c| (key(c), param(c))).collect();
     let after: HashMap<Key, Value> = after.iter().map(|c| (key(c), param(c))).collect();
     let mut set: Vec<Value> = after.iter().filter(|(k, c)| before.get(*k) != Some(*c)).map(|(_, c)| c.clone()).collect();
-    let mut removed: Vec<Value> = before.iter().filter(|(k, _)| !after.contains_key(*k)).map(|(_, c)| c.clone()).collect();
+    // A rotating cookie that moved partition between the reads is a rotation,
+    // not a removal: its new copy is in `set` above.
+    let rotated_to: std::collections::HashSet<(String, String, String)> =
+        after.values().filter(|c| rotating(c)).map(triple).collect();
+    let mut removed: Vec<Value> = before
+        .iter()
+        .filter(|(k, c)| !after.contains_key(*k) && !(rotating(c) && rotated_to.contains(&triple(c))))
+        .map(|(_, c)| c.clone())
+        .collect();
     // A stable order, for the file and the tests.
     set.sort_by_key(key);
     removed.sort_by_key(key);
@@ -135,7 +172,7 @@ fn own_path(session: &str) -> PathBuf {
 static JAR: Mutex<()> = Mutex::new(());
 
 /// Each cookie in the jar with when it was saved, in ms.
-fn read_jar(jar: &Path) -> Vec<(u64, Value)> {
+pub(crate) fn read_jar(jar: &Path) -> Vec<(u64, Value)> {
     let Ok(text) = std::fs::read_to_string(jar) else { return Vec::new() };
     let Ok(jar) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
     jar["cookies"]
@@ -146,25 +183,62 @@ fn read_jar(jar: &Path) -> Vec<(u64, Value)> {
         .collect()
 }
 
-/// Folds a drive's changes into the jar and answers how many cookies it now
-/// holds. Expired cookies are dropped on the way.
-pub(super) fn keep(changes: &Changes) -> std::io::Result<usize> {
-    keep_in(&jar_path(), changes).map(|(count, _)| count)
+/// What a merge into a jar applied, and the jar's state after it.
+#[derive(Debug)]
+pub(crate) struct Merged {
+    /// Live cookies the jar now holds.
+    pub count: usize,
+    /// When the merge saved them, in ms: the jar's clock others sync by.
+    #[cfg_attr(not(feature = "cef"), allow(dead_code))]
+    pub at: u64,
+    /// The changes that landed, for handing to running browsers. A copy the
+    /// jar already beat is not in here, so it is never set back.
+    pub applied: Changes,
 }
 
-/// [`keep`] into the jar at `path`, also answering when it saved them.
-pub(crate) fn keep_in(path: &Path, changes: &Changes) -> std::io::Result<(usize, u64)> {
+/// Folds `sets` and `removed` into the jar at `path`, newest wins. Each set
+/// carries the vintage (ms) of the copy it came from — its creation for a
+/// profile merge, `u64::MAX` for a diff whose baseline already proves the
+/// change is the session's newest — and a copy older than the jar's saved
+/// stamp for its key loses, tombstone included, so an older session closing
+/// late never brings back a login a reader removed. Rotating cookies are
+/// never tombstoned and never overwrite a live entry with an expired copy;
+/// a rotating set also drops same-name copies left under other partitions.
+/// Expired live cookies are dropped on the way; tombstones stay until a
+/// login replaces them.
+pub(crate) fn merge_in(path: &Path, sets: &[(u64, Value)], removed_cookies: &[Value], removed_at: u64) -> std::io::Result<Merged> {
     let _one = JAR.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_ms();
-    let mut jar: HashMap<Key, (u64, Value)> = read_jar(path).into_iter().map(|(at, c)| (key(&c), (at, c))).collect();
-    for cookie in &changes.removed {
-        jar.insert(key(cookie), (now, tombstone(cookie)));
-    }
-    for cookie in &changes.set {
-        jar.insert(key(cookie), (now, cookie.clone()));
-    }
     let now_secs = now as f64 / 1000.0;
-    let mut cookies: Vec<(u64, Value)> = jar.into_values().filter(|(_, c)| !expired(c, now_secs)).collect();
+    let mut jar: HashMap<Key, (u64, Value)> = read_jar(path).into_iter().map(|(at, c)| (key(&c), (at, c))).collect();
+    let mut applied = Changes::default();
+    for cookie in removed_cookies {
+        if rotating(cookie) {
+            continue;
+        }
+        let k = key(cookie);
+        if jar.get(&k).is_some_and(|(at, _)| *at > removed_at) {
+            continue;
+        }
+        jar.insert(k, (now, tombstone(cookie, now_secs)));
+        applied.removed.push(cookie.clone());
+    }
+    for (at, cookie) in sets {
+        if rotating(cookie) && expired(cookie, now_secs) {
+            continue;
+        }
+        let k = key(cookie);
+        if jar.get(&k).is_some_and(|(saved, _)| *saved > *at) {
+            continue;
+        }
+        if rotating(cookie) {
+            let t = triple(cookie);
+            jar.retain(|k, _| !(k != &key(cookie) && triple_of(k) == t));
+        }
+        jar.insert(k, (now, cookie.clone()));
+        applied.set.push(cookie.clone());
+    }
+    let mut cookies: Vec<(u64, Value)> = jar.into_values().filter(|(_, c)| removed(c) || !expired(c, now_secs)).collect();
     cookies.sort_by_key(|(_, c)| key(c));
     let count = cookies.iter().filter(|(_, c)| !removed(c)).count();
     let file = json!({ "cookies": cookies.into_iter().map(|(saved, cookie)| json!({ "saved": saved, "cookie": cookie })).collect::<Vec<_>>() });
@@ -173,7 +247,24 @@ pub(crate) fn keep_in(path: &Path, changes: &Changes) -> std::io::Result<(usize,
     // Logins, readable by this account alone.
     crate::platform::set_mode(&dir, 0o700)?;
     crate::store::write_private_atomic(path, file.to_string().as_bytes())?;
-    Ok((count, now))
+    Ok(Merged { count, at: now, applied })
+}
+
+fn triple_of(k: &Key) -> (String, String, String) {
+    (k.0.clone(), k.1.clone(), k.2.clone())
+}
+
+/// Folds a drive's changes into the server jar.
+pub(super) fn keep(changes: &Changes) -> std::io::Result<Merged> {
+    let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
+    merge_in(&jar_path(), &sets, &changes.removed, u64::MAX)
+}
+
+/// [`merge_in`] a whole [`Changes`] into the jar at `path`, also answering
+/// when it saved them.
+pub(crate) fn keep_in(path: &Path, changes: &Changes) -> std::io::Result<(usize, u64)> {
+    let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
+    merge_in(path, &sets, &changes.removed, u64::MAX).map(|m| (m.count, m.at))
 }
 
 /// What the jar at `path` learned after `seen` (ms), sign-outs included, and
@@ -221,10 +312,79 @@ pub(crate) fn shared(cookie: &Value) -> bool {
 }
 
 /// Writes a session's own cookies into its profile, as its Chromium closes.
-pub(super) async fn keep_own(session: &str) -> Result<(), String> {
-    let cookies = all(session).await?;
+pub(super) fn keep_own(session: &str, cookies: &[Value]) -> Result<(), String> {
     let file = json!({ "saved": now_ms(), "cookies": cookies.iter().map(param).collect::<Vec<_>>() });
     crate::store::write_private_atomic(&own_path(session), file.to_string().as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Each running session's starting cookies, taken at its launch restore:
+/// what a close diffs against, so only what browsing changed is merged back
+/// and a cookie left untouched never overwrites a newer jar copy. In memory
+/// only — a restart loses it, and that session's next close merges nothing.
+static BASELINES: LazyLock<Mutex<HashMap<String, Vec<Value>>>> = LazyLock::new(Default::default);
+
+/// Records what `session` started with, in `param` shape.
+pub(crate) fn note_baseline(session: &str, cookies: &[Value]) {
+    BASELINES.lock().unwrap().insert(session.to_string(), cookies.iter().map(param).collect());
+}
+
+/// Takes and forgets `session`'s starting cookies, if it has them recorded.
+pub(super) fn take_baseline(session: &str) -> Option<Vec<Value>> {
+    BASELINES.lock().unwrap().remove(session)
+}
+
+/// Whether two cookie reads answer the same, field for field.
+pub(crate) fn same_cookies(a: &[Value], b: &[Value]) -> bool {
+    let index = |v: &[Value]| v.iter().map(|c| (key(c), param(c))).collect::<HashMap<Key, Value>>();
+    index(a) == index(b)
+}
+
+/// Every cookie the session's Chromium holds, waited on until two reads a
+/// short wait apart agree: at a sign-in's Done the site's rotating cookies
+/// can still be landing, and a diff read in that gap saves half a login.
+/// Bounded, so a site setting cookies forever still answers.
+pub(super) async fn all_stable(session: &str) -> Result<Vec<Value>, String> {
+    let mut prev = all(session).await?;
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let cur = all(session).await?;
+        if same_cookies(&prev, &cur) {
+            return Ok(cur);
+        }
+        prev = cur;
+    }
+    Ok(prev)
+}
+
+/// Merges what browsing changed in `session`'s Chromium into the jar, from
+/// the cookies it held at close against the ones it started with, and hands
+/// the result to every other running browser. Nothing without a recorded
+/// baseline, or every cookie it holds would read as its browsing's work.
+pub(super) async fn merge_on_close(session: &str, cookies: &[Value]) {
+    let Some(before) = take_baseline(session) else { return };
+    let changes = changes(&before, cookies);
+    if changes.is_empty() {
+        return;
+    }
+    match keep(&changes) {
+        Ok(merged) => push(session, &merged.applied).await,
+        Err(e) => eprintln!("[headless] could not merge {session}'s cookies back: {e}"),
+    }
+}
+
+/// Merges a still-running session's cookies back before its profile goes,
+/// for settle and delete. A Chromium already gone merged at its close, or
+/// crashed: either way its baseline goes unmerged.
+pub(crate) async fn merge_live(session: &str) {
+    if !BASELINES.lock().unwrap().contains_key(session) {
+        return;
+    }
+    match all(session).await {
+        Ok(cookies) => merge_on_close(session, &cookies).await,
+        Err(_) => {
+            take_baseline(session);
+        }
+    }
 }
 
 /// Every cookie the session's Chromium holds.
@@ -267,9 +427,11 @@ pub(crate) fn newest(cookies: impl Iterator<Item = (u64, Value)>, now_secs: f64)
     out
 }
 
-/// Loads a freshly launched Chromium's cookies, before its first tab.
+/// Loads a freshly launched Chromium's cookies, before its first tab, and
+/// records them as the baseline its close merges against.
 pub(super) async fn restore(session: &str) {
     let cookies = to_restore(session);
+    note_baseline(session, &cookies);
     if !cookies.is_empty() {
         set(session, &cookies).await;
     }
@@ -348,7 +510,7 @@ mod tests {
 
     #[test]
     fn a_sign_out_outranks_an_older_saved_login_and_a_newer_login_outranks_it() {
-        let gone = tombstone(&param(&cookie("sid", "secret")));
+        let gone = tombstone(&param(&cookie("sid", "secret")), 0.0);
         assert!(gone.get("value").is_none(), "a tombstone keeps no value");
         // A session closed before the sign-out still has the login in its file.
         assert!(newest([(10, cookie("sid", "old")), (20, gone.clone())].into_iter(), 0.0).is_empty());
@@ -391,6 +553,105 @@ mod tests {
         assert!(later.removed[0].get("value").is_none());
         assert!(since(&jar, second).0.is_empty());
         assert_eq!(since(&dir.join("none.json"), 7), (Changes::default(), 7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn temp_jar() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("wain-jar-{}", uuid::Uuid::new_v4()));
+        let jar = dir.join("cookies.json");
+        (dir, jar)
+    }
+
+    /// A persistent copy of `cookie`s rotation-prone namesake, as `param` keeps it.
+    fn lasting(name: &str, value: &str) -> Value {
+        let mut c = cookie(name, value);
+        c["domain"] = json!(".google.com");
+        c["session"] = json!(false);
+        c["expires"] = json!(2_000_000_000.0);
+        param(&c)
+    }
+
+    fn saved_cookie(jar: &Path, name: &str) -> Option<(u64, Value)> {
+        read_jar(jar).into_iter().find(|(_, c)| c["name"] == name)
+    }
+
+    #[test]
+    fn a_rotating_cookie_is_never_saved_as_a_tombstone_or_expired() {
+        let (dir, jar) = temp_jar();
+        let name = "__Secure-1PSIDTS";
+        keep_in(&jar, &Changes { set: vec![lasting(name, "fresh")], removed: vec![] }).unwrap();
+        // A rotation in flight read as a removal at a diff: no tombstone lands.
+        let merged = merge_in(&jar, &[], &[lasting(name, "fresh")], u64::MAX).unwrap();
+        assert!(merged.applied.is_empty(), "a rotating removal never reaches the jar");
+        let (_, kept) = saved_cookie(&jar, name).unwrap();
+        assert_eq!(kept["value"], "fresh");
+        assert_ne!(kept["removed"], true);
+        // An already-expired rotating copy does not overwrite the live one.
+        let mut dead = lasting(name, "stale");
+        dead["expires"] = json!(100.0);
+        let merged = merge_in(&jar, &[(u64::MAX, dead)], &[], u64::MAX).unwrap();
+        assert!(merged.applied.is_empty());
+        let (_, kept) = saved_cookie(&jar, name).unwrap();
+        assert_eq!(kept["value"], "fresh", "the live copy survives an expired one");
+        assert_eq!(kept["expires"], 2_000_000_000.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rotating_cookie_moving_partition_is_a_rotation_not_a_removal() {
+        let mut before = lasting("__Secure-1PSIDTS", "old");
+        before["partitionKey"] = json!({ "topLevelSite": "https://accounts.google.com" });
+        let mut after = lasting("__Secure-1PSIDTS", "new");
+        after["partitionKey"] = json!({ "topLevelSite": "https://google.com" });
+        let c = changes(&[before], &[after]);
+        assert!(c.removed.is_empty(), "the same cookie under its new partition is no sign-out");
+        assert_eq!(c.set.len(), 1);
+        assert_eq!(c.set[0]["value"], "new");
+    }
+
+    #[test]
+    fn an_older_copy_never_brings_back_a_signed_out_login() {
+        let (dir, jar) = temp_jar();
+        keep_in(&jar, &Changes { set: vec![param(&cookie("sid", "login"))], removed: vec![] }).unwrap();
+        let (_, signed_out) = keep_in(&jar, &Changes { set: vec![], removed: vec![param(&cookie("sid", "login"))] }).unwrap();
+        let merged = merge_in(&jar, &[(1, param(&cookie("sid", "older-copy")))], &[], u64::MAX).unwrap();
+        assert!(merged.applied.set.is_empty(), "a copy older than the sign-out loses");
+        let (since, _) = since(&jar, 0);
+        assert_eq!(since.set.len(), 0);
+        assert_eq!(since.removed.len(), 1, "the sign-out still stands");
+        // A login made after it wins again.
+        let merged = merge_in(&jar, &[(signed_out + 1000, param(&cookie("sid", "back-in")))], &[], u64::MAX).unwrap();
+        assert_eq!(merged.applied.set.len(), 1);
+        assert_eq!(saved_cookie(&jar, "sid").unwrap().1["value"], "back-in");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_closes_in_turn_leave_the_newer_state() {
+        let (dir, jar) = temp_jar();
+        merge_in(&jar, &[(1000, lasting("token", "first"))], &[], u64::MAX).unwrap();
+        let (first_saved, _) = saved_cookie(&jar, "token").unwrap();
+        // A second session closing later, its copy made after the first merge.
+        let merged = merge_in(&jar, &[(first_saved + 1000, lasting("token", "second"))], &[], u64::MAX).unwrap();
+        assert_eq!(merged.applied.set[0]["value"], "second");
+        // And a third closing after both, holding the oldest copy, changes nothing.
+        let merged = merge_in(&jar, &[(1000, lasting("token", "first"))], &[], u64::MAX).unwrap();
+        assert!(merged.applied.set.is_empty());
+        assert_eq!(saved_cookie(&jar, "token").unwrap().1["value"], "second");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sign_out_tombstone_outlives_the_dead_cookies_own_expiry() {
+        let (dir, jar) = temp_jar();
+        keep_in(&jar, &Changes { set: vec![lasting("sid", "login")], removed: vec![] }).unwrap();
+        let mut gone = lasting("sid", "login");
+        gone["expires"] = json!(100.0);
+        keep_in(&jar, &Changes { set: vec![], removed: vec![gone] }).unwrap();
+        let (_, kept) = saved_cookie(&jar, "sid").expect("the tombstone is kept, not filtered away with the entry it replaced");
+        assert_eq!(kept["removed"], true);
+        assert!(kept.get("expires").is_none(), "a past expiry is not copied onto the tombstone");
+        assert_eq!(since(&jar, 0).0.removed.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

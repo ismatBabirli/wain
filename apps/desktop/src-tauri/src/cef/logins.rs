@@ -5,10 +5,12 @@
 //! **Each session keeps its own profile; only logins move.** Log in on a card
 //! reads the session's cookies (`browser_login_begin`), Done reads them again
 //! and keeps what changed (`browser_login_done`): in the jar, and in every
-//! profile open now. A profile opening later takes what the jar learned since
-//! it last looked (`load`), told by the jar's own clock in a mark beside its
-//! cookies, so a cookie a session rotated after a login is never set back to
-//! the jar's older copy.
+//! profile open now. A profile closing merges what browsing refreshed back
+//! the same way (#529, `merge_closed` at context removal), newest creation
+//! winning over the jar's saved stamp. A profile opening later takes what
+//! the jar learned since it last looked (`load`), told by the jar's own
+//! clock in a mark beside its cookies, so a cookie a session rotated after a
+//! login is never set back to the jar's older copy.
 //!
 //! **Seeded once per home** from the profiles already on disk, the newest
 //! copy of each cookie winning (`seed`). The jar's file is the mark.
@@ -236,7 +238,18 @@ pub async fn browser_login_begin(session_id: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn browser_login_done(session_id: String) -> Result<(), String> {
     let Some(before) = BEFORE.lock().unwrap().remove(&session_id) else { return Ok(()) };
-    let after = all(context(&session_id).await?).await?;
+    let ctx = context(&session_id).await?;
+    // Until the reads settle: a sign-in's rotating cookies can land after
+    // Done is pressed, and a diff read in that gap saves half a login (#529).
+    let mut after = all(ctx.clone()).await?;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let cur = all(ctx.clone()).await?;
+        if jar::same_cookies(&after, &cur) {
+            break;
+        }
+        after = cur;
+    }
     let mut changes = jar::changes(&before, &after);
     changes.set.retain(jar::shared);
     changes.removed.retain(jar::shared);
@@ -245,8 +258,44 @@ pub async fn browser_login_done(session_id: String) -> Result<(), String> {
     }
     // After the seed, which skips a jar already on disk.
     seeded().await;
-    let (_, at) = jar::keep_in(&jar::app_jar_path(), &changes).map_err(|e| format!("could not keep the login: {e}"))?;
-    spread(Some(session_id), changes, at)
+    let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
+    let merged =
+        jar::merge_in(&jar::app_jar_path(), &sets, &changes.removed, u64::MAX).map_err(|e| format!("could not keep the login: {e}"))?;
+    spread(Some(session_id), merged.applied, merged.at)
+}
+
+/// Merges a closing profile's refreshed cookies back into the jar (#529):
+/// a cookie whose creation is newer than the jar's saved copy of it wins,
+/// and a persistent jar cookie this profile had taken but no longer holds
+/// reads as removed there, at the profile's own jar clock — so a sign-out
+/// made by browsing, with no card, still sticks. Spawns its own task: the
+/// caller is the main thread, taking the context out of the map.
+pub(super) fn merge_closed(session: String, ctx: RequestContext) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(cookies) = all(ctx).await else { return };
+        seeded().await;
+        let path = jar::app_jar_path();
+        let seen_at = seen(&session);
+        let present: std::collections::HashSet<jar::Key> = cookies.iter().map(|c| jar::key(&jar::param(c))).collect();
+        let removed: Vec<Value> = jar::read_jar(&path)
+            .into_iter()
+            .filter(|(saved, c)| !jar::removed(c) && *saved <= seen_at && jar::persistent(c) && !present.contains(&jar::key(c)))
+            .map(|(_, c)| c)
+            .collect();
+        let sets: Vec<(u64, Value)> = cookies
+            .iter()
+            .map(|c| ((c["creation"].as_f64().unwrap_or(0.0) * 1000.0) as u64, jar::param(c)))
+            .filter(|(_, c)| jar::shared(c))
+            .collect();
+        match jar::merge_in(&path, &sets, &removed, seen_at) {
+            Ok(merged) => {
+                if !merged.applied.is_empty() {
+                    let _ = spread(Some(session), merged.applied, merged.at);
+                }
+            }
+            Err(e) => eprintln!("[browser] could not merge {session}'s cookies back: {e}"),
+        }
+    });
 }
 
 /// Starts the seed with Chromium, so logins from before the jar are shared
