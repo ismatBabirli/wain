@@ -228,7 +228,7 @@ pub async fn install_agent(harness: Harness) -> Result<(), String> {
         #[cfg(windows)]
         if harness == Harness::Pi {
             crate::tool_install::ensure_node().await.map_err(|err| match err.as_str() {
-                crate::tool_install::NO_INSTALLER => "pi needs Node.js 22.19 or newer: install it from nodejs.org".to_string(),
+                crate::tool_install::NO_INSTALLER => "pi needs Node.js 22.19 or newer. Install it from nodejs.org.".to_string(),
                 _ => format!("pi needs Node.js, and installing it failed: {err}"),
             })?;
         }

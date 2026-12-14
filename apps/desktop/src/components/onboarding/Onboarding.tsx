@@ -1,4 +1,6 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { ArrowUpRight } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 import AgentIcon from "@/components/AgentIcon";
 import BotAvatar from "@/components/BotAvatar";
@@ -12,6 +14,7 @@ import { cn } from "@/lib/utils";
 import type { Bot } from "@/types/events";
 
 import BotTiles from "./BotTiles";
+import GhSignIn from "./GhSignIn";
 import MuteButton from "./MuteButton";
 import Welcome, { MUSIC_UP_AT } from "./Welcome";
 import { type AgentSetup, type GithubSetup, type SetupState, useAgentSetup, useGithubSetup } from "./agents";
@@ -97,22 +100,42 @@ function Setup({ agents, github, onNext }: { agents: AgentSetup; github: GithubS
         </h1>
         <div className="ob-in flex flex-col gap-[2px]" style={{ animationDelay: "80ms" }}>
           <GateCards>
-            {agents.rows.map((row, i) => (
-              <SetupCard
+            {agents.rows.map((row, i) =>
+              shown[i] === "failed" && row.error ? null : (
+                <SetupCard
+                  key={row.harness}
+                  icon={<AgentIcon harness={row.harness} className="size-8 text-white/90" />}
+                  label={row.label}
+                  state={shown[i]}
+                  error={row.error}
+                  onAct={() => agents.act(row.harness)}
+                />
+              ),
+            )}
+          </GateCards>
+          {/* A failed install leaves the grid as its own checklist row below
+              it: the message, its next step at the trailing edge, and the
+              step indicator after that (Paper a6FIK). */}
+          {agents.rows.map((row, i) =>
+            shown[i] === "failed" && row.error ? (
+              <FailedSetupRow
                 key={row.harness}
-                icon={<AgentIcon harness={row.harness} className="size-8 text-white/90" />}
+                icon={<AgentIcon harness={row.harness} className="size-5 text-white/90" />}
                 label={row.label}
-                state={shown[i]}
                 error={row.error}
                 onAct={() => agents.act(row.harness)}
               />
-            ))}
-          </GateCards>
-          <SetupCard
-            wide
-            icon={<GitHubIcon className="size-8 text-white/90" />}
-            label="GitHub CLI"
+            ) : null,
+          )}
+          <GithubSetupRow
             state={ghState}
+            detail={
+              ghState === "signin" || ghState === "signing"
+                ? "Sign in to use pull requests and checks."
+                : ghState === "ready" && github.user
+                  ? `Signed in as @${github.user}`
+                  : undefined
+            }
             error={github.error}
             onAct={github.act}
           />
@@ -123,6 +146,7 @@ function Setup({ agents, github, onNext }: { agents: AgentSetup; github: GithubS
           <span className="text-white/70">Settings → Privacy</span>.
         </p>
       </div>
+      <GhSignIn open={github.signingIn} onClose={github.closeSignIn} onSignedIn={github.signedIn} />
     </main>
   );
 }
@@ -152,12 +176,17 @@ const DETAIL: Record<SetupState, string> = {
 };
 
 /// The gate's card, with the state in the corner where the gate puts its
-/// arrow. `wide` lays a lone card out in a row, icon first, for GitHub.
-function SetupCard({
+/// arrow. `wide` lays a lone card out in a row, icon first, for GitHub. A
+/// failure's reason takes the detail's slot, with its own button where there
+/// is a next step to press ("Open terminal", "Install Git", "Sign in").
+export function SetupCard({
   icon,
   label,
   state,
   error,
+  detail,
+  actionLabel,
+  actionId,
   wide = false,
   onAct,
 }: {
@@ -165,21 +194,47 @@ function SetupCard({
   label: string;
   state: SetupState;
   error: string | null;
+  /// The detail line where it isn't the state's own word (the GitHub row's
+  /// sign-in sentence, the signed-in name).
+  detail?: string;
+  /// A pill button for the one next step, drawn in place of the corner arrow
+  /// on the wide row and under the error on a tall card.
+  actionLabel?: string;
+  /// Where dialog Cancel returns focus (the GitHub row's Sign in).
+  actionId?: string;
   wide?: boolean;
   onAct: () => void;
 }) {
   const actionable = state === "install" || state === "signin" || state === "signing" || state === "failed";
-  const Tag = actionable ? "button" : "div";
+  const hasAction = !!actionLabel && (state === "failed" || state === "signin");
+  const Tag = actionable && !hasAction ? "button" : "div";
+  /// The failure's reason replaces the detail: it is the only thing the reader
+  /// can act on, and a tooltip nobody opens is where it used to hide.
+  const detailText = state === "failed" && error ? error : (detail ?? DETAIL[state]);
+  const pill = (
+    <button
+      id={actionId}
+      type="button"
+      onClick={onAct}
+      className={cn(
+        "shrink-0 rounded-full bg-white px-4 py-1.5 text-[13px] leading-[18px] font-medium text-black transition-colors hover:bg-white/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60",
+        !wide && "mt-3 self-start",
+      )}
+    >
+      {actionLabel}
+    </button>
+  );
   const text = (
     <span className="flex min-w-0 flex-col gap-0.5">
       <span className="truncate text-[17px] leading-6 tracking-[-0.01em] text-white/80">{label}</span>
-      <span className={cn("text-[13px] leading-[18px]", actionable ? "text-white/70" : "text-white/40")}>{DETAIL[state]}</span>
+      <span className={cn("text-[13px] leading-[18px]", actionable ? "text-white/70" : "text-white/40")}>{detailText}</span>
+      {hasAction && !wide && pill}
     </span>
   );
   return (
     <Tag
-      type={actionable ? "button" : undefined}
-      onClick={actionable ? onAct : undefined}
+      type={actionable && !hasAction ? "button" : undefined}
+      onClick={actionable && !hasAction ? onAct : undefined}
       title={state === "failed" ? (error ?? undefined) : undefined}
       className={cn(
         "flex min-w-0 flex-1 basis-0 bg-[#1C1C1C] p-6 text-left",
@@ -191,7 +246,7 @@ function SetupCard({
         <>
           {icon}
           <span className="flex-1">{text}</span>
-          <Corner state={state} />
+          {hasAction ? pill : <Corner state={state} />}
         </>
       ) : (
         <>
@@ -201,6 +256,145 @@ function SetupCard({
           </span>
           {text}
         </>
+      )}
+    </Tag>
+  );
+}
+
+/// Manual download addresses inside a failure sentence, linked where they
+/// stand (Paper a6FIK): the word is the address, underlined in the mention
+/// accent, and nothing else in the sentence is a link.
+const MANUAL_LINKS: [string, string][] = [
+  ["git-scm.com", "https://git-scm.com/downloads/win"],
+  ["nodejs.org", "https://nodejs.org/"],
+];
+
+function linkedError(error: string): ReactNode {
+  for (const [word, url] of MANUAL_LINKS) {
+    const at = error.indexOf(word);
+    if (at < 0) continue;
+    return (
+      <>
+        {error.slice(0, at)}
+        <a
+          href={url}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void openUrl(url);
+          }}
+          className="text-accent-mention underline decoration-1 underline-offset-2"
+        >
+          {word}
+        </a>
+        {error.slice(at + word.length)}
+      </>
+    );
+  }
+  return error;
+}
+
+/// One failed agent as a horizontal checklist row (Paper a6FIK): icon, name
+/// and what to do about it, the next step's outlined button right-aligned,
+/// then the step indicator — a spinner while the terminal install runs its
+/// course, an empty circle where the download is the reader's to fetch.
+export function FailedSetupRow({
+  icon,
+  label,
+  error,
+  onAct,
+}: {
+  icon: ReactNode;
+  label: string;
+  error: string;
+  onAct: () => void;
+}) {
+  const terminal = error === "Finish the install in the terminal";
+  const actionLabel = terminal ? "Open terminal" : error.includes("needs Git for Windows to run.") ? "Install Git" : undefined;
+  return (
+    <div
+      onClick={onAct}
+      className="flex min-h-16 cursor-pointer items-center gap-3 rounded-lg border border-white/10 bg-[#1C1C1C] px-4 py-2.5 text-left transition-colors hover:bg-[#242424]"
+    >
+      <span className="flex w-5 shrink-0 items-center justify-center">{icon}</span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-sm leading-4 font-medium text-white/90">{label}</span>
+        <span className="text-sm leading-[18px] text-white/50">{linkedError(error)}</span>
+      </span>
+      {actionLabel && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onAct();
+          }}
+          className="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/25 px-3 text-[13px] leading-4 text-white/85 transition-colors hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none"
+        >
+          {actionLabel}
+          {terminal && <ArrowUpRight className="size-3" />}
+        </button>
+      )}
+      {terminal ? (
+        <Corner state="installing" />
+      ) : (
+        <svg width="16" height="16" viewBox="0 0 24 24" className="shrink-0" aria-hidden>
+          <circle cx="12" cy="12" r="8" fill="none" stroke="#FFFFFF66" strokeWidth="2" />
+        </svg>
+      )}
+    </div>
+  );
+}
+
+/// The GitHub CLI row as a compact checklist row (Paper a6FPG): the smaller
+/// leading icon, its sentence or signed-in name, Sign in where that is the
+/// next step, and the hollow circle at the far right while cancelled — the
+/// check once signed in, a spinner while gh is being read.
+export function GithubSetupRow({
+  state,
+  detail,
+  error,
+  onAct,
+}: {
+  state: SetupState;
+  detail?: string;
+  error: string | null;
+  onAct: () => void;
+}) {
+  const detailText = state === "failed" && error ? error : (detail ?? DETAIL[state]);
+  const actionable = state === "install" || state === "signin" || state === "signing" || state === "failed";
+  const Tag = actionable && state !== "signin" ? "button" : "div";
+  return (
+    <Tag
+      type={actionable && state !== "signin" ? "button" : undefined}
+      onClick={actionable && state !== "signin" ? onAct : undefined}
+      className={cn(
+        "flex min-h-16 items-center gap-3 rounded-lg border border-white/10 bg-[#1C1C1C] px-4 py-2.5 text-left",
+        actionable && "cursor-pointer transition-colors hover:bg-[#242424]",
+      )}
+    >
+      <span className="flex w-5 shrink-0 items-center justify-center">
+        <GitHubIcon className="size-5 text-white/90" />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-sm leading-4 font-medium text-white/90">GitHub CLI</span>
+        <span className={cn("text-sm leading-[18px]", actionable ? "text-white/50" : "text-white/40")}>{detailText}</span>
+      </span>
+      {state === "signin" && (
+        <button
+          id="gh-signin-action"
+          type="button"
+          onClick={onAct}
+          className="flex h-7 shrink-0 items-center justify-center rounded-lg border border-white/25 bg-white px-3 text-[13px] leading-4 font-medium text-black transition-colors hover:bg-white/85 focus-visible:ring-2 focus-visible:ring-white/60 focus-visible:outline-none"
+        >
+          Sign in
+        </button>
+      )}
+      {state === "signin" ? (
+        <svg width="16" height="16" viewBox="0 0 24 24" className="shrink-0" aria-hidden>
+          <circle cx="12" cy="12" r="8" fill="none" stroke="#FFFFFF66" strokeWidth="2" />
+        </svg>
+      ) : (
+        <Corner state={state} />
       )}
     </Tag>
   );

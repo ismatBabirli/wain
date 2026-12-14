@@ -19,7 +19,9 @@ const HARNESSES = HARNESS_ORDER.filter((h) => !(IS_WINDOWS && h === "fx"));
 /// Agents whose shell is Git Bash on Windows: Claude Code runs under it, pi's
 /// bash tool needs it.
 const ON_GIT_BASH: Harness[] = ["claude_code", "pi"];
-const NEEDS_GIT = " needs Git for Windows: ";
+/// The mark a Git install failure carries into the row's error slot, so the
+/// reader's next press retries Git rather than the agent's own install.
+const needsGit = (harness: Harness) => `${AGENT_LABELS[harness]} needs Git for Windows`;
 
 export type AgentSetup = {
   rows: SetupRow[];
@@ -110,8 +112,8 @@ export function useAgentSetup(): AgentSetup {
       // download page is the way out, not this step again and again.
       if (String(err) === "no-installer") {
         void openUrl("https://git-scm.com/downloads/win");
-        mark(harness, "failed", `${AGENT_LABELS[harness]}${NEEDS_GIT}install it from git-scm.com`);
-      } else mark(harness, "failed", `${AGENT_LABELS[harness]}${NEEDS_GIT}${err}`);
+        mark(harness, "failed", `${needsGit(harness)}. Install it from git-scm.com.`);
+      } else mark(harness, "failed", `${needsGit(harness)} to run.`);
       return false;
     }
   };
@@ -125,8 +127,9 @@ export function useAgentSetup(): AgentSetup {
       const error = String(err);
       // curl's install could not ask for the password here, or no package
       // manager Wain knows could install it; sudo can, in a terminal. The
-      // reader turning the prompt down resets the row instead of failing it.
-      if (error === "no-privilege" || error === "no-installer") return inTerminalInstall(harness);
+      // row names that next step and its Open terminal button takes it there;
+      // the reader turning the prompt down resets the row instead of failing it.
+      if (error === "no-privilege" || error === "no-installer") return mark(harness, "failed", "Finish the install in the terminal");
       if (error === "cancelled") return mark(harness, null);
       return mark(harness, "failed", error);
     }
@@ -141,7 +144,7 @@ export function useAgentSetup(): AgentSetup {
     const installed = agents?.find((a) => a.harness === harness)?.installed;
     // A Git install that failed is tried again, not handed to the agent's own,
     // and an installed agent's failure was its sign-in's.
-    const gitFailed = row.state === "failed" && !!row.error?.includes(NEEDS_GIT);
+    const gitFailed = row.state === "failed" && !!row.error?.startsWith(needsGit(harness));
     if (row.state === "signin" || row.state === "signing" || (row.state === "failed" && installed))
       void gitFirst(harness).then((ok) => (ok ? signIn(harness) : undefined));
     else if (gitFailed) void install(harness);
@@ -156,7 +159,17 @@ export function useAgentSetup(): AgentSetup {
   };
 }
 
-export type GithubSetup = { state: SetupState; error: string | null; act: () => void };
+export type GithubSetup = {
+  state: SetupState;
+  error: string | null;
+  /// Who `gh` is signed in as, where it is; the row draws it once it lands.
+  user: string | null;
+  /// The in-app sign-in dialog is open (off a Mac; a Mac keeps its terminal).
+  signingIn: boolean;
+  act: () => void;
+  closeSignIn: () => void;
+  signedIn: () => void;
+};
 
 /// `gh` on this machine, installed and signed in, read the way Settings reads
 /// it and read again whenever the window comes back from a terminal or a
@@ -164,6 +177,8 @@ export type GithubSetup = { state: SetupState; error: string | null; act: () => 
 export function useGithubSetup(): GithubSetup {
   const [known, setKnown] = useState<SetupState>("checking");
   const [doing, setDoing] = useState<{ state: SetupState; error?: string } | null>(null);
+  const [user, setUser] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
 
   /// Reads gh again and answers what it found.
   const read = useCallback(async (): Promise<SetupState> => {
@@ -176,6 +191,7 @@ export function useGithubSetup(): GithubSetup {
     setDoing((d) => (d?.state === "failed" ? null : d));
     const view = await invoke<IntegrationsView>("get_integrations", {}, LOCAL).catch(() => null);
     const next = view?.github ? "ready" : "signin";
+    setUser(view?.github?.userId ?? null);
     setKnown(next);
     return next;
   }, []);
@@ -187,8 +203,22 @@ export function useGithubSetup(): GithubSetup {
 
   const signIn = () => {
     setDoing({ state: "signing" });
+    // Off a Mac the dialog holds the code here; a Mac keeps its terminal.
+    if (!IS_MAC) return setSigningIn(true);
     invoke("run_gh_login", { server: null }, LOCAL).catch(() => setDoing(null));
   };
+
+  /// The dialog closed without landing: back to the row's sign-in state.
+  const closeSignIn = useCallback(() => {
+    setSigningIn(false);
+    setDoing(null);
+  }, []);
+
+  /// The dialog landed: read `gh` again, which clears the signing state.
+  const signedIn = useCallback(() => {
+    setSigningIn(false);
+    void read().then(() => setDoing(null));
+  }, [read]);
 
   /// The install in a terminal: sudo can ask for the password there, and
   /// winget shows its progress. GitHub's page where there is no terminal
@@ -221,14 +251,14 @@ export function useGithubSetup(): GithubSetup {
             setDoing(null);
             void openUrl(GH_PAGE);
           } else if (error === "no-privilege") {
-            setDoing({ state: "failed", error: "Finish the install in the terminal" });
+            setDoing({ state: "failed" });
             installByHand();
           } else setDoing({ state: "failed", error });
         });
     }
   };
 
-  return { state, error: doing?.error ?? null, act };
+  return { state, error: doing?.error ?? null, user, signingIn, act, closeSignIn, signedIn };
 }
 
 const GH_PAGE = "https://cli.github.com";

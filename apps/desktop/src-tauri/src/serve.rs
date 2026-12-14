@@ -1850,7 +1850,7 @@ async fn connection(
     // at connect. `transcription` is whether the models can be managed here,
     // ready or not, and `app` what `dictation` alone used to say.
     let dictation = cfg!(feature = "desktop") || crate::transcription::dictation_ready().await;
-    let welcome = json!({
+    let mut welcome = json!({
         "v": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
         "release": option_env!("WAIN_CLI_VERSION"),
@@ -1896,6 +1896,14 @@ async fn connection(
         // place, keeping its token (#423).
         "remoteAddress": crate::remote_access::get_remote_access().address,
     });
+    // `gh` signs in in the desktop app's own dialog (`gh_sign_in_*`, #530), so
+    // only a server with that app behind it sends this: a phone then tells its
+    // reader to finish there, and a headless server without the app keeps the
+    // older copy-the-command fallback.
+    #[cfg(feature = "desktop")]
+    {
+        welcome["githubSignIn"] = json!(1);
+    }
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
     let hello = serde_json::from_str::<Hello>(&hello).ok();
@@ -2836,6 +2844,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         mark_pr_ready(cwd: String, number: u64) => github::mark_pr_ready(cwd, number).await;
         recheck_gh() => ok(github::recheck_gh().await);
         install_gh() => github::install_gh().await;
+        gh_sign_in_start() => crate::gh_signin::gh_sign_in_start().await;
+        gh_sign_in_wait() => crate::gh_signin::gh_sign_in_wait().await;
+        gh_sign_in_cancel() => ok(crate::gh_signin::gh_sign_in_cancel().await);
         ensure_git() => crate::tool_install::ensure_git().await;
         merge_access(cwd: String) => ok(github::merge_access(cwd).await);
         get_integrations() => ok(issues::get_integrations().await);
@@ -3509,6 +3520,9 @@ mod tests {
         assert_eq!(welcome["botTemplates"], 1);
         // And that it holds terminals, which a phone's terminal button waits on (#271).
         assert_eq!(welcome["terminals"], 1);
+        // And that `gh` signs in in its own dialog, which a phone's Issues
+        // sign-in state waits on (#530).
+        assert_eq!(welcome["githubSignIn"], 1);
     }
 
     /// Add in the template gallery reaches a remote server as a command of

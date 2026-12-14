@@ -20,7 +20,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -479,8 +481,10 @@ private fun ConnectTracker(tracker: String, server: String, connected: (Integrat
     var failure by remember { mutableStateOf<String?>(null) }
     var copied by remember { mutableStateOf(false) }
     val place = store.name(server)
+    // Where this server's `gh` signs in inside Wain (#530): the reader finishes there and checks again here. An older server keeps the copy-the-command fallback below.
+    val signInHere = store.connection(server)?.welcome?.githubSignIn != null
     Column(Modifier.padding(horizontal = 20.dp).padding(top = Wain.Space.xl), verticalArrangement = Arrangement.spacedBy(Wain.Space.m)) {
-        Text(if (tracker == "linear") "Connect Linear" else "GitHub CLI is logged out", style = Wain.Font.title)
+        Text(if (tracker == "linear") "Connect Linear" else if (signInHere) "Sign in to GitHub" else "GitHub CLI is logged out", style = if (tracker != "linear" && signInHere) Wain.Font.title.copy(fontWeight = FontWeight.Normal) else Wain.Font.title)
         if (tracker == "linear") {
             Text("Paste a personal API key. $place keeps it and reads Linear with it.", style = Wain.Font.subhead.copy(color = Wain.secondary))
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).padding(14.dp)) {
@@ -510,8 +514,8 @@ private fun ConnectTracker(tracker: String, server: String, connected: (Integrat
             Text("Make a key in Linear", Modifier.clickable { runCatching { uri.openUri("https://linear.app/settings/account/security") } },
                 style = Wain.Font.subhead.copy(color = Wain.link))
         } else {
-            Text("Issues on GitHub come from the GitHub CLI on $place. Run this there, then check again.", style = Wain.Font.subhead.copy(color = Wain.secondary))
-            Row(
+            Text(if (signInHere) "Finish signing in to GitHub in Wain on $place. Then check again here." else "Issues on GitHub come from the GitHub CLI on $place. Run this there, then check again.", style = Wain.Font.subhead.copy(color = Wain.secondary))
+            if (!signInHere) Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised)
                     .clickable { clipboard.setText(AnnotatedString("gh auth login")); copied = true }.padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -519,7 +523,30 @@ private fun ConnectTracker(tracker: String, server: String, connected: (Integrat
                 Text("gh auth login", Modifier.weight(1f), style = Wain.Font.code)
                 Icon(if (copied) Icons.Filled.Check else Icons.Outlined.ContentCopy, "Copy gh auth login", Modifier.size(18.dp), tint = Wain.secondary)
             }
-            CapsuleButton(if (busy) "Checking…" else "Check again") {
+            // The sign-in state's compact pill at the leading edge (Paper
+            // a6FRL/a6FRM): the strong inverse fill in either mode, where
+            // CapsuleButton's raised fill would wash out in light.
+            if (signInHere) Row(
+                Modifier.height(40.dp).clip(CircleShape).background(Wain.text)
+                    .clickable(enabled = !busy) {
+                        scope.launch {
+                            busy = true
+                            try {
+                                runCatching { store.call(server, "recheck_gh").bool }
+                                val next = runCatching { decodeOrNull<Integrations>(store.call(server, "get_integrations")) }.getOrNull() ?: return@launch
+                                if (next.github == null) failure = "Still not signed in on $place."
+                                connected(next)
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }.padding(horizontal = 24.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(if (busy) "Checking…" else "Check again", style = Wain.Font.subhead.copy(color = Wain.page, fontWeight = FontWeight.Medium))
+            }
+            if (!signInHere) CapsuleButton(if (busy) "Checking…" else "Check again") {
                 if (busy) return@CapsuleButton
                 scope.launch {
                     busy = true

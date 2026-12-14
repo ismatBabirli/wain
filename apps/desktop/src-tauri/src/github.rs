@@ -1084,10 +1084,7 @@ pub async fn install_gh_in_terminal() -> Result<(), String> {
 /// A device code as `gh` draws it: two groups of four to six capitals and
 /// digits around a dash. gh 2.107 brackets it — "One-time code (9497-68A4)
 /// copied to clipboard" — so brackets split like whitespace and colons do.
-/// Our sign-in runs in a real terminal, where `gh` prints the code itself;
-/// this is the parse an in-app sign-in would use, kept tested so the
-/// bracketed form cannot regress unread.
-#[allow(dead_code)]
+/// The parse [`crate::gh_signin`] drives the in-app sign-in dialog with.
 pub(crate) fn device_code(text: &str) -> Option<String> {
     text.split(|c: char| c.is_whitespace() || matches!(c, ':' | '(' | ')')).find_map(|word| {
         let (a, b) = word.split_once('-')?;
