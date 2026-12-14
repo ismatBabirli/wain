@@ -407,20 +407,31 @@ nobody. A frame never enters the event broadcast; it goes to its watchers alone.
 **Keeping the login** ([logins.rs](src-tauri/src/headless/logins.rs)):
 
 - **One jar per server**, `<home>/browser/logins/cookies.json`, `0600` in a
-  `0700` folder, which neither settle nor the launch sweep touches (they judge
-  uuid-named profiles only). Every session on the server shares it — Ismat's
-  decision, as Grok Bot shares one per account. Anyone holding the server's
-  token can already run shells there.
-- **Only what the drive changed.** Done diffs the browser's cookies against
-  the ones read at the take: set or changed cookies go into the jar, and a
-  removed one — a sign-out — stays as a dated tombstone with no value, since a
-  session closed before the sign-out still holds the cookie in its own file
-  and would come back signed in. Merged by name, domain, path and partition,
-  never replaced, since every vendor with saved profiles warns the last writer
-  wins.
+  `0700` folder, which neither settle nor the launch sweep removes (they judge
+  uuid-named profiles only; settle merges into it, below). Every session on
+  the server shares it — Ismat's decision, as Grok Bot shares one per account.
+  Anyone holding the server's token can already run shells there.
+- **What the drive changed, and what browsing refreshed** (#529). Done diffs
+  the browser's cookies against the ones read at the take: set or changed
+  cookies go into the jar, and a removed one — a sign-out — stays as a dated
+  tombstone with no value, since a session closed before the sign-out still
+  holds the cookie in its own file and would come back signed in. At a clean
+  close or settle, the diff against the cookies the launch actually held
+  (read back after the restore lands) merges too, shared cookies only —
+  localhost and private-network cookies stay the session's own. Merged by
+  name, domain, path and partition, never replaced, since every vendor with
+  saved profiles warns the last writer wins. Ordering: a copy older than a
+  tombstone's stamp never resurrects it; between live copies a close merge
+  lets the later expiry win (rotations carry expiry forward from issue),
+  while a drive's login always wins; Google's rotating PSIDTS/SIDCC family
+  is never tombstoned and an expired copy never replaces a live entry; a
+  cookie past its own expiry is no sign-out, and a close removal never
+  tombstones over a different live login saved since.
 - **Pushed into every running browser** on the server with
-  `Storage.setCookies`; a removed one is set again already expired, which
-  deletes it. A browser launched later reads the jar.
+  `Storage.setCookies` on a drive's Done, each recipient's baseline moved by
+  what it was sent; a removed one is set again already expired, which
+  deletes it. A close merge pushes nothing — live copies are at least as
+  fresh. A browser launched later reads the jar.
 - **A launch loads both** the jar and the session's own `wain-cookies.json`,
   and where both hold one cookie, the one saved later wins: a jar written after
   the session closed is a newer login, a session closed after the login may
