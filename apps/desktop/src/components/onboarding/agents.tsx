@@ -127,8 +127,9 @@ export function useAgentSetup(): AgentSetup {
       const error = String(err);
       // curl's install could not ask for the password here, or no package
       // manager Wain knows could install it; sudo can, in a terminal. The
-      // reader turning the prompt down resets the row instead of failing it.
-      if (error === "no-privilege" || error === "no-installer") return inTerminalInstall(harness);
+      // row names that next step and its Open terminal button takes it there;
+      // the reader turning the prompt down resets the row instead of failing it.
+      if (error === "no-privilege" || error === "no-installer") return mark(harness, "failed", "Finish the install in the terminal");
       if (error === "cancelled") return mark(harness, null);
       return mark(harness, "failed", error);
     }
@@ -250,7 +251,8 @@ export function useGithubSetup(): GithubSetup {
             setDoing(null);
             void openUrl(GH_PAGE);
           } else if (error === "no-privilege") {
-            setDoing({ state: "failed", error: "Finish the install in the terminal" });
+            setDoing({ state: "failed" });
+            installByHand();
           } else setDoing({ state: "failed", error });
         });
     }

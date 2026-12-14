@@ -102,7 +102,7 @@ final class PullsIssuesTests: XCTestCase {
     /// the server sends `githubSignIn`, so the page tells the reader to finish
     /// in Wain on the server rather than copying a command there.
     func testGithubSignIn() throws {
-        let app = try pair(["-issues.tracker", "github"])
+        let app = try pair(["-issues.tracker", "github"], name: "Studio PC")
         sleep(3)
         app.buttons["Tasks"].firstMatch.tap()
         openPage(app, "Issues")
@@ -112,6 +112,21 @@ final class PullsIssuesTests: XCTestCase {
         XCTAssertFalse(app.buttons["gh auth login"].exists, "the legacy copy button drew")
         sleep(2)
         snap(app, "15-issues-github-signin")
+    }
+
+    /// The same page against a server that sends no `githubSignIn` (a
+    /// headless `wain-serve`): the legacy fallback, copy-the-command row and
+    /// all, exactly as it was before the sign-in state (#530).
+    func testGithubSignInFallback() throws {
+        let app = try pair(["-issues.tracker", "github"], name: "Studio PC")
+        sleep(3)
+        app.buttons["Tasks"].firstMatch.tap()
+        openPage(app, "Issues")
+        let title = app.staticTexts["GitHub CLI is logged out"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 60), "no legacy fallback")
+        XCTAssertTrue(app.buttons["gh auth login"].waitForExistence(timeout: 10), "no copy-the-command row")
+        sleep(2)
+        snap(app, "16-issues-github-fallback")
     }
 
     /// The PR titled `TEST_RUNNER_WAIN_PR_TITLE`: a comment opening in place, Share's sheet, and play's
@@ -217,7 +232,7 @@ final class PullsIssuesTests: XCTestCase {
         app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
     }
 
-    private func pair(_ arguments: [String] = []) throws -> XCUIApplication {
+    private func pair(_ arguments: [String] = [], name: String = "This Mac") throws -> XCUIApplication {
         guard let url = env["WAIN_URL"], let token = env["WAIN_TOKEN"] else {
             throw XCTSkip("set TEST_RUNNER_WAIN_URL and TEST_RUNNER_WAIN_TOKEN")
         }
@@ -225,7 +240,7 @@ final class PullsIssuesTests: XCTestCase {
         app.launchArguments = ["-servers", ""] + arguments
         app.launch()
         var link = URLComponents(string: "wain://connect")!
-        link.queryItems = [.init(name: "url", value: url), .init(name: "token", value: token), .init(name: "name", value: "This Mac")]
+        link.queryItems = [.init(name: "url", value: url), .init(name: "token", value: token), .init(name: "name", value: name)]
         app.open(link.url!)
         let add = app.buttons["Add"]
         XCTAssertTrue(add.waitForExistence(timeout: 10), "the link opened no add sheet")

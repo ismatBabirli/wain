@@ -825,9 +825,15 @@ private struct ConnectTracker: View {
             } else if signInHere {
                 Text("Finish signing in to GitHub in Wain on \(place). Then check again here.")
                     .font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
-                Button { Task { await recheck() } } label: { Text(busy ? "Checking…" : "Check again") }
-                    .buttonStyle(CapsuleButtonStyle(height: 48))
-                    .disabled(busy)
+                // A compact pill at the leading edge (Paper a6FRJ/a6FRK), not
+                // the full-width capsule the legacy fallback below keeps.
+                Button { Task { await recheck() } } label: {
+                    Text(busy ? "Checking…" : "Check again")
+                        .font(Theme.Font.headline).foregroundStyle(Theme.page)
+                        .padding(.horizontal, Theme.Space.xl).frame(height: 44)
+                        .background(Theme.text, in: Capsule())
+                }
+                .disabled(busy)
             } else {
                 Text("Issues on GitHub come from the GitHub CLI on \(place). Run this there, then check again.")
                     .font(Theme.Font.subhead).foregroundStyle(Theme.secondary)

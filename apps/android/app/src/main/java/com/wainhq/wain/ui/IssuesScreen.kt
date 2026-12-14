@@ -20,7 +20,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -521,7 +523,30 @@ private fun ConnectTracker(tracker: String, server: String, connected: (Integrat
                 Text("gh auth login", Modifier.weight(1f), style = Wain.Font.code)
                 Icon(if (copied) Icons.Filled.Check else Icons.Outlined.ContentCopy, "Copy gh auth login", Modifier.size(18.dp), tint = Wain.secondary)
             }
-            CapsuleButton(if (busy) "Checking…" else "Check again") {
+            // The sign-in state's compact pill at the leading edge (Paper
+            // a6FRL/a6FRM): the strong inverse fill in either mode, where
+            // CapsuleButton's raised fill would wash out in light.
+            if (signInHere) Row(
+                Modifier.height(40.dp).clip(CircleShape).background(Wain.text)
+                    .clickable(enabled = !busy) {
+                        scope.launch {
+                            busy = true
+                            try {
+                                runCatching { store.call(server, "recheck_gh").bool }
+                                val next = runCatching { decodeOrNull<Integrations>(store.call(server, "get_integrations")) }.getOrNull() ?: return@launch
+                                if (next.github == null) failure = "Still not signed in on $place."
+                                connected(next)
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    }.padding(horizontal = 24.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(if (busy) "Checking…" else "Check again", style = Wain.Font.subhead.copy(color = Wain.page, fontWeight = FontWeight.Medium))
+            }
+            if (!signInHere) CapsuleButton(if (busy) "Checking…" else "Check again") {
                 if (busy) return@CapsuleButton
                 scope.launch {
                     busy = true

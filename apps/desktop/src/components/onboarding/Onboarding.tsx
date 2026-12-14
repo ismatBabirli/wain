@@ -1,4 +1,6 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { ArrowUpRight } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 import AgentIcon from "@/components/AgentIcon";
 import BotAvatar from "@/components/BotAvatar";
@@ -98,18 +100,33 @@ function Setup({ agents, github, onNext }: { agents: AgentSetup; github: GithubS
         </h1>
         <div className="ob-in flex flex-col gap-[2px]" style={{ animationDelay: "80ms" }}>
           <GateCards>
-            {agents.rows.map((row, i) => (
-              <SetupCard
+            {agents.rows.map((row, i) =>
+              shown[i] === "failed" && row.error ? null : (
+                <SetupCard
+                  key={row.harness}
+                  icon={<AgentIcon harness={row.harness} className="size-8 text-white/90" />}
+                  label={row.label}
+                  state={shown[i]}
+                  error={row.error}
+                  onAct={() => agents.act(row.harness)}
+                />
+              ),
+            )}
+          </GateCards>
+          {/* A failed install leaves the grid as its own checklist row below
+              it: the message, its next step at the trailing edge, and the
+              step indicator after that (Paper a6FIK). */}
+          {agents.rows.map((row, i) =>
+            shown[i] === "failed" && row.error ? (
+              <FailedSetupRow
                 key={row.harness}
-                icon={<AgentIcon harness={row.harness} className="size-8 text-white/90" />}
+                icon={<AgentIcon harness={row.harness} className="size-5 text-white/90" />}
                 label={row.label}
-                state={shown[i]}
                 error={row.error}
-                actionLabel={row.error?.includes("needs Git for Windows to run.") ? "Install Git" : undefined}
                 onAct={() => agents.act(row.harness)}
               />
-            ))}
-          </GateCards>
+            ) : null,
+          )}
           <SetupCard
             wide
             icon={<GitHubIcon className="size-8 text-white/90" />}
@@ -123,13 +140,8 @@ function Setup({ agents, github, onNext }: { agents: AgentSetup; github: GithubS
                   ? `Signed in as @${github.user}`
                   : undefined
             }
-            actionLabel={
-              ghState === "signin"
-                ? "Sign in"
-                : github.error === "Finish the install in the terminal"
-                  ? "Open terminal"
-                  : undefined
-            }
+            actionLabel={ghState === "signin" ? "Sign in" : undefined}
+            actionId="gh-signin-action"
             onAct={github.act}
           />
         </div>
@@ -179,6 +191,7 @@ export function SetupCard({
   error,
   detail,
   actionLabel,
+  actionId,
   wide = false,
   onAct,
 }: {
@@ -192,6 +205,8 @@ export function SetupCard({
   /// A pill button for the one next step, drawn in place of the corner arrow
   /// on the wide row and under the error on a tall card.
   actionLabel?: string;
+  /// Where dialog Cancel returns focus (the GitHub row's Sign in).
+  actionId?: string;
   wide?: boolean;
   onAct: () => void;
 }) {
@@ -203,6 +218,7 @@ export function SetupCard({
   const detailText = state === "failed" && error ? error : (detail ?? DETAIL[state]);
   const pill = (
     <button
+      id={actionId}
       type="button"
       onClick={onAct}
       className={cn(
@@ -247,6 +263,90 @@ export function SetupCard({
         </>
       )}
     </Tag>
+  );
+}
+
+/// Manual download addresses inside a failure sentence, linked where they
+/// stand (Paper a6FIK): the word is the address, underlined in the mention
+/// accent, and nothing else in the sentence is a link.
+const MANUAL_LINKS: [string, string][] = [
+  ["git-scm.com", "https://git-scm.com/downloads/win"],
+  ["nodejs.org", "https://nodejs.org/"],
+];
+
+function linkedError(error: string): ReactNode {
+  for (const [word, url] of MANUAL_LINKS) {
+    const at = error.indexOf(word);
+    if (at < 0) continue;
+    return (
+      <>
+        {error.slice(0, at)}
+        <a
+          href={url}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void openUrl(url);
+          }}
+          className="text-accent-mention underline decoration-1 underline-offset-2"
+        >
+          {word}
+        </a>
+        {error.slice(at + word.length)}
+      </>
+    );
+  }
+  return error;
+}
+
+/// One failed agent as a horizontal checklist row (Paper a6FIK): icon, name
+/// and what to do about it, the next step's outlined button right-aligned,
+/// then the step indicator — a spinner while the terminal install runs its
+/// course, an empty circle where the download is the reader's to fetch.
+export function FailedSetupRow({
+  icon,
+  label,
+  error,
+  onAct,
+}: {
+  icon: ReactNode;
+  label: string;
+  error: string;
+  onAct: () => void;
+}) {
+  const terminal = error === "Finish the install in the terminal";
+  const actionLabel = terminal ? "Open terminal" : error.includes("needs Git for Windows to run.") ? "Install Git" : undefined;
+  return (
+    <div
+      onClick={onAct}
+      className="flex min-h-16 cursor-pointer items-center gap-3 rounded-lg border border-white/10 bg-[#1C1C1C] px-4 py-2.5 text-left transition-colors hover:bg-[#242424]"
+    >
+      <span className="flex w-5 shrink-0 items-center justify-center">{icon}</span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-sm leading-4 font-medium text-white/90">{label}</span>
+        <span className="text-sm leading-[18px] text-white/50">{linkedError(error)}</span>
+      </span>
+      {actionLabel && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onAct();
+          }}
+          className="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-white/25 px-3 text-[13px] leading-4 text-white/85 transition-colors hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none"
+        >
+          {actionLabel}
+          {terminal && <ArrowUpRight className="size-3" />}
+        </button>
+      )}
+      {terminal ? (
+        <Corner state="installing" />
+      ) : (
+        <svg width="16" height="16" viewBox="0 0 24 24" className="shrink-0" aria-hidden>
+          <circle cx="12" cy="12" r="8" fill="none" stroke="#FFFFFF66" strokeWidth="2" />
+        </svg>
+      )}
+    </div>
   );
 }
 
