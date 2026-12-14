@@ -1653,8 +1653,10 @@ fn remove_tab(session: &str, id: i32) {
 fn settle(session: &str) {
     let alive = TABS.lock().unwrap().iter().any(|t| t.session == session && (!t.discarded || t.browser.is_some()));
     if !alive {
-        if let Some(map) = CONTEXTS.lock().unwrap().as_mut() {
-            map.remove(session);
+        let gone = CONTEXTS.lock().unwrap().as_mut().and_then(|map| map.remove(session));
+        // Its refreshed cookies merge back before the profile goes (#529).
+        if let Some(ctx) = gone {
+            logins::merge_closed(session.to_string(), ctx);
         }
         if PURGING.lock().unwrap().remove(session) {
             purge_later(session.to_string());

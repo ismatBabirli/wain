@@ -937,6 +937,8 @@ fn gone(session: &str, generation: u64) {
     };
     if ours {
         eprintln!("[headless] Chromium for {session} exited");
+        // No clean close read its cookies, so nothing merges back (#529).
+        logins::take_baseline(session);
         discard_tabs(session);
         let ids: Vec<i32> = tabs_of(session).iter().map(|t| t.id).collect();
         // As a tab closing would: a recording stops filming a page that is
@@ -1228,8 +1230,16 @@ async fn close_chrome(session: &str) {
     }) else {
         return;
     };
-    if let Err(e) = logins::keep_own(session).await {
-        eprintln!("[headless] could not keep {session}'s cookies: {e}");
+    match logins::all(session).await {
+        Ok(cookies) => {
+            if let Err(e) = logins::keep_own(session, &cookies) {
+                eprintln!("[headless] could not keep {session}'s cookies: {e}");
+            }
+            // What browsing refreshed goes back to the jar (#529), from the
+            // cookies it started with: the profile may settle next.
+            logins::merge_on_close(session, &cookies);
+        }
+        Err(e) => eprintln!("[headless] could not keep {session}'s cookies: {e}"),
     }
     let _ = tokio::time::timeout(CLOSE_WAIT, call(session, None, "Browser.close", json!({}))).await;
     let start = Instant::now();
