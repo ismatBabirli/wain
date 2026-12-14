@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Play } from "lucide-react";
 
-import ImageLightbox, { Thumb, type LightboxImage } from "@/components/chat/ImageLightbox";
+import ImageLightbox, { type LightboxImage } from "@/components/chat/ImageLightbox";
 import Spinner from "@/components/ui/spinner";
 import { basename } from "@/lib/format";
 import { allMedia, loadOlderMedia, olderCursor, type HeldLog, type OlderMedia } from "@/lib/olderMedia";
+import { drawThumbnail, thumbPx } from "@/lib/thumbnail";
 import { fileSrc, invoke, qualify, serverOfSession } from "@/lib/transport";
 import { cn } from "@/lib/utils";
 import type { SessionPage } from "@/types/events";
@@ -25,7 +27,10 @@ const MEDIA_FILTERS: { id: MediaFilter; label: string }[] = [
 ///
 /// `logs` is newest first and is more than one only for a bot's chat, which
 /// an agent switch splits into several sessions read as one conversation.
-export default function AttachmentGrid({ logs }: { logs: HeldLog[] }) {
+///
+/// `shown` is whether the reader can see the grid. Thumbnails are drawn only
+/// then, and dropped when it goes.
+export default function AttachmentGrid({ logs, shown: open }: { logs: HeldLog[]; shown: boolean }) {
   // The open picture by its source, not its position: the list is newest first,
   // so a screenshot landing while the viewer is open would shift every index.
   const [openSrc, setOpenSrc] = useState<string | null>(null);
@@ -129,7 +134,7 @@ export default function AttachmentGrid({ logs }: { logs: HeldLog[] }) {
                 "relative cursor-default overflow-hidden after:absolute after:inset-0 after:transition-colors hover:after:bg-foreground/10",
               )}
             >
-              <Thumb item={item} className="size-full" />
+              <CellThumb src={item.src} video={!!item.video} drawn={open} />
             </button>
           ))}
           {/* A cell of the grid rather than a button under it, so it reads
@@ -160,5 +165,59 @@ export default function AttachmentGrid({ logs }: { logs: HeldLog[] }) {
         onClose={() => setOpenSrc(null)}
       />
     </div>
+  );
+}
+
+/// A cell's thumbnail: the picture drawn small into a canvas ([drawThumbnail]),
+/// never the file in an `<img>`, which holds a full-size decode per cell —
+/// about 20MB for a 2880×1800 screenshot, to fill a cell some 50px across.
+///
+/// Nothing is drawn while `drawn` is false, and the canvas unmounts then,
+/// which is what frees it. A recording's first frame sits under the same play
+/// mark the transcript's thumbs carry.
+function CellThumb({ src, video, drawn }: { src: string; video: boolean; drawn: boolean }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const boxRef = useRef<HTMLSpanElement>(null);
+  const [doneSrc, setDoneSrc] = useState<string | null>(null);
+  // Sized from the cell it fills, so a wider panel draws a larger thumb
+  // rather than stretching a narrower one's. Tracked on the box, whose CSS
+  // size is the cell's: setting the canvas's backing size never moves it.
+  const [px, setPx] = useState<number | null>(null);
+  useEffect(() => {
+    const box = boxRef.current;
+    if (!drawn || !box) return;
+    const ro = new ResizeObserver(() => {
+      const next = thumbPx(box.getBoundingClientRect().width, window.devicePixelRatio);
+      setPx((prev) => (prev === next ? prev : next));
+    });
+    ro.observe(box);
+    return () => ro.disconnect();
+  }, [drawn]);
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!drawn || !canvas || px == null) return;
+    canvas.width = px;
+    canvas.height = px;
+    const cancel = new AbortController();
+    // A failure stops the pulse too, or a broken file shimmers forever.
+    void drawThumbnail(canvas, src, video, cancel.signal).then(() => {
+      if (!cancel.signal.aborted) setDoneSrc(src);
+    });
+    return () => {
+      cancel.abort();
+      setDoneSrc(null);
+    };
+  }, [src, video, drawn, px]);
+  return (
+    <span ref={boxRef} className={cn("relative block size-full", doneSrc !== src && "animate-pulse bg-muted")}>
+      {drawn && <canvas ref={ref} className="block size-full" />}
+      {video && (
+        <span className="absolute inset-0 flex items-center justify-center">
+          <span className="flex size-6 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm">
+            <Play className="size-3 translate-x-px fill-current" />
+          </span>
+        </span>
+      )}
+    </span>
   );
 }
