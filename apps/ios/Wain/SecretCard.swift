@@ -779,8 +779,8 @@ struct SecretLine: View {
                 .foregroundStyle(Theme.tertiary)
                 .lineLimit(cut.outcome == "resumed" ? 1 : nil)
                 .frame(maxWidth: .infinity, alignment: .leading)
-        } else if case .contextCompacted(let pre, let post, let saved, let reason) = event.payload {
-            CompactionLine(preTokens: pre, postTokens: post, saved: saved, reason: reason)
+        } else if case .contextCompacted(let pre, let post, let saved, let reason, let error) = event.payload {
+            CompactionLine(preTokens: pre, postTokens: post, saved: saved, reason: reason, error: error)
         } else {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: login ? "rectangle.portrait.and.arrow.right" : "key.fill").imageScale(.small)
@@ -884,6 +884,10 @@ struct CompactionLine: View {
     let postTokens: Int64?
     let saved: Int64?
     let reason: String?
+    /// A compaction that produced nothing (#532), in the harness's sentence.
+    /// Present, the line is a failure and the counts are absent — drawn off
+    /// them alone, failures read as the successes they were not.
+    var error: String? = nil
 
     private var label: String {
         switch reason {
@@ -904,6 +908,18 @@ struct CompactionLine: View {
     }
 
     var body: some View {
+        if let error {
+            Text(error)
+                .font(Theme.Font.footnote)
+                .foregroundStyle(Theme.destructive)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityLabel(error)
+        } else {
+            settled
+        }
+    }
+
+    private var settled: some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
             Text(label)
                 .font(Theme.Font.footnoteMedium)

@@ -387,6 +387,7 @@ impl Mapper {
                     post_tokens: tokens_after,
                     duration_ms: None,
                     reason: None,
+                    error: None,
                 })]
             }
 

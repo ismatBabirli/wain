@@ -68,6 +68,10 @@ private val demoRows = listOf(
     Payload.ContextCompacted(152_000, 16_000, "idle"),
     Payload.ContextCompacted(null, null, "idle"),
     Payload.ContextCompacted(152_000, 16_000, null),
+    Payload.ContextCompacted(
+        null, null, null,
+        error = "Auto-compaction failed: prompt is too long: 152000 tokens (context limit 131072)",
+    ),
 )
 
 @Composable

@@ -1180,6 +1180,37 @@ async fn since_switch(id: &str, agent: Harness) -> (Option<(Harness, bool)>, boo
     }
 }
 
+/// Whether another agent compacted this task since `agent` last took part
+/// in it (#532).
+///
+/// Pi resumes by session file, so a switch back to pi after Codex compacted
+/// the session restored pi's old, still-full conversation and the session
+/// was stuck exactly where it had been switched away from. A successful
+/// compaction on another agent is therefore the one stretch that voids the
+/// resume: scanning back from the newest event, the first of {a compaction
+/// another agent landed, this agent last joining} decides — and a failed
+/// one (`error` present) counts for neither, since nothing was thrown away.
+fn compacted_since(events: &[crate::events::AgentEvent], agent: Harness) -> bool {
+    use crate::events::AgentEventPayload as P;
+    for e in events.iter().rev() {
+        if e.subagent.is_some() {
+            continue;
+        }
+        match &e.payload {
+            P::ContextCompacted { error, .. } if error.is_none() && e.harness != agent => return true,
+            _ if e.harness == agent && joined(e) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// [`compacted_since`] over the task's log.
+pub async fn compacted_since_joined(id: &str, agent: Harness) -> bool {
+    let events = crate::store::list_session_events(id).await.unwrap_or_default();
+    compacted_since(&events, agent)
+}
+
 /// Whether the agent a task runs on now holds a conversation under its id, so
 /// a switch back to it can resume. An unspawned fork holds none of its own,
 /// bar pi's, whose session file was copied whole at the fork.
@@ -3214,6 +3245,43 @@ mod tests {
                 "You: It landed.",
             ]
         );
+    }
+
+    /// Another agent landing a compaction while pi was away voids pi's
+    /// resume (#532); pi's own compactions and failed ones do not.
+    #[test]
+    fn a_compaction_elsewhere_voids_the_resume_back_to_pi() {
+        use crate::events::AgentEventPayload as P;
+        fn at(harness: Harness, payload: P) -> crate::events::AgentEvent {
+            crate::events::AgentEvent::mint("s".into(), harness, 0, None, None, payload)
+        }
+        fn compacted(error: Option<&str>) -> P {
+            P::ContextCompacted {
+                trigger: None,
+                pre_tokens: None,
+                post_tokens: None,
+                duration_ms: None,
+                reason: None,
+                error: error.map(str::to_string),
+            }
+        }
+        let pi_spoke = || at(Harness::Pi, P::AssistantText { block: None, text: "hi".into() });
+        let away = at(
+            Harness::Codex,
+            P::AgentSwitched { from: Harness::Pi, to: Harness::Codex, resumed: false },
+        );
+        // Read at the switch back, before its own line is appended.
+        let stuck = vec![pi_spoke(), away.clone(), at(Harness::Codex, compacted(None))];
+        assert!(compacted_since(&stuck, Harness::Pi), "codex compacted while pi was away");
+
+        let failed = vec![pi_spoke(), away.clone(), at(Harness::Codex, compacted(Some("nope")))];
+        assert!(!compacted_since(&failed, Harness::Pi), "a failed compaction threw nothing away");
+
+        let own = vec![pi_spoke(), at(Harness::Pi, compacted(None))];
+        assert!(!compacted_since(&own, Harness::Pi), "pi compacting its own file keeps the resume");
+
+        let never_left = vec![pi_spoke()];
+        assert!(!compacted_since(&never_left, Harness::Pi));
     }
 
     #[test]

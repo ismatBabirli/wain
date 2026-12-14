@@ -804,6 +804,7 @@ impl Mapper {
                     post_tokens: None,
                     duration_ms: None,
                     reason: None,
+                    error: None,
                 })]
             }
         }

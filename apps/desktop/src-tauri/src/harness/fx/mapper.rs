@@ -154,6 +154,7 @@ impl Mapper {
             post_tokens: after.filter(|_| landed),
             duration_ms: Some(at.elapsed().as_millis() as u64),
             reason: None,
+            error: None,
         })]
     }
 

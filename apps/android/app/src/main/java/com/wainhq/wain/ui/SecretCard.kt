@@ -883,6 +883,15 @@ internal fun compactTokens(n: Long): String = when {
 /** A settled compaction (#515): why Wain compacted, and the counts where the harness reported both. */
 @Composable
 fun CompactionLine(compacted: Payload.ContextCompacted) {
+    // A compaction that produced nothing (#532), in the harness's sentence.
+    if (compacted.error != null) {
+        Text(
+            compacted.error,
+            Modifier.semantics(mergeDescendants = true) { contentDescription = compacted.error },
+            style = Wain.Font.footnote.copy(color = Wain.destructive),
+        )
+        return
+    }
     val label = when (compacted.reason) {
         "idle" -> "Compacted while idle"
         "before_sending" -> "Compacted before sending"

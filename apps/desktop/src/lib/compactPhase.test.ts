@@ -11,6 +11,12 @@ const own = (): AgentEventPayload =>
   ({ type: "user_message", text: "hello", kickoff: false }) as AgentEventPayload;
 const boundary = (): AgentEventPayload =>
   ({ type: "context_compacted", reason: "before_sending" }) as AgentEventPayload;
+const failedBoundary = (): AgentEventPayload =>
+  ({
+    type: "context_compacted",
+    reason: "before_sending",
+    error: "Auto-compaction failed: prompt is too long",
+  }) as AgentEventPayload;
 const ended = (): AgentEventPayload => ({ type: "turn_completed" }) as AgentEventPayload;
 
 describe("compactPhaseStep", () => {
@@ -29,6 +35,13 @@ describe("compactPhaseStep", () => {
     const failed = compactPhaseStep(start, ended(), 5_000);
     expect(failed).toEqual({ next: { phase: "failed", kickoffAt: 0 }, announcement: "failed" });
     // Accepted right after: no second announcement.
+    expect(compactPhaseStep(failed.next!, own(), 6_000)).toEqual({ next: null });
+  });
+
+  it("a failed compaction is the fallback, at once", () => {
+    const start = compactPhaseStep(idle, kickoff(), 0).next!;
+    const failed = compactPhaseStep(start, failedBoundary(), 3_000);
+    expect(failed).toEqual({ next: { phase: "failed", kickoffAt: 0 }, announcement: "failed" });
     expect(compactPhaseStep(failed.next!, own(), 6_000)).toEqual({ next: null });
   });
 

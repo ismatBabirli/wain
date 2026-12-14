@@ -618,6 +618,14 @@ fn stance_in_place(harness: Harness, launched: ApprovalPolicy, mode: ApprovalPol
         && !(harness == Harness::ClaudeCode && mode == Bypass && launched != Bypass)
 }
 
+/// Whether switching to `to` resumes a conversation that agent already
+/// holds here. Codex, fx and OpenCode keep one thread id on the index, so
+/// they always start fresh; every other agent resumes only where it took
+/// part before.
+fn resumed_on_switch(item: &SessionIndexItem, to: Harness) -> bool {
+    item.other_agents.contains(&to) && !matches!(to, Harness::Codex | Harness::Fx | Harness::OpenCode)
+}
+
 /// Moves a task to another agent (#1414): stops the old child, records the
 /// move on the index and logs an `agent_switched` event. The conversation goes
 /// across at the next spawn, which reads that line back
@@ -668,8 +676,13 @@ async fn move_agent(
     // Only an agent that took part has a conversation here to go back to.
     let remember = crate::bots::agent_joined(&item).await;
     // Codex, fx and OpenCode keep one thread id on the index, so they always
-    // start fresh.
-    let resumed = item.other_agents.contains(&to) && !matches!(to, Harness::Codex | Harness::Fx | Harness::OpenCode);
+    // start fresh. Pi resumes by file, so a compaction another agent landed
+    // while the task was away voids pi's resume too (#532): its file still
+    // holds the full pre-compaction conversation, and the fresh start's
+    // replay is capped where the file was not.
+    let compacted_away = to == Harness::Pi
+        && crate::bots::compacted_since_joined(id, Harness::Pi).await;
+    let resumed = resumed_on_switch(&item, to) && !compacted_away;
     let payload = AgentEventPayload::AgentSwitched { from: item.harness, to, resumed };
     let event = AgentEvent::mint(id.clone(), to, seq, None, None, payload);
     // The marker before the index: a marker whose agent the index never took
@@ -1269,6 +1282,24 @@ async fn run_pi_compaction(
     // compaction that has ended.
     close_turn_unmoved(&turn, epoch, closing, &app).await;
     client.set_compacting(false);
+}
+
+/// [`run_pi_compaction`] as an erased future, for the one caller inside
+/// `ingest_event`'s own future chain (the queued flush): naming the concrete
+/// future there cycles the two opaque types (E0391), because the compaction
+/// closes through `ingest_event`.
+#[allow(clippy::too_many_arguments)]
+fn boxed_pi_compaction(
+    session_id: String,
+    client: crate::harness::pi::rpc::PiClient,
+    epoch: u64,
+    seq: Arc<AtomicU64>,
+    status: Arc<Mutex<StatusTracker>>,
+    queued: QueuedMessages,
+    transport: Transport,
+    app: Sink,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(run_pi_compaction(session_id, client, epoch, seq, status, queued, transport, app))
 }
 
 /// What a child that exited leaves behind: its background tasks, which died
@@ -2401,7 +2432,13 @@ impl SessionManager {
         let own_compact = fx_compact
             || (matches!(harness, Harness::Codex | Harness::Pi)
                 && crate::bots::compact::is_compact(prompt, attachment_paths));
-        if own_compact && (turn_in_flight || (fx_compact && busy)) {
+        // pi alone held rather than refused (#532): a mid-turn `/compact`
+        // queues behind the turn like any other prompt and compacts at its
+        // end, instead of erroring here or reaching the model as text
+        // through the steering queue below.
+        let pi_compact = harness == Harness::Pi
+            && crate::bots::compact::is_compact(prompt, attachment_paths);
+        if own_compact && !pi_compact && (turn_in_flight || (fx_compact && busy)) {
             let tasks = if fx_compact { " or background task" } else { "" };
             bail!("{} can compact only once this task is idle, with no turn{tasks} running.", harness.label());
         }
@@ -2519,6 +2556,25 @@ impl SessionManager {
             // task reads busy with its main thread idle, and queueing there left
             // the prompt waiting on a boundary that task would never produce.
             if turn_in_flight {
+                // A pi `/compact` mid-turn waits in Wain's queue for the
+                // turn's end, where the flush routes it to pi's own
+                // compaction (#532). Queued under the status lock like the
+                // fx branch below, so a turn ending here cannot strand it;
+                // `None` means the turn already ended and the idle send
+                // below takes it.
+                if pi_compact {
+                    if let Some(queued) = s
+                        .queue_if_in_flight(prompt, attachment_paths, issues, from.clone(), origin.clone(), app)
+                        .await?
+                    {
+                        return Ok(SendOutcome {
+                            snapshot: None,
+                            queued: Some(queued),
+                            issues: linked,
+                        });
+                    }
+                }
+
                 // A tool is running, so the CLI's next injection point — that
                 // tool's result — is still ahead, and writing now is what lands
                 // the prompt on it. Holding for the `tool_call_completed` this
@@ -2535,7 +2591,7 @@ impl SessionManager {
                 // drain it at the next boundary inside the run, so there is
                 // nothing for Wain's queue to do here and no boundary for it to
                 // race for — whether or not a tool happens to be running now.
-                if s.stdin.steers() {
+                if s.stdin.steers() && !pi_compact {
                     s.steer(prompt, attachment_paths, issues, from, origin, app).await?;
                     return Ok(SendOutcome {
                         issues: linked,
@@ -4167,6 +4223,7 @@ impl Session {
                 // whose user has already configured one.
                 crate::harness::pi::init(
                     session_id,
+                    is_new_session,
                     model,
                     effort,
                     permission_mode,
@@ -4282,12 +4339,17 @@ impl Session {
         // out: it reserves the next turn for its queue in `ingest`.
         let flushing = FlushLock::of(&self.id);
         let _in_order = flushing.lock.lock().await;
+        // A drained pi `/compact` rides to the spawn below, against this
+        // send's own turn registration (#532).
+        let mut drained_compact: Option<crate::harness::pi::rpc::PiClient> = None;
         if !self.stdin.one_prompt_per_turn() {
             let earlier = std::mem::take(&mut *self.queued.lock().await);
             if !earlier.is_empty() {
                 save_queue(&self.id, &[]);
                 let mut delivered = 0;
-                deliver_batch(earlier, &self.id, self.harness, &self.seq, &self.stdin, None, app, &mut delivered).await;
+                drained_compact =
+                    deliver_batch(earlier, &self.id, self.harness, &self.seq, &self.stdin, None, app, &mut delivered)
+                        .await;
                 publish_queue(&self.id, &self.queued, app).await;
             }
         }
@@ -4356,7 +4418,7 @@ impl Session {
             publish_status_moving(&self.id, next, None, (!delivery.runs).then_some(true), app).await;
         }
         // Even an immediate compaction result has to follow the running status.
-        if let Some(client) = compacting {
+        if let Some(client) = compacting.or(drained_compact) {
             let epoch = self.status.lock().await.epoch();
             tokio::spawn(run_pi_compaction(
                 self.id.clone(),
@@ -5593,6 +5655,28 @@ async fn deliver_prompt(
             eprintln!("[cloud delivery] {error:#}");
         }
     }
+    // A prompt pi handled itself ran no model call, so without this line the
+    // turn closes over the reader's message with nothing between them saying
+    // so (#532) — the empty turns a swallowed "continue" ended in. Said here,
+    // where the disposition is known, so the direct send, a steered prompt
+    // and a queued flush all carry it; the extension's own `notify`, where
+    // it sent one, lands beside it in the reader's words.
+    if !delivery_result.runs {
+        let note = AgentEvent::mint(
+            session_id.to_string(),
+            harness,
+            counter.fetch_add(1, Relaxed),
+            None,
+            None,
+            AgentEventPayload::Notice {
+                text: "pi handled this message without running the model. An extension may have answered it.".to_string(),
+                model: None,
+                routine: None,
+            },
+        );
+        app.emit("agent_event", &note).ok();
+        append_session_event(session_id, note).await.ok();
+    }
     Ok(delivery_result)
 }
 
@@ -6544,7 +6628,7 @@ async fn flush_queued_admitted(
     drop(held);
 
     let mut delivered = 0;
-    deliver_batch(
+    let pending_compact = deliver_batch(
         batch, session_id, harness, seq, transport, baseline, app, &mut delivered,
     )
     .await;
@@ -6565,6 +6649,22 @@ async fn flush_queued_admitted(
     }
     if let Some(next) = status.lock().await.on_send() {
         publish_status(session_id, next, app).await;
+    }
+    // The batch's pi `/compact` (#532): run against the turn just opened,
+    // captured after its registration so the epoch guard in
+    // `close_turn_unmoved` is this turn's.
+    if let Some(client) = pending_compact {
+        let epoch = status.lock().await.epoch();
+        tokio::spawn(boxed_pi_compaction(
+            session_id.to_string(),
+            client,
+            epoch,
+            seq.clone(),
+            status.clone(),
+            queued.clone(),
+            transport.clone(),
+            app.clone(),
+        ));
     }
 }
 
@@ -6777,6 +6877,13 @@ fn queued_handoff_journal(
 }
 
 /// Hands one drained batch to the child, oldest first, counting what landed.
+///
+/// A pi `/compact` in the batch lands nothing on pi's stdin —
+/// `deliver_prompt` routes it to pi's compaction, which only
+/// [`Session::send_msg`] knows to run. It comes back as the pending client
+/// instead, and the caller runs it once the turn this batch opens is
+/// registered (#532): run here, its closing turn would race that
+/// registration's epoch and never close.
 async fn deliver_batch(
     batch: Vec<QueuedMessage>,
     session_id: &str,
@@ -6786,7 +6893,8 @@ async fn deliver_batch(
     mut baseline: Option<String>,
     app: &Sink,
     delivered: &mut usize,
-) {
+) -> Option<crate::harness::pi::rpc::PiClient> {
+    let mut pending_compact: Option<crate::harness::pi::rpc::PiClient> = None;
     for message in batch {
         // Only a fresh turn's first prompt takes a baseline. A boundary's
         // batch takes none, and this is the load-bearing half of the queued
@@ -6814,7 +6922,21 @@ async fn deliver_batch(
         )
         .await
         {
-            Ok(_) => *delivered += 1,
+            Ok(delivery) => {
+                // A prompt pi handled itself opened no run, so it must not
+                // count toward the turn the flush registers — that turn
+                // would never close. Its note is already in the log
+                // (`deliver_prompt` writes it where the disposition lands).
+                if delivery.runs {
+                    *delivered += 1;
+                }
+                if crate::bots::compact::is_compact(&message.text, &message.attachment_paths) {
+                    if let Transport::Pi(client) = transport {
+                        client.set_compacting(true);
+                        pending_compact = Some(client.clone());
+                    }
+                }
+            }
             Err(err) => {
                 eprintln!("[queued flush err] {err}");
                 // Drawn, not only logged. The prompt is already on screen and in
@@ -6827,6 +6949,7 @@ async fn deliver_batch(
             }
         }
     }
+    pending_compact
 }
 
 /// Files a prompt that could not be handed to the child as an error in the
@@ -7955,6 +8078,97 @@ mod tests {
         }
         let log = crate::store::get_home_app_dir().await.unwrap().join("sessions").join(format!("{id}.jsonl"));
         assert!(!std::fs::read_to_string(&log).unwrap().contains("sent from"));
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// A prompt an extension swallows draws its note instead of an empty
+    /// turn, counts as nothing delivered, and a queued `/compact` comes back
+    /// as the pending compaction rather than vanishing into the batch
+    /// (#532). Pi is `cat` with a pump answering its prompt requests the way
+    /// an extension-handled prompt is answered.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_handled_prompt_says_so_and_a_queued_compact_stays_pending() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let client = crate::harness::pi::rpc::PiClient::new(child.stdin.take().unwrap());
+        let pump_client = client.clone();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let pump = tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                let Some(id) = request["id"].as_str() else { continue };
+                let command = request["type"].as_str().unwrap_or_default();
+                let answered = format!(
+                    r#"{{"id":"{id}","type":"response","command":"{command}","success":true,"data":{{"disposition":"handled"}}}}"#
+                );
+                pump_client.accept(&answered).await;
+            }
+        });
+
+        let shown = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = {
+            let shown = shown.clone();
+            Sink::new(move |_, event| shown.lock().unwrap().push(event))
+        };
+        let transport = Transport::Pi(client);
+        let id = format!("handled-{}", Uuid::now_v7());
+        let seq = Arc::new(AtomicU64::new(0));
+        let queued = |text: &str| QueuedMessage {
+            id: Uuid::now_v7().to_string(),
+            session_id: id.clone(),
+            text: text.to_string(),
+            attachment_paths: Vec::new(),
+            from: None,
+            issues: Vec::new(),
+            hidden: false,
+            origin: None,
+        };
+
+        let mut delivered = 0;
+        let pending = deliver_batch(
+            vec![queued("continue")],
+            &id,
+            Harness::Pi,
+            &seq,
+            &transport,
+            None,
+            &sink,
+            &mut delivered,
+        )
+        .await;
+        assert_eq!(delivered, 0, "a handled prompt opens no turn to register");
+        assert!(pending.is_none());
+        let noted = shown
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["payload"]["type"] == "notice" && e["payload"]["text"].as_str().is_some_and(|t| t.contains("handled this message")));
+        assert!(noted, "the swallowed prompt says so: {:?}", shown.lock().unwrap());
+
+        let mut delivered = 0;
+        let pending = deliver_batch(
+            vec![queued("/compact")],
+            &id,
+            Harness::Pi,
+            &seq,
+            &transport,
+            None,
+            &sink,
+            &mut delivered,
+        )
+        .await;
+        assert_eq!(delivered, 1);
+        assert!(pending.is_some(), "the queued /compact is pi's to run, not the batch's");
+
+        pump.abort();
+        let log = crate::store::get_home_app_dir().await.unwrap().join("sessions").join(format!("{id}.jsonl"));
         let _ = std::fs::remove_file(log);
     }
 

@@ -17,6 +17,8 @@ struct IdleCompactionDemoView: View {
                     CompactionLine(preTokens: 152_000, postTokens: 16_000, saved: 136_000, reason: "idle")
                     CompactionLine(preTokens: nil, postTokens: nil, saved: nil, reason: "idle")
                     CompactionLine(preTokens: 152_000, postTokens: 16_000, saved: 136_000, reason: nil)
+                    CompactionLine(preTokens: nil, postTokens: nil, saved: nil, reason: nil,
+                                   error: "Auto-compaction failed: prompt is too long: 152000 tokens (context limit 131072)")
                 }
 
                 VStack(alignment: .leading, spacing: Theme.Space.s) {

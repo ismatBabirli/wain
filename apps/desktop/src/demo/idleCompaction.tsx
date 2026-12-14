@@ -40,6 +40,7 @@ const compacted = (
   reason: string | null,
   preTokens: number | null,
   postTokens: number | null,
+  error: string | null = null,
 ): AgentEvent =>
   ({
     id,
@@ -56,6 +57,7 @@ const compacted = (
       postTokens,
       durationMs: null,
       ...(reason ? { reason } : {}),
+      ...(error ? { error } : {}),
     },
   }) as AgentEvent;
 
@@ -64,6 +66,13 @@ const ROWS: AgentEvent[] = [
   compacted("r2", "before_sending", 152_000, 16_000),
   compacted("r3", "idle", null, null),
   compacted("r4", null, 152_000, 16_000),
+  compacted(
+    "r5",
+    null,
+    null,
+    null,
+    "Auto-compaction failed: prompt is too long: 152000 tokens (context limit 131072)",
+  ),
 ];
 
 const PHASES: (CompactPhase | null)[] = [null, "compacting", "sending", "failed"];

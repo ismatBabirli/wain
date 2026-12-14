@@ -1120,7 +1120,7 @@ enum Payload: Decodable {
     /// A compaction finished (#515). `reason` is Wain's own: `idle` for the
     /// cache-expiry timer, `before_sending` for compact-first on a cold send;
     /// absent on a manual `/compact` and in logs predating it.
-    case contextCompacted(preTokens: Int64?, postTokens: Int64?, saved: Int64?, reason: String?)
+    case contextCompacted(preTokens: Int64?, postTokens: Int64?, saved: Int64?, reason: String?, error: String?)
     /// A line Wain wrote into the chat: a Wain Cloud bot's machine posts its lines this way (#258).
     case notice(String)
     case other(String)
@@ -1191,7 +1191,8 @@ enum Payload: Decodable {
                 self = .contextCompacted(
                     preTokens: pre, postTokens: post,
                     saved: (pre != nil && post != nil) ? pre! - post! : nil,
-                    reason: try? c.decodeIfPresent(String.self, forKey: "reason"))
+                    reason: try? c.decodeIfPresent(String.self, forKey: "reason"),
+                    error: try? c.decodeIfPresent(String.self, forKey: "error"))
 
             case "merge_card":
                 self = .mergeCard(try MergeCard(from: decoder))

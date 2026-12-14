@@ -108,7 +108,14 @@ struct CompactSend {
             // The reader's own message landed: still compacting here means
             // the failure is only knowable now.
             return (nil, cur.phase == .compacting ? .failed : nil)
-        case .contextCompacted:
+        case .contextCompacted(_, _, _, _, let error):
+            // A failed compaction (#532) proceeds full, not compacted.
+            if error != nil {
+                if cur.phase == .compacting {
+                    return (CompactSend(phase: .failed, kickoffAt: cur.kickoffAt), .failed)
+                }
+                return (cur, nil)
+            }
             if cur.phase == .compacting {
                 return (CompactSend(phase: .sending, kickoffAt: cur.kickoffAt), .sending)
             }

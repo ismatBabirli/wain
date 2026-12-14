@@ -150,8 +150,17 @@ data class CompactSend(val phase: CompactPhase? = null, val kickoffAtMs: Long? =
                 null to if (cur.phase == CompactPhase.Compacting) CompactPhase.Failed else null
             }
             is Payload.ContextCompacted -> when (cur.phase) {
-                CompactPhase.Compacting -> CompactSend(CompactPhase.Sending, cur.kickoffAtMs) to CompactPhase.Sending
-                CompactPhase.Failed -> CompactSend(CompactPhase.Sending, cur.kickoffAtMs) to null
+                // A failed compaction (#532) proceeds full, not compacted.
+                CompactPhase.Compacting -> if (payload.error != null) {
+                    CompactSend(CompactPhase.Failed, cur.kickoffAtMs) to CompactPhase.Failed
+                } else {
+                    CompactSend(CompactPhase.Sending, cur.kickoffAtMs) to CompactPhase.Sending
+                }
+                CompactPhase.Failed -> if (payload.error != null) {
+                    cur to null
+                } else {
+                    CompactSend(CompactPhase.Sending, cur.kickoffAtMs) to null
+                }
                 else -> cur to null
             }
             is Payload.TurnCompleted -> {

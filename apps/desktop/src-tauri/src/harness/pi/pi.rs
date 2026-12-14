@@ -100,6 +100,7 @@ fn tools_for(mode: ApprovalPolicy) -> Option<Vec<&'static str>> {
 /// both the honest answer and the one its user already configured.
 pub async fn init(
     session_id: &str,
+    fresh: bool,
     model: Option<&Model>,
     effort: Option<Effort>,
     permission_mode: ApprovalPolicy,
@@ -111,6 +112,15 @@ pub async fn init(
     // its own id and reports it back — `session_id_not_adopted.jsonl` pins that
     // it does not adopt one from the filename — so the path is the one thing
     // Wain gets to choose and the one thing a resume needs.
+    //
+    // A fresh spawn deletes it first (#532): the file outlives every agent
+    // switch, so handing pi the same path resumed the full pre-compaction
+    // conversation even where the switch meant a fresh start — another
+    // agent compacting the session voided the resume, but nothing told the
+    // file. A genuinely new session has none to delete.
+    if fresh {
+        store::delete_pi_session_file(session_id).await?;
+    }
     let session_file = store::pi_session_file(session_id).await?;
 
     let mut args = vec![
@@ -724,11 +734,42 @@ async fn read_stdout(
         // `ctx.ui.confirm` has no timeout, so silence stalls the session with a
         // complete transcript on screen and nothing saying why.
         if let parser::PiEvent::ExtensionUiRequest { id, method, title, .. } = &event {
+            // A `notify` is a message to the reader, so it lands in the chat
+            // like any other line an extension sends there (#532): an
+            // extension that swallows a prompt reports why by this channel,
+            // and dropping it left the empty turn saying nothing. An error
+            // notify draws as a failure row, the rest as a plain notice —
+            // both through `ingest`, so each persists beside the prompt it
+            // belongs to. The other announcements are window chrome pi's
+            // TUI would draw and this chat has no surface for.
+            if let Some((message, red)) = dialog::announcement(&event) {
+                let payload = if red {
+                    AgentEventPayload::Error {
+                        source: crate::events::ErrorSource::Harness,
+                        message,
+                        fatal: false,
+                    }
+                } else {
+                    AgentEventPayload::Notice { text: message, model: None, routine: None }
+                };
+                let ingest = crate::session::Ingest {
+                    session_id: &session_id,
+                    harness: Pi,
+                    session_cwd: &session_cwd,
+                    status: &status,
+                    queued: &queued,
+                    flush_seq: &seq,
+                    flush_transport: &transport,
+                };
+                crate::session::ingest(&ingest, mapper.synthesize(payload), &app).await;
+                continue;
+            }
+
             // Four of the nine block. The five in `ANNOUNCEMENTS` are output:
             // pi mints an id for them and registers no waiter, so a reply is
-            // dropped. Drawing them is wanted and not built, and dropping them
-            // quietly is the honest interim. Anything else is a method this
-            // build has never seen, which is worth filing.
+            // dropped. `notify` was drawn above; the rest dress a window this
+            // chat does not have. Anything else is a method this build has
+            // never seen, which is worth filing.
             let Some((request_id, request, questions)) = dialog::for_request(&event) else {
                 if !dialog::ANNOUNCEMENTS.contains(&method.as_str()) {
                     // The title is the extension's own words, so it stays in

@@ -116,6 +116,10 @@ pub enum PiEvent {
         title: Option<String>,
         #[serde(default)]
         message: Option<String>,
+        /// `notify` alone carries it: `info`, `warning` or `error`, which is
+        /// what decides whether the line draws plain or as a failure.
+        #[serde(default)]
+        notify_type: Option<String>,
         #[serde(default)]
         options: Option<Vec<Value>>,
     },
@@ -147,6 +151,12 @@ pub enum PiEvent {
     /// `manual`, `threshold` or `overflow`. `aborted` and a missing `result`
     /// are the two ways it can end with nothing to report, and both still have
     /// to close the indicator its start opened.
+    ///
+    /// A failure ends with no `result` and pi's own sentence in
+    /// `error_message` ("Auto-compaction failed: …"), which is the only place
+    /// the cause is named. An abort carries neither: `aborted` alone says it.
+    /// `will_retry` is the overflow case's "the turn continues after this",
+    /// and rides successes too, so it is not a failure signal.
     CompactionEnd {
         #[serde(default)]
         reason: Option<String>,
@@ -154,6 +164,10 @@ pub enum PiEvent {
         result: Option<CompactionResult>,
         #[serde(default)]
         aborted: bool,
+        #[serde(default)]
+        will_retry: bool,
+        #[serde(default)]
+        error_message: Option<String>,
     },
 
     /// A failed model request being tried again.
@@ -745,5 +759,68 @@ mod tests {
             }
             other => panic!("expected a message_update, got {other:?}"),
         }
+    }
+
+    /// A failed compaction's sentence and a notify's kind both have to survive
+    /// the parse: they were dropped once, and the drops are what drew a column
+    /// of failed compactions as successes and an extension's error below
+    /// conversation level.
+    #[test]
+    fn a_failed_compaction_carries_pis_sentence() {
+        let event = parse_line(
+            r#"{"type":"compaction_end","reason":"threshold","aborted":false,
+                "willRetry":false,"errorMessage":"Auto-compaction failed: context window exceeded"}"#,
+        )
+        .unwrap();
+
+        match event {
+            PiEvent::CompactionEnd {
+                aborted,
+                will_retry,
+                error_message,
+                ..
+            } => {
+                assert!(!aborted);
+                assert!(!will_retry);
+                assert_eq!(
+                    error_message.as_deref(),
+                    Some("Auto-compaction failed: context window exceeded")
+                );
+            }
+            other => panic!("expected a compaction_end, got {other:?}"),
+        }
+
+        // An abort names nothing, which the mapper reads off `aborted` alone.
+        let aborted = parse_line(
+            r#"{"type":"compaction_end","reason":"manual","aborted":true,"willRetry":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            aborted,
+            PiEvent::CompactionEnd {
+                aborted: true,
+                error_message: None,
+                ..
+            }
+        ));
+    }
+
+    /// `notify`'s kind rides its own field, and an older pi that never sent
+    /// one still parses — the line then draws as the plain kind.
+    #[test]
+    fn a_notify_carries_its_kind() {
+        let event = parse_line(
+            r#"{"type":"extension_ui_request","id":"n1","method":"notify",
+                "message":"Prompt not sent","notifyType":"error"}"#,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            event,
+            PiEvent::ExtensionUiRequest {
+                notify_type: Some(ref kind),
+                ..
+            } if kind == "error"
+        ));
     }
 }
