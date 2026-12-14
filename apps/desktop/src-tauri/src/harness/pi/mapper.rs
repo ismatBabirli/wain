@@ -478,6 +478,11 @@ impl Mapper {
                 Vec::new()
             }
 
+            // Skipped while this run's failure is already announced: the
+            // matching end is dropped as a repeat, and a start with no end
+            // leaves the compacting indicator on for the rest of the run.
+            PiEvent::CompactionStart if self.compaction_failure_announced => Vec::new(),
+
             PiEvent::CompactionStart => {
                 vec![self.event(AgentEventPayload::ContextCompactionStarted)]
             }
@@ -1527,6 +1532,10 @@ mod tests {
 
         assert_eq!(count(&mut mapper, failed), 1, "the first failure announces");
         assert_eq!(count(&mut mapper, failed), 0, "the retry does not repeat it");
+        // Nor does the retry's start draw: its end is dropped, so a start
+        // would leave the compacting indicator on for the rest of the run.
+        let starts = mapper.map(super::super::parser::PiEvent::CompactionStart);
+        assert!(starts.is_empty(), "a suppressed retry does not reopen the indicator");
         assert_eq!(count(&mut mapper, landed), 1, "the overflow success still reports");
         assert_eq!(count(&mut mapper, failed), 1, "a landed compaction re-arms it");
         assert_eq!(count(&mut mapper, failed), 0);

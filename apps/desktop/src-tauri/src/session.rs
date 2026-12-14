@@ -6621,14 +6621,35 @@ async fn flush_queued_admitted(
     }
     let flushing = FlushLock::of(session_id);
     let _in_order = flushing.lock.lock().await;
+    // A queued pi `/compact` waits for the turn's end, not the next tool
+    // boundary (#532): this flush runs at tool boundaries too, and a
+    // compaction started there would close a turn pi is still running.
+    // Read before the queue lock, keeping the status → queue order.
+    let hold_compact = matches!(transport, Transport::Pi(_))
+        && status.lock().await.turn_in_flight();
     let mut held = queued.lock().await;
     if held.is_empty() {
         return;
     }
     let batch = std::mem::take(&mut *held);
+    let (batch, held_back): (Vec<QueuedMessage>, Vec<QueuedMessage>) = if hold_compact {
+        batch
+            .into_iter()
+            .partition(|m| !crate::bots::compact::is_compact(&m.text, &m.attachment_paths))
+    } else {
+        (batch, Vec::new())
+    };
+    if !held_back.is_empty() {
+        // Back ahead of anything queued meanwhile, in the order drained.
+        let mut restored = held_back;
+        restored.extend(held.drain(..));
+        *held = restored;
+        save_queue(session_id, &held);
+    } else {
+        save_queue(session_id, &[]);
+    }
     #[cfg(any(feature = "serve", feature = "desktop"))]
     let _draining = crate::cloud_pause::draining(session_id, &batch);
-    save_queue(session_id, &[]);
     drop(held);
 
     let mut delivered = 0;
@@ -8170,6 +8191,88 @@ mod tests {
         .await;
         assert_eq!(delivered, 1);
         assert!(pending.is_some(), "the queued /compact is pi's to run, not the batch's");
+
+        pump.abort();
+        let log = crate::store::get_home_app_dir().await.unwrap().join("sessions").join(format!("{id}.jsonl"));
+        let _ = std::fs::remove_file(log);
+    }
+
+    /// A queued pi `/compact` is held out of tool-boundary flushes and runs
+    /// at the turn's end (#532): flushing it mid-turn would compact beside
+    /// the live run and close a turn pi is still working on.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_queued_compact_waits_for_the_turns_end_not_a_tool_boundary() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let client = crate::harness::pi::rpc::PiClient::new(child.stdin.take().unwrap());
+        let pump_client = client.clone();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let pump = tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                let Some(id) = request["id"].as_str() else { continue };
+                let command = request["type"].as_str().unwrap_or_default();
+                let answered = format!(
+                    r#"{{"id":"{id}","type":"response","command":"{command}","success":true,"data":{{}}}}"#
+                );
+                pump_client.accept(&answered).await;
+            }
+        });
+
+        let shown = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = {
+            let shown = shown.clone();
+            Sink::new(move |_, event| shown.lock().unwrap().push(event))
+        };
+        let transport = Transport::Pi(client);
+        let id = format!("hold-compact-{}", Uuid::now_v7());
+        let seq = Arc::new(AtomicU64::new(0));
+        let status = Arc::new(Mutex::new(StatusTracker::default()));
+        status.lock().await.on_send();
+        assert!(status.lock().await.turn_in_flight());
+
+        let queued: QueuedMessages = Arc::new(Mutex::new(vec![QueuedMessage {
+            id: Uuid::now_v7().to_string(),
+            session_id: id.clone(),
+            text: "/compact".to_string(),
+            attachment_paths: Vec::new(),
+            from: None,
+            issues: Vec::new(),
+            hidden: false,
+            origin: None,
+        }]));
+        let bubbles = |shown: &Arc<std::sync::Mutex<Vec<serde_json::Value>>>| {
+            shown
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e["payload"]["type"] == "user_message" && e["payload"]["text"] == "/compact")
+                .count()
+        };
+
+        flush_queued_admitted(&id, Harness::Pi, &queued, &seq, &transport, &status, None, None, &sink).await;
+        assert_eq!(queued.lock().await.len(), 1, "the /compact stays queued mid-turn");
+        assert_eq!(bubbles(&shown), 0, "and nothing reaches pi at the tool boundary");
+
+        status.lock().await.on_event(&AgentEventPayload::TurnCompleted {
+            status: TurnStatus::Success,
+            stop_reason: None,
+            final_text: None,
+            usage: None,
+            duration_ms: None,
+            head: None,
+            auth_failed: false,
+        });
+        flush_queued_admitted(&id, Harness::Pi, &queued, &seq, &transport, &status, None, None, &sink).await;
+        assert!(queued.lock().await.is_empty(), "the turn's end flushes it");
+        assert_eq!(bubbles(&shown), 1, "and its bubble lands with that flush");
 
         pump.abort();
         let log = crate::store::get_home_app_dir().await.unwrap().join("sessions").join(format!("{id}.jsonl"));
