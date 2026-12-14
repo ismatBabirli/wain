@@ -37,6 +37,11 @@ pub struct SavedTab {
     pub title: String,
     #[serde(default)]
     pub favicon: String,
+    /// Whether the page was still loading when the strip was written. A
+    /// tab left loading by a crash must not reload itself at the next
+    /// launch (#531); `cef.rs` holds it until the reader picks it.
+    #[serde(default)]
+    pub loading: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -214,6 +219,19 @@ mod tests {
         record(&mut list, "https://a.test/", 3);
         assert_eq!(list.iter().map(|v| v.url.as_str()).collect::<Vec<_>>(), ["https://a.test/", "https://b.test/"]);
         assert_eq!((list[0].visits, list[0].last), (2, 3));
+    }
+
+    #[test]
+    fn a_strip_carries_whether_a_tab_was_loading() {
+        // A strip written before the flag existed reads as not loading.
+        let old: Strip = serde_json::from_str(r#"{"tabs":[{"url":"https://a.test/"}],"active":0}"#).unwrap();
+        assert!(!old.tabs[0].loading);
+        let strip = Strip {
+            tabs: vec![SavedTab { url: "https://a.test/".into(), title: String::new(), favicon: String::new(), loading: true }],
+            active: Some(0),
+        };
+        let back: Strip = serde_json::from_slice(&serde_json::to_vec(&strip).unwrap()).unwrap();
+        assert!(back.tabs[0].loading);
     }
 
     #[test]

@@ -3811,6 +3811,10 @@ impl SessionManager {
             let args = serde_json::json!({ "sessionId": session_id });
             tokio::spawn(async move { crate::serve::host_call("close_session", args).await });
         }
+        // What this session's browsing refreshed goes back to the jar before
+        // its Chromium and profile go (#529).
+        #[cfg(any(feature = "serve", feature = "desktop"))]
+        crate::headless::logins::merge_live(session_id).await;
         #[cfg(any(feature = "serve", feature = "desktop"))]
         crate::headless::close_session(session_id);
         crate::share::close_session(session_id).await;

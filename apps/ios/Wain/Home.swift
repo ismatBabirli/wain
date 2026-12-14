@@ -113,10 +113,15 @@ extension Store {
             let stalls = (judgedStalls(b.server, botId: b.bot.id, tasks: tasks, now: now) ?? self.stalls(tasks, now: now))
                 .filter { $0.held && !dismissed.contains($0.id) }
             let quiet = Set(stalls.filter { !$0.ready }.map(\.task))
+            // A subtask waits on its task, never on the reader (`stalls` drops its ready
+            // row): Home's own ready read must leave it out too, or it files as a merge.
+            let listed = Set(tasks.map(\.id))
             for key in tasks where facts[key] == nil {
                 guard let item = items[key], item.archived != true, item.aside != true else { continue }
+                let treeParent = item.parentSessionId.flatMap { listed.contains($0) ? $0 : nil } ?? item.adoptedBy ?? item.parentSessionId
+                let subtask = treeParent.map { listed.contains($0) } ?? false
                 facts[key] = HomeFact(key: key, modified: at(item), hidden: true, asking: isAsking(key),
-                                      readyPr: ready(key, item), stalled: quiet.contains(key))
+                                      readyPr: !subtask && ready(key, item), stalled: quiet.contains(key))
             }
         }
         return Array(facts.values)

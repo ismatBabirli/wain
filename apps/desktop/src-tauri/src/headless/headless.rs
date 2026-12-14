@@ -794,6 +794,10 @@ async fn launch(session: &str, browser: &download::Browser, sandboxed: bool) -> 
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg(format!("--window-size={},{}", WINDOW.0, WINDOW.1))
         .args(["--no-first-run", "--no-default-browser-check", "--mute-audio"])
+        // FedCM's chooser dereferences a null tab interface in embedded
+        // Chromium and kills the process (#531); no dialog can be answered
+        // here either, so the feature stays off, as in the CEF browser.
+        .arg("--disable-features=FedCM,FedCm")
         // The cookie key in a plain file. Otherwise Chromium asks the keyring
         // for it before any request goes out, and on a server with a session
         // bus that starts gnome-keyring's unlock prompt, which nobody answers:
@@ -937,6 +941,8 @@ fn gone(session: &str, generation: u64) {
     };
     if ours {
         eprintln!("[headless] Chromium for {session} exited");
+        // No clean close read its cookies, so nothing merges back (#529).
+        logins::take_baseline(session);
         discard_tabs(session);
         let ids: Vec<i32> = tabs_of(session).iter().map(|t| t.id).collect();
         // As a tab closing would: a recording stops filming a page that is
@@ -1228,8 +1234,16 @@ async fn close_chrome(session: &str) {
     }) else {
         return;
     };
-    if let Err(e) = logins::keep_own(session).await {
-        eprintln!("[headless] could not keep {session}'s cookies: {e}");
+    match logins::all(session).await {
+        Ok(cookies) => {
+            if let Err(e) = logins::keep_own(session, &cookies) {
+                eprintln!("[headless] could not keep {session}'s cookies: {e}");
+            }
+            // What browsing refreshed goes back to the jar (#529), from the
+            // cookies it started with: the profile may settle next.
+            logins::merge_on_close(session, &cookies);
+        }
+        Err(e) => eprintln!("[headless] could not keep {session}'s cookies: {e}"),
     }
     let _ = tokio::time::timeout(CLOSE_WAIT, call(session, None, "Browser.close", json!({}))).await;
     let start = Instant::now();

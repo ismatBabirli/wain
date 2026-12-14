@@ -743,26 +743,41 @@ pub(super) async fn save_login(session: &str) -> usize {
         };
         (before.into_iter().filter(|c| c["session"] != true).collect(), left.cookies)
     } else {
-        let Ok(after) = logins::all(session).await else { return 0 };
+        // Waited on until still, outside a shutdown save: a sign-in's
+        // rotating cookies can land after the reader presses Done (#529).
+        let read = if super::CLOSING.load(Ordering::Relaxed) {
+            logins::all(session).await
+        } else {
+            logins::all_stable(session).await
+        };
+        let Ok(after) = read else { return 0 };
         (before, after)
     };
     let changes = logins::changes(&before, &after);
     if changes.is_empty() {
         return 0;
     }
-    let kept = match logins::keep(&changes) {
-        Ok(kept) => kept,
+    let merged = match logins::keep(&changes) {
+        Ok(merged) => merged,
         Err(e) => {
             eprintln!("[headless] could not keep the login: {e}");
-            0
+            return 0;
         }
     };
-    logins::push(session, &changes).await;
+    logins::push(session, &merged.applied).await;
     // The baseline moves on, so a second save in one drive adds only what is new.
     if let Some(drive) = DRIVES.lock().unwrap().get_mut(session) {
-        drive.before = Some(after);
+        drive.before = Some(after.clone());
     }
-    kept
+    // And the close-merge baseline with it, by exactly what was kept, or the
+    // login would merge back a second time at close, newer than a later
+    // sign-out — and re-reading the profile would absorb refreshes browsing
+    // made before Log in that no merge has seen. The reader-browser path's
+    // cookies are not the agent profile's own, so they stay out.
+    if !human {
+        logins::advance_baseline(session, &merged.applied);
+    }
+    merged.count
 }
 
 /// The session's last tab closed. A drive is handed back, login kept: with no
