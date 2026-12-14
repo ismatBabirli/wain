@@ -207,7 +207,9 @@ pub(crate) fn merge_in(path: &Path, sets: &[(u64, Value)], removed_cookies: &[Va
     let mut jar: HashMap<Key, (u64, Value)> = read_jar(path).into_iter().map(|(at, c)| (key(&c), (at, c))).collect();
     let mut applied = Changes::default();
     for cookie in removed_cookies {
-        if rotating(cookie) {
+        // Past its own expiry is no sign-out: Chromium dropped it, the site
+        // did not, and another session's refreshed copy may still be live.
+        if rotating(cookie) || expired(cookie, now_secs) {
             continue;
         }
         let k = key(cookie);
@@ -434,9 +436,19 @@ pub(crate) fn newest(cookies: impl Iterator<Item = (u64, Value)>, now_secs: f64)
 /// records them as the baseline its close merges against.
 pub(super) async fn restore(session: &str) {
     let cookies = to_restore(session);
-    note_baseline(session, &cookies);
     if !cookies.is_empty() {
         set(session, &cookies).await;
+    }
+    // What Chromium really holds: its own profile's persisted cookies
+    // included, and minus any the restore could not set. The list above is
+    // only what was asked for — diffing a close against it would read a
+    // profile cookie the jar had since tombstoned as this session's set,
+    // undoing the sign-out, and a refused set as a removal.
+    match all(session).await {
+        Ok(held) => note_baseline(session, &held),
+        Err(_) => {
+            take_baseline(session);
+        }
     }
 }
 
@@ -601,6 +613,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cookie_past_its_own_expiry_is_no_sign_out() {
+        let (dir, jar) = temp_jar();
+        keep_in(&jar, &Changes { set: vec![lasting("sid", "refreshed")], removed: vec![] }).unwrap();
+        // Another session's copy simply expired during its life: no tombstone
+        // lands, and the jar's live refreshed copy stands.
+        let mut gone = lasting("sid", "old");
+        gone["expires"] = json!(100.0);
+        let merged = merge_in(&jar, &[], &[gone], u64::MAX).unwrap();
+        assert!(merged.applied.is_empty());
+        let (_, kept) = saved_cookie(&jar, "sid").unwrap();
+        assert_eq!(kept["value"], "refreshed");
+        assert_ne!(kept["removed"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_rotating_cookie_moving_partition_is_a_rotation_not_a_removal() {
         let mut before = lasting("__Secure-1PSIDTS", "old");
         before["partitionKey"] = json!({ "topLevelSite": "https://accounts.google.com" });
@@ -645,16 +673,20 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_out_tombstone_outlives_the_dead_cookies_own_expiry() {
+    fn a_sign_out_leaves_a_tombstone_that_stays() {
         let (dir, jar) = temp_jar();
-        keep_in(&jar, &Changes { set: vec![lasting("sid", "login")], removed: vec![] }).unwrap();
-        let mut gone = lasting("sid", "login");
-        gone["expires"] = json!(100.0);
-        keep_in(&jar, &Changes { set: vec![], removed: vec![gone] }).unwrap();
+        keep_in(&jar, &Changes { set: vec![param(&cookie("sid", "login"))], removed: vec![] }).unwrap();
+        keep_in(&jar, &Changes { set: vec![], removed: vec![param(&cookie("sid", "login"))] }).unwrap();
         let (_, kept) = saved_cookie(&jar, "sid").expect("the tombstone is kept, not filtered away with the entry it replaced");
         assert_eq!(kept["removed"], true);
-        assert!(kept.get("expires").is_none(), "a past expiry is not copied onto the tombstone");
+        assert!(kept.get("expires").is_none(), "a session cookie's tombstone carries no expiry to lapse at");
         assert_eq!(since(&jar, 0).0.removed.len(), 1);
+        // A persistent cookie's sign-out carries its still-future expiry.
+        keep_in(&jar, &Changes { set: vec![lasting("token", "login")], removed: vec![] }).unwrap();
+        keep_in(&jar, &Changes { set: vec![], removed: vec![lasting("token", "login")] }).unwrap();
+        let (_, kept) = saved_cookie(&jar, "token").unwrap();
+        assert_eq!(kept["removed"], true);
+        assert_eq!(kept["expires"], 2_000_000_000.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
