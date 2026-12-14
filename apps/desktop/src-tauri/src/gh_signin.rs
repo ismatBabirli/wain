@@ -102,7 +102,7 @@ fn last_words(text: &str, code: &str) -> String {
     text.lines()
         .map(str::trim)
         .filter(|l| l.chars().any(char::is_alphanumeric))
-        .filter(|l| !l.contains(code))
+        .filter(|l| code.is_empty() || !l.contains(code))
         .next_back()
         .map(str::to_string)
         .unwrap_or_else(|| "GitHub didn't answer.".into())
@@ -143,8 +143,10 @@ fn start_blocking(bin: &std::path::Path) -> Result<GhLoginStart> {
     // sit at; this one may have no browser at all.
     cmd.env("BROWSER", "true");
     cmd.env("GH_BROWSER", "true");
-    // gh then skips its questions (git setup among them) and only polls.
-    cmd.env("GH_PROMPT_DISABLED", "1");
+    // No GH_PROMPT_DISABLED: it skips gh's "Authenticate Git with your GitHub
+    // credentials?" question, and with it the git credential helper and the
+    // workflow scope. That one question is answered below instead; the
+    // hostname, protocol and web flags skip the rest.
     for token in ["GH_TOKEN", "GITHUB_TOKEN"] {
         cmd.env_remove(token);
     }
@@ -166,11 +168,18 @@ fn start_blocking(bin: &std::path::Path) -> Result<GhLoginStart> {
             sink.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
         }
     });
-    let mut run = Run { child, writer, out, code: String::new(), _master: pair.master };
+    let run = Run { child, writer, out, code: String::new(), _master: pair.master };
+    // In RUN from the first poll, so a Cancel while the code is still loading
+    // finds and stops the process instead of taking nothing.
+    *RUN.lock().unwrap() = Some(run);
 
     let deadline = Instant::now() + URL_WAIT;
     let mut answered = 0;
+    let mut git_asked = 0;
     loop {
+        let Some(mut run) = take() else {
+            bail!("The sign-in was cancelled.");
+        };
         let raw = run.out.lock().unwrap().clone();
         // Where the cursor is, as a terminal would say. Windows' ConPTY opens
         // by asking and holds the child's output until it hears back, so gh
@@ -180,19 +189,31 @@ fn start_blocking(bin: &std::path::Path) -> Result<GhLoginStart> {
             run.writer.flush()?;
             answered += 1;
         }
+        // "Authenticate Git with your GitHub credentials?" defaults to Yes;
+        // Enter takes it, which sets gh up as git's credential helper.
+        let asked = plain(&raw).matches(GIT_ASK).count();
+        for _ in git_asked..asked {
+            run.writer.write_all(b"\r")?;
+            run.writer.flush()?;
+            git_asked += 1;
+        }
         if let Some(start) = ready(&raw) {
             run.code = start.code.clone();
             *RUN.lock().unwrap() = Some(run);
             return Ok(start);
         }
         if run.child.try_wait().ok().flatten().is_some() || Instant::now() > deadline {
-            let words = last_words(&plain(&raw), "");
+            let words = last_words(&plain(&raw), &run.code);
             end(Some(run));
             bail!("GitHub gave no sign-in link: {words}");
         }
+        *RUN.lock().unwrap() = Some(run);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// gh's one remaining question once hostname, protocol and web are flags.
+const GIT_ASK: &str = "Authenticate Git with your GitHub credentials?";
 
 /// Waits up to [`POLL`] for the device flow to finish: true once signed in,
 /// false while it still waits. A failed flow answers `gh`'s own last line.
@@ -258,6 +279,9 @@ mod tests {
     fn a_failure_names_ghs_last_words_never_the_code() {
         let text = "! First copy your one-time code: 1A2B-3C4D\nFailed to log in to github.com: timed out\n";
         assert_eq!(last_words(text, "1A2B-3C4D"), "Failed to log in to github.com: timed out");
+        // No code drawn yet: every line survives the filter, or an early
+        // failure would always read as no answer at all.
+        assert_eq!(last_words("dial tcp: connection refused\n", ""), "dial tcp: connection refused");
         assert_eq!(last_words("", ""), "GitHub didn't answer.");
     }
 }

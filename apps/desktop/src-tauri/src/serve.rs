@@ -1850,7 +1850,7 @@ async fn connection(
     // at connect. `transcription` is whether the models can be managed here,
     // ready or not, and `app` what `dictation` alone used to say.
     let dictation = cfg!(feature = "desktop") || crate::transcription::dictation_ready().await;
-    let welcome = json!({
+    let mut welcome = json!({
         "v": PROTOCOL,
         "version": env!("CARGO_PKG_VERSION"),
         "release": option_env!("WAIN_CLI_VERSION"),
@@ -1887,10 +1887,6 @@ async fn connection(
         // `get_issue` (#191). Without it, bare IDs stay plain and links open
         // in the browser.
         "issueLinks": 1,
-        // `gh` signs in in the desktop app's own dialog (`gh_sign_in_*`, #530),
-        // so a phone whose server sends this tells its reader to finish there;
-        // without it, the phone keeps the older copy-the-command fallback.
-        "githubSignIn": 1,
         // It holds built-in terminals (`terminal_*`, #270), so a phone shows
         // its terminal button (#271). An older one answers `unknown command`.
         "terminals": 1,
@@ -1900,6 +1896,14 @@ async fn connection(
         // place, keeping its token (#423).
         "remoteAddress": crate::remote_access::get_remote_access().address,
     });
+    // `gh` signs in in the desktop app's own dialog (`gh_sign_in_*`, #530), so
+    // only a server with that app behind it sends this: a phone then tells its
+    // reader to finish there, and a headless server without the app keeps the
+    // older copy-the-command fallback.
+    #[cfg(feature = "desktop")]
+    {
+        welcome["githubSignIn"] = json!(1);
+    }
     // The welcome stays text whatever was asked: a client reads it before it
     // knows whether this server understood `deflate` at all.
     let hello = serde_json::from_str::<Hello>(&hello).ok();
