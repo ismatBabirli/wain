@@ -119,6 +119,10 @@ fn take() -> Option<Run> {
     RUN.lock().unwrap().take()
 }
 
+/// gh's login as the dialog runs it: `workflow` beyond gh's defaults, or
+/// GitHub refuses an agent's push to CI files.
+const LOGIN_ARGS: &[&str] = &["auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web", "--scopes", "workflow"];
+
 /// Starts `gh auth login --web` here in a terminal and answers its link and
 /// one-time code.
 #[cfg_attr(feature = "desktop", tauri::command)]
@@ -137,7 +141,7 @@ fn start_blocking(bin: &std::path::Path) -> Result<GhLoginStart> {
         .openpty(PtySize { rows: 40, cols: 1000, pixel_width: 0, pixel_height: 0 })
         .context("couldn't open a terminal for the sign-in")?;
     let mut cmd = CommandBuilder::new(bin);
-    cmd.args(["auth", "login", "--hostname", "github.com", "--git-protocol", "https", "--web"]);
+    cmd.args(LOGIN_ARGS);
     cmd.env("PATH", crate::harness::agent_path(bin));
     // The reader opens the link from the dialog, on whichever machine they
     // sit at; this one may have no browser at all.
@@ -265,6 +269,14 @@ pub async fn gh_sign_in_cancel() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gh's default scopes leave out `workflow`, and without it GitHub
+    /// refuses an agent's push to CI files.
+    #[test]
+    fn the_gh_sign_in_asks_for_workflow() {
+        assert!(LOGIN_ARGS.windows(2).any(|w| w == ["--scopes", "workflow"]));
+        assert!(LOGIN_ARGS.contains(&"--web"));
+    }
 
     /// As gh 2.97.0 drew `auth login --web` with prompts off.
     #[test]
