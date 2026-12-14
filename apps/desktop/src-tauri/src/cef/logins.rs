@@ -10,8 +10,10 @@
 //! the cookies it held when it last took the jar (`BASELINE`). A profile
 //! opening later takes what
 //! the jar learned since it last looked (`load`), told by the jar's own
-//! clock in a mark beside its cookies, so a cookie a session rotated after a
-//! login is never set back to the jar's older copy.
+//! clock in a mark beside its cookies — minus any copy its own persistent
+//! cookies already beat on expiry, a rotation of its own that never
+//! merged — so a cookie a session rotated after a login is never set back
+//! to the jar's older copy.
 //!
 //! **Seeded once per home** from the profiles already on disk, the newest
 //! copy of each cookie winning (`seed`). The jar's file is the mark.
@@ -47,15 +49,6 @@ fn advance_baseline(session: &str, changes: &Changes) {
         base.retain(|c| !gone.contains(&jar::key(c)));
         base.extend(changes.set.iter().cloned());
     }
-}
-
-/// Records `session`'s cookies as they stand, for its close merge.
-fn capture_baseline(session: String, ctx: RequestContext) {
-    tauri::async_runtime::spawn(async move {
-        if let Ok(cookies) = all(ctx).await {
-            BASELINE.lock().unwrap().insert(session, cookies.iter().map(|c| jar::param(c)).collect());
-        }
-    });
 }
 
 static SEEDED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
@@ -207,22 +200,48 @@ fn apply(ctx: &RequestContext, changes: &Changes) {
 }
 
 /// A session's profile opening (`context_for`): what the jar learned since
-/// it last looked. Main thread.
+/// it last looked, applied in a task of its own. The profile's own cookies
+/// are read first and a jar copy is dropped where the profile already holds
+/// a persistent copy with a later expiry — a fresher rotation of its own
+/// that never merged (the app quit before its close, say) must not be set
+/// back to the jar's older one. The baseline its close diffs against is
+/// taken from that same read, with what was applied folded in.
 pub(super) fn load(session: &str, ctx: &RequestContext) {
-    let seen = seen(session);
-    let (changes, newest) = jar::since(&jar::app_jar_path(), seen);
-    if !changes.is_empty() {
-        apply(ctx, &changes);
-    }
-    if newest > seen {
-        // A new profile's directory is not there until Chromium writes it, and
-        // a lost mark would set the whole jar over the profile next time.
-        let _ = std::fs::create_dir_all(super::browser_dir().join(session));
-        mark_seen(session, newest);
-    }
-    // What the profile starts with, load applied: its close merges only
-    // what browsing changed since.
-    capture_baseline(session.to_string(), ctx.clone());
+    let ctx = ctx.clone();
+    let session = session.to_string();
+    tauri::async_runtime::spawn(async move {
+        let seen_before = seen(&session);
+        let held = all(ctx.clone()).await;
+        let (mut changes, newest) = jar::since(&jar::app_jar_path(), seen_before);
+        if let Ok(held) = &held {
+            let held_expiry: std::collections::HashMap<jar::Key, f64> = held
+                .iter()
+                .filter_map(|c| Some((jar::key(&jar::param(c)), c["expires"].as_f64().filter(|e| *e > 0.0)?)))
+                .collect();
+            changes.set.retain(|c| !matches!((held_expiry.get(&jar::key(c)), c["expires"].as_f64()), (Some(h), Some(i)) if *h > i));
+        }
+        if !changes.is_empty() {
+            let ctx = ctx.clone();
+            let to_apply = changes.clone();
+            let _ = super::on_main(move || apply(&ctx, &to_apply));
+        }
+        if newest > seen_before {
+            // A new profile's directory is not there until Chromium writes it, and
+            // a lost mark would set the whole jar over the profile next time.
+            let _ = std::fs::create_dir_all(super::browser_dir().join(&session));
+            mark_seen(&session, newest);
+        }
+        // What the profile starts with: what it held, with what was applied
+        // folded in and what was removed taken out.
+        if let Ok(held) = held {
+            let mut base: Vec<Value> = held.iter().map(|c| jar::param(c)).collect();
+            let gone: std::collections::HashSet<jar::Key> =
+                changes.removed.iter().chain(changes.set.iter()).map(jar::key).collect();
+            base.retain(|c| !gone.contains(&jar::key(c)));
+            base.extend(changes.set.iter().cloned());
+            BASELINE.lock().unwrap().insert(session, base);
+        }
+    });
 }
 
 /// Hands what the jar just kept, at `at`, to every profile open now but

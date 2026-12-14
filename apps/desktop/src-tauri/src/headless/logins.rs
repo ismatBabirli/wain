@@ -110,7 +110,7 @@ fn now_ms() -> u64 {
 }
 
 /// What a drive did to the browser's cookies: set or changed, and removed.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Clone)]
 pub(crate) struct Changes {
     pub set: Vec<Value>,
     pub removed: Vec<Value>,
