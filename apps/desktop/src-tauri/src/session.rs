@@ -4368,6 +4368,32 @@ impl Session {
                 publish_queue(&self.id, &self.queued, app).await;
             }
         }
+        // A drained `/compact` runs alone (#532): this send's own prompt
+        // queues behind the suffix the drain left there, in the order
+        // typed, and the compaction's close flushes the lot. Sent here it
+        // would run beside the compaction — and ahead of the older queued
+        // prompt that was already waiting.
+        if let Some(client) = drained_compact
+            .clone()
+            .filter(|_| !crate::bots::compact::is_compact(prompt, attachment_paths))
+        {
+            self.queue_msg(prompt, attachment_paths, issues, from, origin, app).await?;
+            if let Some(next) = self.status.lock().await.on_send() {
+                publish_status_moving(&self.id, next, None, None, app).await;
+            }
+            let epoch = self.status.lock().await.epoch();
+            tokio::spawn(run_pi_compaction(
+                self.id.clone(),
+                client,
+                epoch,
+                self.seq.clone(),
+                self.status.clone(),
+                self.queued.clone(),
+                self.stdin.clone(),
+                app.clone(),
+            ));
+            return Ok(());
+        }
         let delivery = deliver_prompt(
             &self.id,
             self.harness,
@@ -6590,11 +6616,13 @@ pub async fn flush_queued(
 /// Splits a drained batch at its first pi `/compact` (#532): what is
 /// delivered, and what stays queued behind the compaction.
 ///
-/// A prompt batched after the `/compact` must not run beside it — the
-/// compaction's synthetic close would end that prompt's turn while pi is
-/// still running it. With the compact itself included the caller runs it
-/// and the suffix flushes at its close; with it excluded (a turn still
-/// running) the compact travels with the suffix to the turn's end.
+/// Nothing in the batch may run beside the compaction — its synthetic
+/// close would end a live prompt's turn, and pi's compact would abort or
+/// be refused inside a running turn. So the compact runs only when it
+/// leads the batch: a prefix before it goes out alone and flushes it at
+/// that turn's close, a suffix after it waits for the compaction's close,
+/// and with a turn still running the compact travels with its suffix to
+/// the turn's end.
 fn split_at_pi_compact(
     batch: Vec<QueuedMessage>,
     transport: &Transport,
@@ -6609,7 +6637,10 @@ fn split_at_pi_compact(
     else {
         return (batch, Vec::new());
     };
-    let cut = if include_compact { at + 1 } else { at };
+    // Only a leading compact runs: a prefix prompt goes out alone and its
+    // own turn's close flushes the compact next. Delivered together, the
+    // prefix's run would start beside the compaction.
+    let cut = if include_compact && at == 0 { 1 } else { at };
     let mut batch = batch;
     let held_back = batch.split_off(cut);
     (batch, held_back)
@@ -8347,6 +8378,37 @@ mod tests {
             .filter(|e| e["payload"]["type"] == "user_message" && e["payload"]["text"] == "after")
             .count();
         assert_eq!(after_bubbles, 0, "and never reaches pi beside the compaction");
+
+        // A prompt queued *before* the `/compact` goes out alone: delivered
+        // together, its run would start beside the compaction. Its turn's
+        // close flushes the `/compact` next, now leading the batch.
+        queued.lock().await.clear();
+        for text in ["A", "/compact"] {
+            queued.lock().await.push(QueuedMessage {
+                id: Uuid::now_v7().to_string(),
+                session_id: id.clone(),
+                text: text.to_string(),
+                attachment_paths: Vec::new(),
+                from: None,
+                issues: Vec::new(),
+                hidden: false,
+                origin: None,
+            });
+        }
+        let idle = Arc::new(Mutex::new(StatusTracker::default()));
+        flush_queued_admitted(&id, Harness::Pi, &queued, &seq, &transport, &idle, None, None, &sink).await;
+        assert_eq!(bubbles(&shown), 2, "the /compact is not reached in the prefix's batch");
+        let waiting = queued.lock().await;
+        assert_eq!(waiting.len(), 1, "it stays queued, now leading");
+        assert_eq!(waiting[0].text, "/compact");
+        drop(waiting);
+        let a_bubbles = shown
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["payload"]["type"] == "user_message" && e["payload"]["text"] == "A")
+            .count();
+        assert_eq!(a_bubbles, 1, "the prefix went out alone");
 
         pump.abort();
         let log = crate::store::get_home_app_dir().await.unwrap().join("sessions").join(format!("{id}.jsonl"));
