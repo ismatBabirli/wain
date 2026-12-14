@@ -804,8 +804,10 @@ private struct ConnectTracker: View {
 
     var body: some View {
         let place = store.name(of: server)
+        /// Where this server's `gh` signs in inside Wain (#530): the reader finishes there and checks again here. An older server keeps the copy-the-command fallback below.
+        let signInHere = store.connection(server)?.welcome?.githubSignIn != nil
         VStack(alignment: .leading, spacing: Theme.Space.m) {
-            Text(tracker == "linear" ? "Connect Linear" : "GitHub CLI is logged out").font(Theme.Font.title).foregroundStyle(Theme.text)
+            Text(tracker == "linear" ? "Connect Linear" : signInHere ? "Sign in to GitHub" : "GitHub CLI is logged out").font(Theme.Font.title).foregroundStyle(Theme.text)
             if tracker == "linear" {
                 Text("Paste a personal API key. \(place) keeps it and reads Linear with it.")
                     .font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
@@ -820,6 +822,12 @@ private struct ConnectTracker: View {
                     .disabled(busy || key.trimmingCharacters(in: .whitespaces).isEmpty)
                 Link("Make a key in Linear", destination: URL(string: "https://linear.app/settings/account/security")!)
                     .font(Theme.Font.subhead).foregroundStyle(Theme.link)
+            } else if signInHere {
+                Text("Finish signing in to GitHub in Wain on \(place). Then check again here.")
+                    .font(Theme.Font.subhead).foregroundStyle(Theme.secondary)
+                Button { Task { await recheck() } } label: { Text(busy ? "Checking…" : "Check again") }
+                    .buttonStyle(CapsuleButtonStyle(height: 48))
+                    .disabled(busy)
             } else {
                 Text("Issues on GitHub come from the GitHub CLI on \(place). Run this there, then check again.")
                     .font(Theme.Font.subhead).foregroundStyle(Theme.secondary)

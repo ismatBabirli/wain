@@ -21,10 +21,13 @@ function DialogContent({
   children,
   showClose = true,
   dismissible = true,
+  overlayClassName,
   onEscapeKeyDown,
   onInteractOutside,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
+  /// Raised over a surface above the usual overlay, onboarding's z-1010 included.
+  overlayClassName?: string;
   /// Off where the header's right end holds a control of its own.
   showClose?: boolean
   /// Off while something the dialog started is still running: Escape and the
@@ -42,7 +45,8 @@ function DialogContent({
         // slow the open and close fades with it.
         className={cn(
           "fixed inset-0 z-50 bg-black/50 transition-colors [transition-duration:250ms] data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
-          dismissible && "hover:bg-black/48 dark:hover:bg-black/40"
+          dismissible && "hover:bg-black/48 dark:hover:bg-black/40",
+          overlayClassName
         )}
       />
       <DialogPrimitive.Content

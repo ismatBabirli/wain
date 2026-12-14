@@ -1887,6 +1887,10 @@ async fn connection(
         // `get_issue` (#191). Without it, bare IDs stay plain and links open
         // in the browser.
         "issueLinks": 1,
+        // `gh` signs in in the desktop app's own dialog (`gh_sign_in_*`, #530),
+        // so a phone whose server sends this tells its reader to finish there;
+        // without it, the phone keeps the older copy-the-command fallback.
+        "githubSignIn": 1,
         // It holds built-in terminals (`terminal_*`, #270), so a phone shows
         // its terminal button (#271). An older one answers `unknown command`.
         "terminals": 1,
@@ -2836,6 +2840,9 @@ async fn dispatch(cmd: &str, args: Value, sink: Sink) -> Answer {
         mark_pr_ready(cwd: String, number: u64) => github::mark_pr_ready(cwd, number).await;
         recheck_gh() => ok(github::recheck_gh().await);
         install_gh() => github::install_gh().await;
+        gh_sign_in_start() => crate::gh_signin::gh_sign_in_start().await;
+        gh_sign_in_wait() => crate::gh_signin::gh_sign_in_wait().await;
+        gh_sign_in_cancel() => ok(crate::gh_signin::gh_sign_in_cancel().await);
         ensure_git() => crate::tool_install::ensure_git().await;
         merge_access(cwd: String) => ok(github::merge_access(cwd).await);
         get_integrations() => ok(issues::get_integrations().await);
@@ -3509,6 +3516,9 @@ mod tests {
         assert_eq!(welcome["botTemplates"], 1);
         // And that it holds terminals, which a phone's terminal button waits on (#271).
         assert_eq!(welcome["terminals"], 1);
+        // And that `gh` signs in in its own dialog, which a phone's Issues
+        // sign-in state waits on (#530).
+        assert_eq!(welcome["githubSignIn"], 1);
     }
 
     /// Add in the template gallery reaches a remote server as a command of

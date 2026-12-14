@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import type { Bot } from "@/types/events";
 
 import BotTiles from "./BotTiles";
+import GhSignIn from "./GhSignIn";
 import MuteButton from "./MuteButton";
 import Welcome, { MUSIC_UP_AT } from "./Welcome";
 import { type AgentSetup, type GithubSetup, type SetupState, useAgentSetup, useGithubSetup } from "./agents";
@@ -104,6 +105,7 @@ function Setup({ agents, github, onNext }: { agents: AgentSetup; github: GithubS
                 label={row.label}
                 state={shown[i]}
                 error={row.error}
+                actionLabel={row.error?.includes("needs Git for Windows to run.") ? "Install Git" : undefined}
                 onAct={() => agents.act(row.harness)}
               />
             ))}
@@ -114,6 +116,20 @@ function Setup({ agents, github, onNext }: { agents: AgentSetup; github: GithubS
             label="GitHub CLI"
             state={ghState}
             error={github.error}
+            detail={
+              ghState === "signin" || ghState === "signing"
+                ? "Sign in to use pull requests and checks."
+                : ghState === "ready" && github.user
+                  ? `Signed in as @${github.user}`
+                  : undefined
+            }
+            actionLabel={
+              ghState === "signin"
+                ? "Sign in"
+                : github.error === "Finish the install in the terminal"
+                  ? "Open terminal"
+                  : undefined
+            }
             onAct={github.act}
           />
         </div>
@@ -123,6 +139,7 @@ function Setup({ agents, github, onNext }: { agents: AgentSetup; github: GithubS
           <span className="text-white/70">Settings → Privacy</span>.
         </p>
       </div>
+      <GhSignIn open={github.signingIn} onClose={github.closeSignIn} onSignedIn={github.signedIn} />
     </main>
   );
 }
@@ -152,12 +169,16 @@ const DETAIL: Record<SetupState, string> = {
 };
 
 /// The gate's card, with the state in the corner where the gate puts its
-/// arrow. `wide` lays a lone card out in a row, icon first, for GitHub.
-function SetupCard({
+/// arrow. `wide` lays a lone card out in a row, icon first, for GitHub. A
+/// failure's reason takes the detail's slot, with its own button where there
+/// is a next step to press ("Open terminal", "Install Git", "Sign in").
+export function SetupCard({
   icon,
   label,
   state,
   error,
+  detail,
+  actionLabel,
   wide = false,
   onAct,
 }: {
@@ -165,21 +186,44 @@ function SetupCard({
   label: string;
   state: SetupState;
   error: string | null;
+  /// The detail line where it isn't the state's own word (the GitHub row's
+  /// sign-in sentence, the signed-in name).
+  detail?: string;
+  /// A pill button for the one next step, drawn in place of the corner arrow
+  /// on the wide row and under the error on a tall card.
+  actionLabel?: string;
   wide?: boolean;
   onAct: () => void;
 }) {
   const actionable = state === "install" || state === "signin" || state === "signing" || state === "failed";
-  const Tag = actionable ? "button" : "div";
+  const hasAction = !!actionLabel && (state === "failed" || state === "signin");
+  const Tag = actionable && !hasAction ? "button" : "div";
+  /// The failure's reason replaces the detail: it is the only thing the reader
+  /// can act on, and a tooltip nobody opens is where it used to hide.
+  const detailText = state === "failed" && error ? error : (detail ?? DETAIL[state]);
+  const pill = (
+    <button
+      type="button"
+      onClick={onAct}
+      className={cn(
+        "shrink-0 rounded-full bg-white px-4 py-1.5 text-[13px] leading-[18px] font-medium text-black transition-colors hover:bg-white/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60",
+        !wide && "mt-3 self-start",
+      )}
+    >
+      {actionLabel}
+    </button>
+  );
   const text = (
     <span className="flex min-w-0 flex-col gap-0.5">
       <span className="truncate text-[17px] leading-6 tracking-[-0.01em] text-white/80">{label}</span>
-      <span className={cn("text-[13px] leading-[18px]", actionable ? "text-white/70" : "text-white/40")}>{DETAIL[state]}</span>
+      <span className={cn("text-[13px] leading-[18px]", actionable ? "text-white/70" : "text-white/40")}>{detailText}</span>
+      {hasAction && !wide && pill}
     </span>
   );
   return (
     <Tag
-      type={actionable ? "button" : undefined}
-      onClick={actionable ? onAct : undefined}
+      type={actionable && !hasAction ? "button" : undefined}
+      onClick={actionable && !hasAction ? onAct : undefined}
       title={state === "failed" ? (error ?? undefined) : undefined}
       className={cn(
         "flex min-w-0 flex-1 basis-0 bg-[#1C1C1C] p-6 text-left",
@@ -191,7 +235,7 @@ function SetupCard({
         <>
           {icon}
           <span className="flex-1">{text}</span>
-          <Corner state={state} />
+          {hasAction ? pill : <Corner state={state} />}
         </>
       ) : (
         <>

@@ -55,6 +55,8 @@ data class Welcome(
     val botSpaces: Int? = null,
     /** `get_integrations` names the Linear workspace and an issue link may open here (#191); absent, links open in the browser. */
     val issueLinks: Int? = null,
+    /** `gh` signs in in the desktop app's own dialog (`gh_sign_in_*`, #530), so the Issues tab tells its reader to finish there; absent, it keeps the older copy-the-command fallback. */
+    val githubSignIn: Int? = null,
     /** It makes a bot from a template (`create_template_bot`, #192); absent from a server to update. */
     val botTemplates: Int? = null,
     /**

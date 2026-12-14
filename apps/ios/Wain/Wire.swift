@@ -175,6 +175,8 @@ struct Welcome: Decodable {
     let botSpaces: Int?
     /// `get_integrations` names the Linear workspace and an issue link may open on the issue screen (#191).
     let issueLinks: Int?
+    /// `gh` signs in in the desktop app's own dialog (`gh_sign_in_*`, #530), so the Issues tab tells its reader to finish there; absent, it keeps the older copy-the-command fallback.
+    let githubSignIn: Int?
     /// It makes a bot from a template (`create_template_bot`, #192); absent from a server to update.
     var botTemplates: Int? = nil
     /// It decides every alert and keeps the reader's switches and chats' own settings (#224):

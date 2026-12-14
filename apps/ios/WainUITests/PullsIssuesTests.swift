@@ -98,6 +98,22 @@ final class PullsIssuesTests: XCTestCase {
         snap(app, "14-issue-linear")
     }
 
+    /// The Issues sign-in state (#530): the server's `gh` is signed out and
+    /// the server sends `githubSignIn`, so the page tells the reader to finish
+    /// in Wain on the server rather than copying a command there.
+    func testGithubSignIn() throws {
+        let app = try pair(["-issues.tracker", "github"])
+        sleep(3)
+        app.buttons["Tasks"].firstMatch.tap()
+        openPage(app, "Issues")
+        let title = app.staticTexts["Sign in to GitHub"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 60), "no sign-in state")
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Finish signing in to GitHub in Wain on")).firstMatch.waitForExistence(timeout: 10), "no finish-there sentence")
+        XCTAssertFalse(app.buttons["gh auth login"].exists, "the legacy copy button drew")
+        sleep(2)
+        snap(app, "15-issues-github-signin")
+    }
+
     /// The PR titled `TEST_RUNNER_WAIN_PR_TITLE`: a comment opening in place, Share's sheet, and play's
     /// start sheet starting a real task, haiku told to read and change nothing. With `TEST_RUNNER_WAIN_BOT`,
     /// a second task goes to that bot.
