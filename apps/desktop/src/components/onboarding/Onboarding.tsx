@@ -127,12 +127,8 @@ function Setup({ agents, github, onNext }: { agents: AgentSetup; github: GithubS
               />
             ) : null,
           )}
-          <SetupCard
-            wide
-            icon={<GitHubIcon className="size-8 text-white/90" />}
-            label="GitHub CLI"
+          <GithubSetupRow
             state={ghState}
-            error={github.error}
             detail={
               ghState === "signin" || ghState === "signing"
                 ? "Sign in to use pull requests and checks."
@@ -140,8 +136,7 @@ function Setup({ agents, github, onNext }: { agents: AgentSetup; github: GithubS
                   ? `Signed in as @${github.user}`
                   : undefined
             }
-            actionLabel={ghState === "signin" ? "Sign in" : undefined}
-            actionId="gh-signin-action"
+            error={github.error}
             onAct={github.act}
           />
         </div>
@@ -347,6 +342,61 @@ export function FailedSetupRow({
         </svg>
       )}
     </div>
+  );
+}
+
+/// The GitHub CLI row as a compact checklist row (Paper a6FPG): the smaller
+/// leading icon, its sentence or signed-in name, Sign in where that is the
+/// next step, and the hollow circle at the far right while cancelled — the
+/// check once signed in, a spinner while gh is being read.
+export function GithubSetupRow({
+  state,
+  detail,
+  error,
+  onAct,
+}: {
+  state: SetupState;
+  detail?: string;
+  error: string | null;
+  onAct: () => void;
+}) {
+  const detailText = state === "failed" && error ? error : (detail ?? DETAIL[state]);
+  const actionable = state === "install" || state === "signin" || state === "signing" || state === "failed";
+  const Tag = actionable && state !== "signin" ? "button" : "div";
+  return (
+    <Tag
+      type={actionable && state !== "signin" ? "button" : undefined}
+      onClick={actionable && state !== "signin" ? onAct : undefined}
+      className={cn(
+        "flex min-h-16 items-center gap-3 rounded-lg border border-white/10 bg-[#1C1C1C] px-4 py-2.5 text-left",
+        actionable && "cursor-pointer transition-colors hover:bg-[#242424]",
+      )}
+    >
+      <span className="flex w-5 shrink-0 items-center justify-center">
+        <GitHubIcon className="size-5 text-white/90" />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-sm leading-4 font-medium text-white/90">GitHub CLI</span>
+        <span className={cn("text-sm leading-[18px]", actionable ? "text-white/50" : "text-white/40")}>{detailText}</span>
+      </span>
+      {state === "signin" && (
+        <button
+          id="gh-signin-action"
+          type="button"
+          onClick={onAct}
+          className="flex h-7 shrink-0 items-center justify-center rounded-lg border border-white/25 bg-white px-3 text-[13px] leading-4 font-medium text-black transition-colors hover:bg-white/85 focus-visible:ring-2 focus-visible:ring-white/60 focus-visible:outline-none"
+        >
+          Sign in
+        </button>
+      )}
+      {state === "signin" ? (
+        <svg width="16" height="16" viewBox="0 0 24 24" className="shrink-0" aria-hidden>
+          <circle cx="12" cy="12" r="8" fill="none" stroke="#FFFFFF66" strokeWidth="2" />
+        </svg>
+      ) : (
+        <Corner state={state} />
+      )}
+    </Tag>
   );
 }
 

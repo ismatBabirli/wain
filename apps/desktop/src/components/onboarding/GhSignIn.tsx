@@ -38,12 +38,14 @@ export function GhSignInDialog({
   onOpen: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [fieldFocused, setFieldFocused] = useState(false);
   const field = useRef<HTMLInputElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   useEffect(() => setCopied(false), [code, phase]);
   // The code arrives: focus and select it, so ⌘C and ⏎-to-copy both just work.
   useEffect(() => {
     if (phase !== "code") return;
+    setFieldFocused(true);
     field.current?.focus();
     field.current?.select();
   }, [phase, code]);
@@ -78,7 +80,12 @@ export function GhSignInDialog({
                 readOnly
                 aria-label="One-time code"
                 value={code}
-                className={cn(inputClassName, "h-auto min-w-0 flex-1 border-2 bg-foreground/5 px-[11px] py-[7px] font-mono text-[28px] leading-9 font-medium tracking-[0.02em] select-all")}
+                // Focused, the field takes the board's full-strength 2px
+                // outline; the ring token alone is too faint to read as one.
+                style={{ borderColor: fieldFocused ? "var(--foreground)" : undefined }}
+                onFocus={() => setFieldFocused(true)}
+                onBlur={() => setFieldFocused(false)}
+                className={cn(inputClassName, "h-auto min-w-0 flex-1 border-2 bg-foreground/5 px-[11px] py-[7px] font-mono text-[30px] leading-9 font-medium tracking-[0.02em] select-all dark:bg-black/30")}
               />
               <Button
                 type="button"

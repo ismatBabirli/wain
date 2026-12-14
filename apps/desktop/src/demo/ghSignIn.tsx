@@ -9,8 +9,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 
 import AgentIcon from "@/components/AgentIcon";
-import GitHubIcon from "@/components/GitHubIcon";
-import { FailedSetupRow, SetupCard } from "@/components/onboarding/Onboarding";
+import { FailedSetupRow, GithubSetupRow } from "@/components/onboarding/Onboarding";
 import { GhSignInDialog, type GhPhase } from "@/components/onboarding/GhSignIn";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import DemoThemeBar from "@/demo/ThemeBar";
@@ -48,25 +47,8 @@ function Rows() {
           error="pi needs Node.js 22.19 or newer. Install it from nodejs.org."
           onAct={() => {}}
         />
-        <SetupCard
-          wide
-          icon={<GitHubIcon className="size-8 text-white/90" />}
-          label="GitHub CLI"
-          state="signin"
-          error={null}
-          detail="Sign in to use pull requests and checks."
-          actionLabel="Sign in"
-          onAct={() => {}}
-        />
-        <SetupCard
-          wide
-          icon={<GitHubIcon className="size-8 text-white/90" />}
-          label="GitHub CLI"
-          state="ready"
-          error={null}
-          detail="Signed in as @demo-user"
-          onAct={() => {}}
-        />
+        <GithubSetupRow state="signin" error={null} detail="Sign in to use pull requests and checks." onAct={() => {}} />
+        <GithubSetupRow state="ready" error={null} detail="Signed in as @demo-user" onAct={() => {}} />
       </div>
     </div>
   );

@@ -484,7 +484,7 @@ private fun ConnectTracker(tracker: String, server: String, connected: (Integrat
     // Where this server's `gh` signs in inside Wain (#530): the reader finishes there and checks again here. An older server keeps the copy-the-command fallback below.
     val signInHere = store.connection(server)?.welcome?.githubSignIn != null
     Column(Modifier.padding(horizontal = 20.dp).padding(top = Wain.Space.xl), verticalArrangement = Arrangement.spacedBy(Wain.Space.m)) {
-        Text(if (tracker == "linear") "Connect Linear" else if (signInHere) "Sign in to GitHub" else "GitHub CLI is logged out", style = Wain.Font.title)
+        Text(if (tracker == "linear") "Connect Linear" else if (signInHere) "Sign in to GitHub" else "GitHub CLI is logged out", style = if (tracker != "linear" && signInHere) Wain.Font.title.copy(fontWeight = FontWeight.Normal) else Wain.Font.title)
         if (tracker == "linear") {
             Text("Paste a personal API key. $place keeps it and reads Linear with it.", style = Wain.Font.subhead.copy(color = Wain.secondary))
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(Wain.Radius.lg)).background(Wain.raised).padding(14.dp)) {
