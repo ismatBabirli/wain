@@ -170,8 +170,8 @@ struct Tab {
     waking: bool,
     /// Restored from a strip written while this tab was still loading, so
     /// the app may have died on this page: `wake` leaves it discarded until
-    /// the reader or an agent picks the tab (`activate` clears this), which
-    /// is what stops a crash-loop at launch (#531).
+    /// the tab becomes active (`set_active` clears this), which is what
+    /// stops a crash-loop at launch (#531).
     held: bool,
     /// Closed by the reader or the session going. A close landing while the
     /// tab is mid-discard or mid-wake has no browser to act on, so the
@@ -761,14 +761,24 @@ fn active_id(session: &str) -> Option<i32> {
 }
 
 fn set_active(session: &str, id: Option<i32>) {
-    let mut guard = ACTIVE.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    match id {
-        Some(id) => {
-            map.insert(session.to_string(), id);
+    {
+        let mut guard = ACTIVE.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        match id {
+            Some(id) => {
+                map.insert(session.to_string(), id);
+            }
+            None => {
+                map.remove(session);
+            }
         }
-        None => {
-            map.remove(session);
+    }
+    // Becoming active, however it happened — a pick, or the last tab closing
+    // under this one — is the tab being asked for, so its restore hold ends
+    // here rather than in every caller (#531).
+    if let Some(id) = id {
+        if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.id == id) {
+            t.held = false;
         }
     }
 }
@@ -855,7 +865,9 @@ fn remember(session: &str) {
                 url: t.url.clone(),
                 title: t.title.clone(),
                 favicon: t.favicon.clone(),
-                loading: t.loading,
+                // A held tab is not loading, but it is still held: writing it
+                // as settled would drop the hold at the next launch (#531).
+                loading: t.loading || t.held,
             })
             .collect(),
     };
@@ -1236,8 +1248,8 @@ fn wake(id: i32) {
     let target = {
         let mut tabs = TABS.lock().unwrap();
         let Some(t) = tabs.iter_mut().find(|t| t.id == id && t.discarded && t.browser.is_none()) else { return };
-        // A held tab reloads only on a pick (`activate` clears `held`); the
-        // launch presentation waking it is the crash-loop #531 closes.
+        // A held tab reloads only once picked (`set_active` clears `held`);
+        // the launch presentation waking it is the crash-loop #531 closes.
         if t.held {
             return;
         }
@@ -2717,11 +2729,6 @@ pub(crate) fn activate(session_id: String, id: i32, focus: bool) -> Result<(), S
         }
         let focus = focus || browser_holds_focus(&session_id);
         set_active(&session_id, Some(id));
-        // Picking the tab is the reader (or agent) asking for its page, held
-        // or not: only the launch presentation must not reload it (#531).
-        if let Some(t) = TABS.lock().unwrap().iter_mut().find(|t| t.id == id) {
-            t.held = false;
-        }
         apply_layout();
         // Never into a recorded tab, or the reader's keys land in the film.
         let focus = focus && automation::parked(id).is_none();
