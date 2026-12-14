@@ -227,6 +227,18 @@ pub(crate) fn merge_in(path: &Path, sets: &[(u64, Value)], removed_cookies: &[Va
         if jar.get(&k).is_some_and(|(saved, _)| *saved > *at) {
             continue;
         }
+        // A persistent copy the jar already holds with a later expiry is a
+        // fresher rotation of the same cookie: rotations carry their expiry
+        // forward from when they were issued, so expiry orders them even
+        // where no creation time is known (headless) and closes race.
+        if !removed(cookie) {
+            let later = jar.get(&k).and_then(|(_, c)| c["expires"].as_f64()).zip(cookie["expires"].as_f64());
+            if let Some((held, incoming)) = later {
+                if held > incoming {
+                    continue;
+                }
+            }
+        }
         if rotating(cookie) {
             let t = triple(cookie);
             jar.retain(|k, _| !(k != &key(cookie) && triple_of(k) == t));
@@ -332,6 +344,17 @@ pub(super) fn take_baseline(session: &str) -> Option<Vec<Value>> {
     BASELINES.lock().unwrap().remove(session)
 }
 
+/// Moves `session`'s baseline forward by exactly `changes` — the ones a
+/// drive of its own just kept — rather than re-reading its cookies, which
+/// would absorb refreshes its browsing made that no merge has seen yet.
+pub(crate) fn advance_baseline(session: &str, changes: &Changes) {
+    if let Some(base) = BASELINES.lock().unwrap().get_mut(session) {
+        let gone: std::collections::HashSet<Key> = changes.removed.iter().chain(changes.set.iter()).map(key).collect();
+        base.retain(|c| !gone.contains(&key(c)));
+        base.extend(changes.set.iter().cloned());
+    }
+}
+
 /// Whether two cookie reads answer the same, field for field.
 pub(crate) fn same_cookies(a: &[Value], b: &[Value]) -> bool {
     let index = |v: &[Value]| v.iter().map(|c| (key(c), param(c))).collect::<HashMap<Key, Value>>();
@@ -356,10 +379,12 @@ pub(super) async fn all_stable(session: &str) -> Result<Vec<Value>, String> {
 }
 
 /// Merges what browsing changed in `session`'s Chromium into the jar, from
-/// the cookies it held at close against the ones it started with, and hands
-/// the result to every other running browser. Nothing without a recorded
-/// baseline, or every cookie it holds would read as its browsing's work.
-pub(super) async fn merge_on_close(session: &str, cookies: &[Value]) {
+/// the cookies it held at close against the ones it started with. Nothing is
+/// pushed to other running browsers: a live session's own copies are at
+/// least as fresh as a closing one's, and the jar is where they meet at the
+/// next launch. Nothing without a recorded baseline, or every cookie it
+/// holds would read as its browsing's work.
+pub(super) fn merge_on_close(session: &str, cookies: &[Value]) {
     let Some(before) = take_baseline(session) else { return };
     let mut changes = changes(&before, cookies);
     // Browsing changes include this session's dev-server cookies, which are
@@ -371,9 +396,8 @@ pub(super) async fn merge_on_close(session: &str, cookies: &[Value]) {
     if changes.is_empty() {
         return;
     }
-    match keep(&changes) {
-        Ok(merged) => push(session, &merged.applied).await,
-        Err(e) => eprintln!("[headless] could not merge {session}'s cookies back: {e}"),
+    if let Err(e) = keep(&changes) {
+        eprintln!("[headless] could not merge {session}'s cookies back: {e}");
     }
 }
 
@@ -385,7 +409,7 @@ pub(crate) async fn merge_live(session: &str) {
         return;
     }
     match all(session).await {
-        Ok(cookies) => merge_on_close(session, &cookies).await,
+        Ok(cookies) => merge_on_close(session, &cookies),
         Err(_) => {
             take_baseline(session);
         }
@@ -626,6 +650,33 @@ mod tests {
         assert_eq!(kept["value"], "refreshed");
         assert_ne!(kept["removed"], true);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_fresher_rotation_keeps_its_later_expiry_over_an_older_close() {
+        let (dir, jar) = temp_jar();
+        let mut fresh = lasting("token", "fresh");
+        fresh["expires"] = json!(2_000_100_000.0);
+        keep_in(&jar, &Changes { set: vec![fresh], removed: vec![] }).unwrap();
+        // An idle session closing late, holding the same cookie rotated
+        // earlier (its expiry carried forward from then): it does not win.
+        let merged = merge_in(&jar, &[(u64::MAX, lasting("token", "older"))], &[], u64::MAX).unwrap();
+        assert!(merged.applied.set.is_empty());
+        assert_eq!(saved_cookie(&jar, "token").unwrap().1["value"], "fresh");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn advancing_a_baseline_moves_only_by_what_was_kept() {
+        let session = format!("advance-test-{}", uuid::Uuid::new_v4());
+        note_baseline(&session, &[param(&cookie("sid", "old")), param(&cookie("theme", "dark"))]);
+        advance_baseline(
+            &session,
+            &Changes { set: vec![param(&cookie("sid", "kept"))], removed: vec![param(&cookie("theme", "dark"))] },
+        );
+        let base = take_baseline(&session).unwrap();
+        assert_eq!(base.len(), 1, "the kept change replaces, the removed one goes, nothing else is absorbed");
+        assert_eq!(base[0]["value"], "kept");
     }
 
     #[test]

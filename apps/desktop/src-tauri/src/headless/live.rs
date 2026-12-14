@@ -769,11 +769,13 @@ pub(super) async fn save_login(session: &str) -> usize {
     if let Some(drive) = DRIVES.lock().unwrap().get_mut(session) {
         drive.before = Some(after.clone());
     }
-    // And the close-merge baseline with it, or the login would merge back a
-    // second time at close, newer than a later sign-out. The reader-browser
-    // path's cookies are not the agent profile's own, so they stay out.
+    // And the close-merge baseline with it, by exactly what was kept, or the
+    // login would merge back a second time at close, newer than a later
+    // sign-out — and re-reading the profile would absorb refreshes browsing
+    // made before Log in that no merge has seen. The reader-browser path's
+    // cookies are not the agent profile's own, so they stay out.
     if !human {
-        logins::note_baseline(session, &after);
+        logins::advance_baseline(session, &merged.applied);
     }
     merged.count
 }

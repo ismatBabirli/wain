@@ -38,6 +38,17 @@ static BEFORE: Mutex<BTreeMap<String, Vec<Value>>> = Mutex::new(BTreeMap::new())
 /// rotation from a load — the baseline can.
 static BASELINE: Mutex<BTreeMap<String, Vec<Value>>> = Mutex::new(BTreeMap::new());
 
+/// Moves `session`'s baseline forward by exactly `changes` — the ones it
+/// just took from the jar — rather than re-reading its cookies, which would
+/// absorb refreshes its own browsing made that no merge has seen yet.
+fn advance_baseline(session: &str, changes: &Changes) {
+    if let Some(base) = BASELINE.lock().unwrap().get_mut(session) {
+        let gone: std::collections::HashSet<jar::Key> = changes.removed.iter().chain(changes.set.iter()).map(jar::key).collect();
+        base.retain(|c| !gone.contains(&jar::key(c)));
+        base.extend(changes.set.iter().cloned());
+    }
+}
+
 /// Records `session`'s cookies as they stand, for its close merge.
 fn capture_baseline(session: String, ctx: RequestContext) {
     tauri::async_runtime::spawn(async move {
@@ -228,11 +239,12 @@ fn spread(from: Option<String>, changes: Changes, at: u64) -> Result<(), String>
                 apply(&ctx, &changes);
             }
             mark_seen(&session, at);
-            // A recipient's baseline moves with what it just took, or its
-            // close would merge the spread back as its own browsing's work.
-            // The source profile's baseline is set by its own Done instead.
+            // A recipient's baseline moves by exactly what it just took, or
+            // its close would merge the spread back as its own browsing's
+            // work. The source profile's baseline is advanced by its own
+            // Done instead.
             if !own {
-                capture_baseline(session.clone(), ctx);
+                advance_baseline(&session, &changes);
             }
         }
     })
@@ -288,18 +300,21 @@ pub async fn browser_login_done(session_id: String) -> Result<(), String> {
     let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
     let merged =
         jar::merge_in(&jar::app_jar_path(), &sets, &changes.removed, u64::MAX).map_err(|e| format!("could not keep the login: {e}"))?;
-    BASELINE.lock().unwrap().insert(session_id.clone(), after.iter().map(|c| jar::param(c)).collect());
+    advance_baseline(&session_id, &merged.applied);
     spread(Some(session_id), merged.applied, merged.at)
 }
 
 /// Merges a closing profile's refreshed cookies back into the jar (#529):
 /// what browsing changed since the profile last took the jar, against its
 /// recorded baseline. Untouched copies — jar-loaded ones carry the load's
-/// time as their creation — are not merged, so a closing profile never
-/// spreads its older copies over another profile's newer rotations, and a
-/// sign-out made by browsing, with no card, still sticks. Nothing without
-/// a baseline. Spawns its own task: the caller is the main thread, taking
-/// the context out of the map.
+/// time as their creation — are not merged, and a changed copy carries its
+/// real vintage (its creation) into the jar guard, so a profile closing
+/// late with an older rotation loses to a fresher one already saved. A
+/// sign-out made by browsing, with no card, still sticks. Nothing is
+/// spread to other profiles: a live profile's own copies are at least as
+/// fresh as a closing one's, and the jar is where they meet at next open.
+/// Nothing without a baseline. Spawns its own task: the caller is the main
+/// thread, taking the context out of the map.
 pub(super) fn merge_closed(session: String, ctx: RequestContext) {
     tauri::async_runtime::spawn(async move {
         let Some(before) = BASELINE.lock().unwrap().remove(&session) else { return };
@@ -311,14 +326,14 @@ pub(super) fn merge_closed(session: String, ctx: RequestContext) {
         if changes.is_empty() {
             return;
         }
-        let sets: Vec<(u64, Value)> = changes.set.iter().map(|c| (u64::MAX, c.clone())).collect();
-        match jar::merge_in(&jar::app_jar_path(), &sets, &changes.removed, u64::MAX) {
-            Ok(merged) => {
-                if !merged.applied.is_empty() {
-                    let _ = spread(Some(session), merged.applied, merged.at);
-                }
-            }
-            Err(e) => eprintln!("[browser] could not merge {session}'s cookies back: {e}"),
+        let created: std::collections::HashMap<jar::Key, u64> = cookies
+            .iter()
+            .map(|c| (jar::key(&jar::param(c)), (c["creation"].as_f64().unwrap_or(0.0) * 1000.0) as u64))
+            .collect();
+        let sets: Vec<(u64, Value)> =
+            changes.set.iter().map(|c| (created.get(&jar::key(c)).copied().unwrap_or(0), c.clone())).collect();
+        if let Err(e) = jar::merge_in(&jar::app_jar_path(), &sets, &changes.removed, u64::MAX) {
+            eprintln!("[browser] could not merge {session}'s cookies back: {e}");
         }
     });
 }

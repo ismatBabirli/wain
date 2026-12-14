@@ -1237,7 +1237,7 @@ async fn close_chrome(session: &str) {
             }
             // What browsing refreshed goes back to the jar (#529), from the
             // cookies it started with: the profile may settle next.
-            logins::merge_on_close(session, &cookies).await;
+            logins::merge_on_close(session, &cookies);
         }
         Err(e) => eprintln!("[headless] could not keep {session}'s cookies: {e}"),
     }
