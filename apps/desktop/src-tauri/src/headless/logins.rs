@@ -192,9 +192,10 @@ pub(crate) struct Merged {
 /// Folds `sets` and `removed` into the jar at `path`, newest wins. Each set
 /// carries the vintage (ms) of the copy it came from — its creation for a
 /// profile merge, `u64::MAX` for a diff whose baseline already proves the
-/// change is the session's newest — and a copy older than the jar's saved
-/// stamp for its key loses, tombstone included, so an older session closing
-/// late never brings back a login a reader removed. Rotating cookies are
+/// change is the session's newest. A vintage older than a tombstone's saved
+/// stamp loses to it, so an older session closing late never brings back a
+/// login a reader removed; between live copies, the later expiry wins (see
+/// below). Rotating cookies are
 /// never tombstoned and never overwrite a live entry with an expired copy;
 /// a rotating set also drops same-name copies left under other partitions.
 /// Expired live cookies are dropped on the way, as is a tombstone past the
@@ -224,19 +225,25 @@ pub(crate) fn merge_in(path: &Path, sets: &[(u64, Value)], removed_cookies: &[Va
             continue;
         }
         let k = key(cookie);
-        if jar.get(&k).is_some_and(|(saved, _)| *saved > *at) {
+        // The saved stamp is a merge time; a CEF copy's vintage is its
+        // creation, not on that clock, so the stamp guards only against a
+        // tombstone — what it protects. Live copies order by expiry below.
+        if jar.get(&k).is_some_and(|(saved, c)| removed(c) && *saved > *at) {
             continue;
         }
-        // A persistent copy the jar already holds with a later expiry is a
-        // fresher rotation of the same cookie: rotations carry their expiry
-        // forward from when they were issued, so expiry orders them even
-        // where no creation time is known (headless) and closes race.
-        if !removed(cookie) {
-            let later = jar.get(&k).and_then(|(_, c)| c["expires"].as_f64()).zip(cookie["expires"].as_f64());
-            if let Some((held, incoming)) = later {
-                if held > incoming {
-                    continue;
-                }
+        // A persistent live copy the jar already holds with a later expiry
+        // is a fresher rotation of the same cookie: rotations carry their
+        // expiry forward from when they were issued, so expiry orders them
+        // even where no creation time is known (headless) and closes race.
+        // A tombstone's carried expiry never blocks a later login.
+        let later = jar
+            .get(&k)
+            .filter(|(_, c)| !removed(c))
+            .and_then(|(_, c)| c["expires"].as_f64())
+            .zip(cookie["expires"].as_f64());
+        if let Some((held, incoming)) = later {
+            if held > incoming {
+                continue;
             }
         }
         if rotating(cookie) {
@@ -712,12 +719,14 @@ mod tests {
     fn two_closes_in_turn_leave_the_newer_state() {
         let (dir, jar) = temp_jar();
         merge_in(&jar, &[(1000, lasting("token", "first"))], &[], u64::MAX).unwrap();
-        let (first_saved, _) = saved_cookie(&jar, "token").unwrap();
-        // A second session closing later, its copy made after the first merge.
-        let merged = merge_in(&jar, &[(first_saved + 1000, lasting("token", "second"))], &[], u64::MAX).unwrap();
+        // A fresher rotation (later expiry) closing after it wins, whatever
+        // the vintages: live copies order by expiry, not merge time.
+        let mut second = lasting("token", "second");
+        second["expires"] = json!(2_000_100_000.0);
+        let merged = merge_in(&jar, &[(1000, second)], &[], u64::MAX).unwrap();
         assert_eq!(merged.applied.set[0]["value"], "second");
         // And a third closing after both, holding the oldest copy, changes nothing.
-        let merged = merge_in(&jar, &[(1000, lasting("token", "first"))], &[], u64::MAX).unwrap();
+        let merged = merge_in(&jar, &[(u64::MAX, lasting("token", "first"))], &[], u64::MAX).unwrap();
         assert!(merged.applied.set.is_empty());
         assert_eq!(saved_cookie(&jar, "token").unwrap().1["value"], "second");
         let _ = std::fs::remove_dir_all(dir);
@@ -738,6 +747,13 @@ mod tests {
         let (_, kept) = saved_cookie(&jar, "token").unwrap();
         assert_eq!(kept["removed"], true);
         assert_eq!(kept["expires"], 2_000_000_000.0);
+        // Signing back in with a shorter-lived cookie is not blocked by the
+        // tombstone's carried expiry.
+        let mut back = lasting("token", "back-in");
+        back["expires"] = json!(1_999_999_999.0);
+        let merged = merge_in(&jar, &[(u64::MAX, back)], &[], u64::MAX).unwrap();
+        assert_eq!(merged.applied.set.len(), 1);
+        assert_eq!(saved_cookie(&jar, "token").unwrap().1["value"], "back-in");
         let _ = std::fs::remove_dir_all(dir);
     }
 
