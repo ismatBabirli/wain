@@ -178,35 +178,69 @@ export default function AttachmentGrid({ logs, shown: open }: { logs: HeldLog[];
 function CellThumb({ src, video, drawn }: { src: string; video: boolean; drawn: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const boxRef = useRef<HTMLSpanElement>(null);
+  // The picture on the shown canvas, so a resize keeps it up until its
+  // replacement lands and a new picture clears it at once.
+  const onCanvas = useRef<string | null>(null);
   const [doneSrc, setDoneSrc] = useState<string | null>(null);
   // Sized from the cell it fills, so a wider panel draws a larger thumb
   // rather than stretching a narrower one's. Tracked on the box, whose CSS
   // size is the cell's: setting the canvas's backing size never moves it.
+  // Debounced past the first measure, so a resize drag starts one draw per
+  // cell rather than one per step of the drag.
   const [px, setPx] = useState<number | null>(null);
+  const pxRef = useRef<number | null>(null);
   useEffect(() => {
     const box = boxRef.current;
-    if (!drawn || !box) return;
+    if (!drawn || !box) {
+      onCanvas.current = null;
+      setDoneSrc(null);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const ro = new ResizeObserver(() => {
-      const next = thumbPx(box.getBoundingClientRect().width, window.devicePixelRatio);
-      setPx((prev) => (prev === next ? prev : next));
+      clearTimeout(timer);
+      timer = setTimeout(
+        () => {
+          const next = thumbPx(box.getBoundingClientRect().width, window.devicePixelRatio);
+          pxRef.current = next;
+          setPx((prev) => (prev === next ? prev : next));
+        },
+        pxRef.current == null ? 0 : 150,
+      );
     });
     ro.observe(box);
-    return () => ro.disconnect();
+    return () => {
+      clearTimeout(timer);
+      ro.disconnect();
+    };
   }, [drawn]);
   useEffect(() => {
     const canvas = ref.current;
     if (!drawn || !canvas || px == null) return;
-    canvas.width = px;
-    canvas.height = px;
+    // A different picture (or a fresh canvas) has nothing worth keeping up:
+    // clear to the new size now. The same picture at a new size keeps its old
+    // drawing, stretched by CSS, until the replacement is copied over —
+    // setting `canvas.width` clears, so the copy and the resize land together.
+    if (onCanvas.current !== src) {
+      canvas.width = px;
+      canvas.height = px;
+      onCanvas.current = src;
+    }
+    const scratch = document.createElement("canvas");
+    scratch.width = px;
+    scratch.height = px;
     const cancel = new AbortController();
     // A failure stops the pulse too, or a broken file shimmers forever.
-    void drawThumbnail(canvas, src, video, cancel.signal).then(() => {
-      if (!cancel.signal.aborted) setDoneSrc(src);
+    void drawThumbnail(scratch, src, video, cancel.signal).then((ok) => {
+      if (cancel.signal.aborted) return;
+      if (ok) {
+        canvas.width = px;
+        canvas.height = px;
+        canvas.getContext("2d")?.drawImage(scratch, 0, 0);
+      }
+      setDoneSrc(src);
     });
-    return () => {
-      cancel.abort();
-      setDoneSrc(null);
-    };
+    return () => cancel.abort();
   }, [src, video, drawn, px]);
   return (
     <span ref={boxRef} className={cn("relative block size-full", doneSrc !== src && "animate-pulse bg-muted")}>
