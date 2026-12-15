@@ -1582,9 +1582,11 @@ class Store(private val context: Context) {
                     *sentFrom(),
                 ),
                 // A cold send may compact first, which the server waits out on
-                // this call: 180s keeps the phone from timing out mid-wait and
-                // retrying a message the server is about to deliver.
-                180_000,
+                // this call: 660s keeps the phone from timing out mid-wait and
+                // retrying a message the server is about to deliver — past
+                // the host's own bound for a pi prompt still compacting
+                // before it accepts.
+                660_000,
             ).ok
             decodeOrNull<SessionItem>(reply["snapshot"])?.let { setItem(SessionKey(key.server, it.sessionId), it) }
             // What `send_msg` wrote to the index, for a server too old to say so in `session_changed`:

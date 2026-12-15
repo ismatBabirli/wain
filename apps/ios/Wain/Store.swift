@@ -2054,7 +2054,9 @@ final class Store {
             }
             // Watched from here (#515): a cold chat compacts before this
             // prompt goes out and the server waits that out on this call, so
-            // it gets 180s — a retry after a 60s timeout would send twice.
+            // it gets 660s — past the host's own bound for a pi prompt still
+            // compacting before it accepts (#547), so a retry after an
+            // earlier timeout would send twice.
             if !isNew, messageId == nil { compactSends[to] = CompactSend() }
             let outcome: SendOutcome = try await c.call("send_msg", picks.merging([
                 "sessionId": .string(to.id),
@@ -2069,7 +2071,7 @@ final class Store {
                 "device": .string(sendingDevice),
                 "sentAt": sentAt(),
                 "messageId": JSON(messageId),
-            ]) { $1 }, timeout: .seconds(180))
+            ]) { $1 }, timeout: .seconds(660))
             if let snapshot = outcome.snapshot { created(key.server, snapshot) }
             // The send wrote its picks to the index and announced nothing, and the dock falls back to
             // this entry once its own pick clears: held as read before the send, it showed the old model.
