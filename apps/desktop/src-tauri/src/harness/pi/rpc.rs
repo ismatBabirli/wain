@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use tokio::process::ChildStdin;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Duration;
 
 use super::parser::ResponseLine;
@@ -30,15 +30,34 @@ use crate::harness::rpc::{spawn_writer, Outbound, Pending};
 
 /// How long a command may go unanswered before it is given up on.
 ///
-/// Nothing here waits on *work*: pi answers `prompt` the moment it accepts one,
-/// and its docs say failures after acceptance arrive through the event stream
-/// rather than as a second response. So an unanswered command means pi has
-/// stopped listening.
+/// Nothing here waits on *work*: pi answers a command the moment it accepts
+/// one, and its docs say failures after acceptance arrive through the event
+/// stream rather than as a second response. So an unanswered command means pi
+/// has stopped listening.
+///
+/// `prompt` is the exception, and [`PiClient::request_within`] treats it as
+/// one: pi answers a prompt only after preflight, which runs extension
+/// `input` and `before_agent_start` handlers first — and one of those can
+/// compact the conversation, minutes of work on a local model, before the
+/// prompt is accepted at all. A fixed 30s bound there gave up mid-compaction,
+/// and the send's caller then killed the just-resumed pi, whose shutdown
+/// aborted the compaction it had been answering. So a prompt waits on
+/// [`Pending::wait_while_working`] instead: further idle windows while pi
+/// reports working, up to [`PROMPT_CEILING`].
 ///
 /// A dead child needs none of this — the pipe closes and every waiter wakes.
 /// This covers the child that stays alive and goes quiet, where a send would
 /// otherwise hang with nothing on screen saying why.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a prompt may take in all while pi keeps reporting work ahead of
+/// accepting it.
+///
+/// The bound [`super::compact`] already gives a summary Wain asked for: a
+/// pre-prompt compaction is the same model call. Past it the prompt
+/// ends in the same clear error as a hang, rather than waiting forever on a
+/// pi that reports working and never finishes.
+const PROMPT_CEILING: Duration = Duration::from_secs(600);
 
 /// The first command's own bound, wider than the rest.
 ///
@@ -109,6 +128,16 @@ pub struct PiClient {
     /// opens no run for one, so there is nothing to steer a prompt into: a
     /// send meanwhile waits in Wain's queue for the compaction's close.
     compacting: Arc<AtomicBool>,
+    /// Set between pi's own `compaction_start` and `compaction_end`, whoever
+    /// asked for the compaction. A pre-prompt one runs inside the prompt
+    /// command, before pi answers it, so this is the sign the prompt wait
+    /// extends on when pi says it is still working.
+    reported_compacting: Arc<AtomicBool>,
+    /// How many events pi has sent on this connection. The prompt wait
+    /// compares it across an idle window: any event at all — an
+    /// `agent_start`, a dialog raised ahead of acceptance — is pi alive and
+    /// working, where silence is the only hang worth naming.
+    activity: Arc<AtomicU64>,
 }
 
 impl PiClient {
@@ -124,6 +153,8 @@ impl PiClient {
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             compacting: Arc::new(AtomicBool::new(false)),
+            reported_compacting: Arc::new(AtomicBool::new(false)),
+            activity: Arc::new(AtomicU64::new(0)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         }
@@ -181,6 +212,11 @@ impl PiClient {
         self.compacting.load(Relaxed)
     }
 
+    /// Whether pi has reported a compaction running, whoever asked for it.
+    pub fn compaction_reported(&self) -> bool {
+        self.reported_compacting.load(Relaxed)
+    }
+
     /// Sends a command and waits for its answer, up to [`REQUEST_TIMEOUT`].
     pub async fn request(&self, command: &str, extra: Value) -> Result<Value> {
         self.request_within(command, extra, REQUEST_TIMEOUT).await
@@ -192,12 +228,61 @@ impl PiClient {
     /// `extra` is merged into the line rather than nested under a `params` key:
     /// pi's commands are flat objects, so `prompt` carries its `message`
     /// alongside `id` and `type`.
+    ///
+    /// A `prompt` waits on [`Self::request_live`] instead, `timeout` as its
+    /// idle window: pi answers one only after preflight, and the work ahead
+    /// of acceptance — an extension compacting the conversation — is
+    /// reported on the event stream while it runs.
     pub async fn request_within(
         &self,
         command: &str,
         extra: Value,
         timeout: Duration,
     ) -> Result<Value> {
+        if command == "prompt" {
+            return self.request_live(command, extra, timeout, PROMPT_CEILING).await;
+        }
+        let (id, rx) = self.dispatch(command, extra)?;
+        // pi names exactly what was wrong — `Model not found: nope/nope` —
+        // which is why `models.rs` leaves pi's ids unvalidated and lets the
+        // failure report them.
+        self.pending.wait(&id, rx, timeout, command, "pi").await
+    }
+
+    /// A prompt with its bounds named, so a test need not wait out the real
+    /// ones: `idle` of silence ends it, unless pi showed signs of life in
+    /// the window — any event, or a compaction it reported running — and
+    /// `ceiling` ends it whatever pi says.
+    pub(crate) async fn request_live(
+        &self,
+        command: &str,
+        extra: Value,
+        idle: Duration,
+        ceiling: Duration,
+    ) -> Result<Value> {
+        // Read before the line goes out, so work pi starts on this very
+        // prompt counts, whenever in the window it lands.
+        let mut seen = self.activity.load(Relaxed);
+        let (id, rx) = self.dispatch(command, extra)?;
+        let activity = self.activity.clone();
+        let reported = self.reported_compacting.clone();
+        self.pending
+            .wait_while_working(&id, rx, idle, ceiling, command, "pi", move || {
+                let now = activity.load(Relaxed);
+                let changed = now != seen;
+                seen = now;
+                changed || reported.load(Relaxed)
+            })
+            .await
+    }
+
+    /// Mints an id, registers its slot and writes the line, answering the
+    /// receiver an answer settles.
+    fn dispatch(
+        &self,
+        command: &str,
+        extra: Value,
+    ) -> Result<(String, oneshot::Receiver<Result<Value, String>>)> {
         let id = format!("d{}", self.next_id.fetch_add(1, Relaxed));
 
         let mut line = json!({"id": id, "type": command});
@@ -219,10 +304,7 @@ impl PiClient {
             return Err(err);
         }
 
-        // pi names exactly what was wrong — `Model not found: nope/nope` —
-        // which is why `models.rs` leaves pi's ids unvalidated and lets the
-        // failure report them.
-        self.pending.wait(&id, rx, timeout, command, "pi").await
+        Ok((id, rx))
     }
 
     /// Writes a line built by the caller.
@@ -280,6 +362,16 @@ impl PiClient {
         };
 
         if value.get("type").and_then(Value::as_str) != Some("response") {
+            // Recorded here, where every line off pi passes anyway, and by
+            // the type alone: the prompt wait reads both counts as pi alive
+            // and working, and a compaction's start and end bracket the
+            // minutes of silence between them.
+            self.activity.fetch_add(1, Relaxed);
+            match value.get("type").and_then(Value::as_str) {
+                Some("compaction_start") => self.reported_compacting.store(true, Relaxed),
+                Some("compaction_end") => self.reported_compacting.store(false, Relaxed),
+                _ => {}
+            }
             return Incoming::Event(line.to_string());
         }
 
@@ -328,6 +420,8 @@ mod tests {
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             compacting: Arc::new(AtomicBool::new(false)),
+            reported_compacting: Arc::new(AtomicBool::new(false)),
+            activity: Arc::new(AtomicU64::new(0)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         }
@@ -509,6 +603,8 @@ mod tests {
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             compacting: Arc::new(AtomicBool::new(false)),
+            reported_compacting: Arc::new(AtomicBool::new(false)),
+            activity: Arc::new(AtomicU64::new(0)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         };
@@ -537,6 +633,8 @@ mod tests {
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             compacting: Arc::new(AtomicBool::new(false)),
+            reported_compacting: Arc::new(AtomicBool::new(false)),
+            activity: Arc::new(AtomicU64::new(0)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         };
@@ -570,6 +668,8 @@ mod tests {
             closed: Arc::new(std::sync::Mutex::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             compacting: Arc::new(AtomicBool::new(false)),
+            reported_compacting: Arc::new(AtomicBool::new(false)),
+            activity: Arc::new(AtomicU64::new(0)),
             pending: Pending::new(),
             context_window: Arc::new(AtomicU64::new(0)),
         };
@@ -582,5 +682,244 @@ mod tests {
 
         reader.end_stop();
         assert!(!client.stopping(), "the next run reopens it for both");
+    }
+
+    /// pi's own compaction brackets the prompt wait: its start is pi saying
+    /// it is working ahead of accepting the prompt, its end is that work
+    /// over. Any other event counts as activity without reading as a
+    /// compaction.
+    #[tokio::test]
+    async fn compaction_events_are_reported_and_any_event_counts_as_activity() {
+        let client = detached();
+        let before = client.activity.load(Relaxed);
+
+        client.accept(r#"{"type":"agent_start"}"#).await;
+        assert!(client.activity.load(Relaxed) > before, "an event is pi alive");
+        assert!(!client.compaction_reported());
+
+        client.accept(r#"{"type":"compaction_start","reason":"manual"}"#).await;
+        assert!(client.compaction_reported(), "pi says it is compacting");
+
+        client
+            .accept(r#"{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false}"#)
+            .await;
+        assert!(!client.compaction_reported(), "and then that it stopped");
+    }
+
+    /// A fake pi on a pipe, behaving per `mode`: `slow` compacts before
+    /// accepting its first prompt, `stop` compacts until an `abort` settles
+    /// it as handled, `hung` never answers a prompt, and `stuck` reports a
+    /// compaction it never ends. Its lines are the ones the read loop in
+    /// [`super::super::init`] would demux, answered from a reader task the
+    /// way that loop answers them.
+    #[cfg(unix)]
+    async fn fake_pi(mode: &str) -> (tokio::process::Child, PiClient) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        const SCRIPT: &str = r#"
+mode=$1
+compacted=
+pending=
+id_of() { printf %s "$1" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"type":"prompt"'*)
+      case "$mode" in
+        hung) continue ;;
+        stuck)
+          printf '%s\n' '{"type":"compaction_start","reason":"manual"}'
+          continue ;;
+        stop)
+          if [ -z "$compacted" ]; then
+            compacted=1
+            pending=$id
+            printf '%s\n' '{"type":"compaction_start","reason":"manual"}'
+          else
+            printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+          fi ;;
+        *)
+          if [ -z "$compacted" ]; then
+            compacted=1
+            printf '%s\n' '{"type":"compaction_start","reason":"manual"}'
+            sleep 0.4
+            printf '%s\n' '{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":{"tokensBefore":126000,"estimatedTokensAfter":30000}}'
+          fi
+          printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *'"type":"clear_queue"'*)
+      printf '{"id":"%s","type":"response","command":"clear_queue","success":true,"data":[]}\n' "$id"
+      ;;
+    *'"type":"abort"'*)
+      if [ -n "$pending" ]; then
+        printf '%s\n' '{"type":"compaction_end","reason":"manual","aborted":true,"willRetry":false}'
+        printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}\n' "$pending"
+        pending=
+      fi
+      printf '{"id":"%s","type":"response","command":"abort","success":true}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", SCRIPT, "fake-pi", mode])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn fake pi");
+        let client = PiClient::new(child.stdin.take().expect("stdin"));
+        let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let reader = client.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                reader.accept(&line).await;
+            }
+            reader.fail_pending();
+        });
+        (child, client)
+    }
+
+    /// Ends a fake pi the way [`PiClient::close`] ends a real one: by EOF.
+    #[cfg(unix)]
+    async fn end_fake_pi(child: &mut tokio::process::Child, client: &PiClient) {
+        client.close();
+        if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+    }
+
+    /// Waits, bounded, for fake pi to report a compaction running.
+    #[cfg(unix)]
+    async fn until_compaction_reported(client: &PiClient) {
+        for _ in 0..400 {
+            if client.compaction_reported() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("pi never reported compacting");
+    }
+
+    /// The lock-out itself: an extension compacts inside the prompt command
+    /// for longer than the old fixed cutoff, and the prompt is still
+    /// accepted when it ends — no timeout, no forgotten slot for pi's
+    /// answer to arrive stray on, and the compaction visibly reported for
+    /// the whole wait.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_outlives_its_idle_window_while_pi_reports_compacting() {
+        let (mut child, client) = fake_pi("slow").await;
+
+        let started = std::time::Instant::now();
+        let waiting = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .request_live("prompt", json!({"message": "hi"}), Duration::from_millis(80), Duration::from_secs(5))
+                    .await
+            })
+        };
+        until_compaction_reported(&client).await;
+
+        let answer = tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .expect("the prompt settled")
+            .expect("the prompt task")
+            .expect("the prompt was accepted after the compaction");
+        assert_eq!(answer["disposition"], "started");
+        assert!(
+            started.elapsed() > Duration::from_millis(300),
+            "the compaction outlasted several idle windows: {:?}",
+            started.elapsed()
+        );
+        assert!(!client.compaction_reported(), "the compaction ended");
+        assert!(client.pending.is_empty(), "nothing was given up on");
+
+        end_fake_pi(&mut child, &client).await;
+    }
+
+    /// Stop during that wait: the abort settles the compaction pi was
+    /// running, the prompt it was holding answers as handled rather than
+    /// timing out, and the next prompt on the same pi goes through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_compacting_prompt_settles_it_and_the_next_goes_through() {
+        let (mut child, client) = fake_pi("stop").await;
+
+        let waiting = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .request_live("prompt", json!({"message": "hi"}), Duration::from_millis(80), Duration::from_secs(5))
+                    .await
+            })
+        };
+        until_compaction_reported(&client).await;
+
+        tokio::time::timeout(Duration::from_secs(3), crate::harness::pi::interrupt(&client))
+            .await
+            .expect("the stop was answered in time")
+            .expect("the stop went out");
+
+        let answer = tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .expect("the prompt settled")
+            .expect("the prompt task")
+            .expect("the stopped prompt settled rather than timing out");
+        assert_eq!(answer["disposition"], "handled");
+        assert!(!client.compaction_reported());
+        assert!(client.pending.is_empty());
+
+        let next = client
+            .request_live("prompt", json!({"message": "again"}), Duration::from_millis(80), Duration::from_secs(5))
+            .await
+            .expect("the next prompt was accepted");
+        assert_eq!(next["disposition"], "started");
+
+        end_fake_pi(&mut child, &client).await;
+    }
+
+    /// A pi that never answers is still given up on: at once when it says
+    /// nothing at all, and at the ceiling when it reports a compaction it
+    /// never ends. Either way the slot goes with the error, so an answer
+    /// arriving later is the stray it always was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_pi_ends_a_prompt_in_a_clear_error() {
+        let (mut child, client) = fake_pi("hung").await;
+        let started = std::time::Instant::now();
+        let err = client
+            .request_live("prompt", json!({"message": "hi"}), Duration::from_millis(80), Duration::from_secs(5))
+            .await
+            .expect_err("a silent pi answers nothing");
+        assert!(err.to_string().contains("prompt"), "{err}");
+        assert!(err.to_string().contains("unanswered"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(client.pending.is_empty(), "the slot went with the error");
+        let stray = client
+            .accept(r#"{"id":"d1","type":"response","command":"prompt","success":true}"#)
+            .await;
+        assert!(matches!(stray, Incoming::Response { matched: false }));
+        end_fake_pi(&mut child, &client).await;
+
+        let (mut child, client) = fake_pi("stuck").await;
+        let started = std::time::Instant::now();
+        let err = client
+            .request_live("prompt", json!({"message": "hi"}), Duration::from_millis(80), Duration::from_millis(400))
+            .await
+            .expect_err("a compaction that never ends answers nothing");
+        assert!(err.to_string().contains("unanswered"), "{err}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(380),
+            "the ceiling, not an idle window, ended it: {:?}",
+            started.elapsed()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(client.pending.is_empty(), "the slot went with the error");
+        end_fake_pi(&mut child, &client).await;
     }
 }

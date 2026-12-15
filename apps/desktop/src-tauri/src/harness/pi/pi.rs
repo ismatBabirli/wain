@@ -404,11 +404,16 @@ fn as_stopped(payload: &mut AgentEventPayload) {
 
 /// Writes one prompt.
 ///
-/// pi answers `success: true` the moment it *accepts* one, and its docs say
-/// failures after acceptance arrive through the event stream rather than as a
-/// second response. So awaiting this proves the prompt was taken and nothing
-/// else — still worth awaiting, because a refusal then reaches the caller as an
-/// error instead of as a prompt that vanished.
+/// pi answers `success: true` when it *accepts* one, after preflight: its
+/// extension `input` and `before_agent_start` handlers run first, and one of
+/// them can compact the conversation before accepting — minutes of work on a
+/// local model. The wait in [`rpc`] keeps waiting while pi reports that
+/// work, so a compaction is never given up on and then killed by the caller
+/// winding the session down. Failures after acceptance arrive through the
+/// event stream rather than as a second response. So awaiting this proves
+/// the prompt was taken and nothing else — still worth awaiting, because a
+/// refusal then reaches the caller as an error instead of as a prompt that
+/// vanished.
 ///
 /// Answers whether a run follows. `false` is pi's `disposition: "handled"`: an
 /// extension command or `input` handler consumed the prompt (`/mcp`, measured

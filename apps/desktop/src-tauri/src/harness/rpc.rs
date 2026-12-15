@@ -16,6 +16,7 @@ use std::{
     hash::Hash,
     pin::Pin,
     sync::{atomic::{AtomicBool, AtomicU8, Ordering}, Arc, Mutex},
+    time::Instant,
 };
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
@@ -296,6 +297,65 @@ impl<K: Eq + Hash, E: Display> Pending<K, E> {
             Err(_) => {
                 self.forget(id);
                 Err(anyhow::Error::new(ReplyMissing).context(format!("{what} went unanswered for {}s", timeout.as_secs())))
+            }
+        }
+    }
+
+    /// [`Self::wait`] for a command the peer may spend real time working on
+    /// before it answers — pi, for one, runs extension `input` handlers
+    /// (including a compaction) before it accepts a prompt.
+    ///
+    /// Gives up after `idle` with nothing showing the peer is working, and
+    /// never past `ceiling` however busy it looks. `live` answers whether
+    /// the peer has shown signs of life since it was last asked — work it
+    /// reported running, an event arriving — and is asked only when an idle
+    /// window runs out, so a peer that says it is working is granted another
+    /// window rather than counted as hung. Giving up gives up the slot, as
+    /// in [`Self::wait`].
+    pub async fn wait_while_working(
+        &self,
+        id: &K,
+        mut rx: oneshot::Receiver<Result<Value, E>>,
+        idle: Duration,
+        ceiling: Duration,
+        what: &str,
+        who: &str,
+        mut live: impl FnMut() -> bool,
+    ) -> Result<Value> {
+        let start = Instant::now();
+        let ceiling_at = start + ceiling;
+        let mut idle_at = start + idle;
+        loop {
+            let slice_at = idle_at.min(ceiling_at);
+            let remaining = slice_at.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, &mut rx).await {
+                Ok(Ok(Ok(value))) => return Ok(value),
+                Ok(Ok(Err(err))) => bail!("{what} failed: {err}"),
+                Ok(Err(_)) => {
+                    return Err(anyhow::Error::new(ReplyMissing)
+                        .context(format!("{what} was never answered — {who} exited")))
+                }
+                Err(_) => {
+                    let now = Instant::now();
+                    if now >= ceiling_at {
+                        self.forget(id);
+                        return Err(anyhow::Error::new(ReplyMissing).context(format!(
+                            "{what} went unanswered for {}s",
+                            ceiling.as_secs()
+                        )));
+                    }
+                    if live() {
+                        idle_at = now + idle;
+                        continue;
+                    }
+                    if now >= idle_at {
+                        self.forget(id);
+                        return Err(anyhow::Error::new(ReplyMissing).context(format!(
+                            "{what} went unanswered for {}s",
+                            idle.as_secs()
+                        )));
+                    }
+                }
             }
         }
     }
